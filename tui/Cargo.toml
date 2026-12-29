@@ -9,6 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 dmxp_mpmc = { path = "..", package = "DMXP-MPMC" }
-sfb = { package = "stable-fragmented-buffer", git = "https://github.com/neerajchowdary889/stable-fragmented-buffer", branch = "main" }
+sfb = { package = "stable-fragmented-buffer", path = "../../stable-fragmented-buffer" }
 ratatui = "0.29"
 crossterm = "0.28"
