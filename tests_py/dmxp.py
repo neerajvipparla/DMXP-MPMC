@@ -180,7 +180,8 @@ class Consumer(_Handle):
     def receive(self, timeout_ms=None):
         """Return (payload, Meta), or None if there is no message.
 
-        timeout_ms: None waits forever, 0 doesn't wait. A blocking call can't be
+        timeout_ms: 0 doesn't wait. None waits for as long as there is a producer: 5 seconds
+        after the last one is gone it raises ERROR_DISCONNECTED. A blocking call can't be
         interrupted with Ctrl-C; loop with a timeout if that matters.
         """
         return self._read(self._lib.dmxp_consumer_receive_ext, timeout_ms)

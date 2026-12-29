@@ -36,13 +36,21 @@
 //!
 //! A dead owner's `Changing` cell covers nothing: cells only change before the claim or
 //! after the publication.
+//!
+//! # Waiting consumers
+//!
+//! A channel's `waiters` counts consumers that sleep. A consumer that is killed asleep never
+//! takes itself off, so each thread also records in its cell that it is counted, in steps
+//! around every change ([`Operation::wait_step`]). [`Mapping::leaked_waiters`] compares the two.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io;
-use std::marker::PhantomData;
-use std::sync::atomic::{fence, Ordering};
-use std::sync::Weak;
+use std::rc::Rc;
+use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
 
+use super::channels::ChannelHandle;
+use super::failpoint::failpoint;
 use super::mapping::Mapping;
 use super::process::OwnerId;
 use super::RegionCore;
@@ -62,6 +70,9 @@ pub enum ClaimKind {
     Producing = 2,
     /// Claiming slots at `head`.
     Consuming = 3,
+    /// Not a claim: `count` messages that were received but not handed to the caller yet.
+    /// See [`HeldMessages`].
+    Holding = 4,
 }
 
 impl ClaimKind {
@@ -70,6 +81,7 @@ impl ClaimKind {
             1 => Some(Self::Storing),
             2 => Some(Self::Producing),
             3 => Some(Self::Consuming),
+            4 => Some(Self::Holding),
             _ => None,
         }
     }
@@ -91,7 +103,7 @@ pub struct Claim {
 impl Claim {
     /// Does this claim include slot `position` of `channel`?
     pub fn covers(&self, kind: ClaimKind, channel: u32, position: u64) -> bool {
-        kind != ClaimKind::Storing
+        matches!(kind, ClaimKind::Producing | ClaimKind::Consuming)
             && self.kind == kind
             && self.channel == channel
             // Subtracting first can't overflow, whatever the cell holds.
@@ -115,27 +127,35 @@ pub enum CellState {
 impl ClaimCell {
     /// Change the cell so that readers never use a half-written one. Only the owning thread
     /// may call this, or recovery once the owner is dead.
+    ///
+    /// `fields` must use `Release` for its stores: whoever sees one of the new fields must also
+    /// see the odd version. (A release fence before relaxed stores does the same, but on ARM it
+    /// costs several times as much, and this runs for every message.)
+    #[inline]
     fn write(&self, fields: impl FnOnce(&Self)) {
         // `| 1`: a thread that died while writing leaves the version odd already.
         let changing = self.version.load(Ordering::Relaxed) | 1;
         self.version.store(changing, Ordering::Relaxed);
-        // Whoever sees one of the new fields must also see the odd version.
-        fence(Ordering::Release);
+        failpoint!("cell.changing");
         fields(self);
         // Whoever sees the even version must also see the new fields, and everything this
         // thread did before, such as publishing the slot.
         self.version.store(changing.wrapping_add(1), Ordering::Release);
     }
 
+    /// End the claim. This changes one field, so readers can't see it half done, and the
+    /// version can stay. Release: whoever sees it also sees the slot published or released.
+    #[inline]
     fn set_idle(&self) {
-        self.write(|cell| cell.kind.store(IDLE, Ordering::Relaxed));
+        failpoint!("cell.clearing");
+        self.kind.store(IDLE, Ordering::Release);
     }
 
-    fn read(&self) -> CellState {
+    pub(super) fn read(&self) -> CellState {
         /// A write takes nanoseconds, so a few tries nearly always get past it.
         const ATTEMPTS: usize = 16;
         for _ in 0..ATTEMPTS {
-            // Acquire pairs with the release fence and store in `write`.
+            // Acquire pairs with the last store in `write`.
             let before = self.version.load(Ordering::Acquire);
             let Some(owner) = OwnerId::from_raw(self.owner.load(Ordering::Acquire)) else {
                 return CellState::Free;
@@ -146,7 +166,8 @@ impl ClaimCell {
                 let channel = self.channel.load(Ordering::Relaxed);
                 let position = self.position.load(Ordering::Relaxed);
                 let count = self.count.load(Ordering::Relaxed);
-                // Keeps the second version load after the field loads.
+                // Pairs with the release stores of the fields and of `set_idle`, and keeps the
+                // second version load after the field loads.
                 fence(Ordering::Acquire);
                 if self.version.load(Ordering::Relaxed) == before
                     && self.owner.load(Ordering::Relaxed) == owner.raw()
@@ -176,7 +197,12 @@ impl ClaimCell {
     }
 
     fn release(&self) {
-        self.set_idle();
+        // Not `set_idle`: a dead owner may have left the version odd.
+        self.write(|cell| cell.kind.store(IDLE, Ordering::Release));
+        // Only a dead owner can have been counted as waiting. `waiters` is put right later,
+        // when nothing accounts for the difference any more.
+        let step = self.wait_step.load(Ordering::Relaxed);
+        self.wait_step.store(step.next_multiple_of(4), Ordering::Release);
         // Last, so that the next owner never inherits a busy cell.
         self.owner.store(0, Ordering::Release);
     }
@@ -190,6 +216,35 @@ impl Mapping {
                 cell.release();
             }
         }
+    }
+
+    /// How many of a channel's `waiters` belong to nobody, because their threads were killed.
+    /// `None` if threads kept starting and stopping to wait, so that we can't tell.
+    ///
+    /// Call after recovering dead processes, whose cells would otherwise still count. Under
+    /// `admin.lock`, subtracting the result from `waiters` is right even if others change it
+    /// meanwhile: what was leaked stays leaked.
+    pub(super) fn leaked_waiters(&self, channel: u32, waiters: &AtomicU32) -> Option<u32> {
+        const ATTEMPTS: usize = 50;
+        // Every change of `waiters` lies between two steps of the cell. So if no cell moved
+        // between the two passes, `waiters` held exactly the registered threads plus the leak.
+        // The acquire loads make this work: whoever sees a changed `waiters` also sees the
+        // step before that change, and whoever sees the step after it also sees the change.
+        let steps = || (0..MAX_CLAIM_CELLS).map(|index| self.claim_cell(index)).map(|cell| {
+            (cell.wait_step.load(Ordering::Acquire), cell.wait_channel.load(Ordering::Relaxed))
+        });
+        for _ in 0..ATTEMPTS {
+            let before: Vec<(u64, u32)> = steps().collect();
+            let on_channel = || before.iter().filter(|(step, on)| step % 4 != 0 && *on == channel);
+            if on_channel().any(|(step, _)| step % 4 != 2) {
+                continue; // Someone is just changing it.
+            }
+            let counted = waiters.load(Ordering::Acquire);
+            if steps().zip(&before).all(|(now, before)| now.0 == before.0) {
+                return Some(counted.saturating_sub(on_channel().count() as u32));
+            }
+        }
+        None
     }
 
     fn allocate_claim_cell(&self, owner: OwnerId) -> io::Result<usize> {
@@ -208,14 +263,21 @@ impl Mapping {
     }
 }
 
+/// Written twice per message, so it gets a cache line of its own: next to something that
+/// another thread uses, it would slow both down.
+#[derive(Default)]
+#[repr(align(128))]
+struct Busy(Cell<bool>);
+
 /// A cell that belongs to the current thread.
 struct ThreadCell {
     region: Weak<RegionCore>,
     /// `RegionCore::local_id`; cheaper to compare than the `Weak`.
     region_id: u64,
     index: usize,
-    /// Used by an `Operation` right now. A nested operation gets a cell of its own.
-    busy: bool,
+    /// Used by an `Operation` right now, which clears it. A nested operation gets a cell of
+    /// its own.
+    busy: Rc<Busy>,
 }
 
 #[derive(Default)]
@@ -250,37 +312,26 @@ pub struct Operation<'r> {
     index: usize,
     number: u64,
     announced: bool,
-    /// The cell belongs to this thread.
-    _not_send: PhantomData<*const ()>,
+    /// `ThreadCell::busy`. Being an `Rc`, it also keeps the operation on its thread.
+    busy: Rc<Busy>,
 }
 
 impl RegionCore {
     /// Start a send or receive. The first call in each thread allocates a cell; after that it
     /// touches only this thread's memory. Fails if the table is full, or after `fork()`.
+    #[inline]
     pub fn begin_operation(&self) -> io::Result<Operation<'_>> {
         self.check_usable()?;
-        let index = CELLS
+        let (index, busy) = CELLS
             .try_with(|cells| {
                 let cells = &mut cells.borrow_mut().0;
-                if let Some(cell) = cells
-                    .iter_mut()
-                    .find(|cell| cell.region_id == self.local_id && !cell.busy)
-                {
-                    cell.busy = true;
-                    return Ok(cell.index);
+                match cells.iter().find(|cell| cell.region_id == self.local_id && !cell.busy.0.get()) {
+                    Some(cell) => Ok((cell.index, Rc::clone(&cell.busy))),
+                    None => self.add_thread_cell(cells),
                 }
-                // A slow path anyway, so also forget regions that are closed.
-                cells.retain(|cell| cell.region.strong_count() > 0);
-                let index = self.map.allocate_claim_cell(self.owner)?;
-                cells.push(ThreadCell {
-                    region: self.weak.clone(),
-                    region_id: self.local_id,
-                    index,
-                    busy: true,
-                });
-                Ok(index)
             })
             .unwrap_or_else(|_| Err(io::Error::other("this thread is exiting")))?;
+        busy.0.set(true);
         let cell = self.map.claim_cell(index);
         Ok(Operation {
             core: self,
@@ -290,8 +341,23 @@ impl RegionCore {
             // number never comes back.
             number: cell.operation.load(Ordering::Relaxed).wrapping_add(1),
             announced: false,
-            _not_send: PhantomData,
+            busy,
         })
+    }
+
+    #[cold]
+    fn add_thread_cell(&self, cells: &mut Vec<ThreadCell>) -> io::Result<(usize, Rc<Busy>)> {
+        // Also forget regions that are closed.
+        cells.retain(|cell| cell.region.strong_count() > 0);
+        let index = self.map.allocate_claim_cell(self.owner)?;
+        let busy: Rc<Busy> = Rc::default();
+        cells.push(ThreadCell {
+            region: self.weak.clone(),
+            region_id: self.local_id,
+            index,
+            busy: Rc::clone(&busy),
+        });
+        Ok((index, busy))
     }
 
     /// Read one cell.
@@ -312,15 +378,35 @@ impl RegionCore {
 
 impl Operation<'_> {
     /// Say what this thread is about to claim. Replaces the previous announcement.
+    #[inline]
     pub fn announce(&mut self, kind: ClaimKind, channel: u32, position: u64, count: u64) {
-        self.announced = true;
+        let first = !std::mem::replace(&mut self.announced, true);
         self.cell.write(|cell| {
-            cell.operation.store(self.number, Ordering::Relaxed);
-            cell.kind.store(kind as u32, Ordering::Relaxed);
-            cell.channel.store(channel, Ordering::Relaxed);
-            cell.position.store(position, Ordering::Relaxed);
-            cell.count.store(count, Ordering::Relaxed);
+            // Release: see `write`. Relaxed loads: only this thread changes the cell.
+            if first {
+                cell.operation.store(self.number, Ordering::Release);
+            }
+            cell.kind.store(kind as u32, Ordering::Release);
+            // These two are nearly always the same as last time.
+            if cell.channel.load(Ordering::Relaxed) != channel {
+                cell.channel.store(channel, Ordering::Release);
+            }
+            if cell.count.load(Ordering::Relaxed) != count {
+                cell.count.store(count, Ordering::Release);
+            }
+            cell.position.store(position, Ordering::Release);
         });
+    }
+
+    /// Call before and after adding this thread to `channel`'s `waiters`, and again before and
+    /// after taking it off.
+    pub(crate) fn wait_step(&mut self, channel: u32) {
+        let step = self.cell.wait_step.load(Ordering::Relaxed);
+        if step % 4 == 0 {
+            self.cell.wait_channel.store(channel, Ordering::Relaxed);
+        }
+        // Release: see `leaked_waiters`. Only this thread changes it.
+        self.cell.wait_step.store(step.wrapping_add(1), Ordering::Release);
     }
 
     /// Index of the cell in use, for diagnostics.
@@ -341,14 +427,55 @@ impl Drop for Operation<'_> {
         if self.announced {
             self.cell.set_idle();
         }
-        let _ = CELLS.try_with(|cells| {
-            let cells = &mut cells.borrow_mut().0;
-            if let Some(cell) = cells
-                .iter_mut()
-                .find(|cell| cell.region_id == self.core.local_id && cell.index == self.index)
-            {
-                cell.busy = false;
-            }
+        self.busy.0.set(false);
+    }
+}
+
+/// Tells the region how many messages this process has taken off a channel without handing
+/// them to the application yet. If the process dies, recovery counts them as lost.
+///
+/// Uses a claim cell of its own, because the messages belong to no thread.
+pub(crate) struct HeldMessages {
+    handle: Arc<ChannelHandle>,
+    index: usize,
+}
+
+impl HeldMessages {
+    /// Fails if the table is full.
+    pub(crate) fn new(handle: Arc<ChannelHandle>) -> io::Result<Self> {
+        let core = handle.region();
+        core.check_usable()?;
+        let index = core.map.allocate_claim_cell(core.owner)?;
+        Ok(Self { handle, index })
+    }
+
+    /// `&mut`, because only one thread at a time may write a cell.
+    pub(crate) fn set(&mut self, count: usize) {
+        self.handle.region().map.claim_cell(self.index).write(|cell| {
+            cell.kind.store(ClaimKind::Holding as u32, Ordering::Release);
+            cell.channel.store(self.handle.channel(), Ordering::Release);
+            cell.position.store(0, Ordering::Release);
+            cell.count.store(count as u64, Ordering::Release);
         });
+    }
+}
+
+impl Drop for HeldMessages {
+    fn drop(&mut self) {
+        let core = self.handle.region();
+        // After a fork the shared cell belongs to the parent.
+        if core.check_fork().is_ok() {
+            core.map.claim_cell(self.index).release();
+        }
+    }
+}
+
+impl ClaimCell {
+    /// Forget the messages that dead process `owner` held. Does nothing if the cell has
+    /// another owner by now.
+    pub(super) fn clear_held(&self, owner: OwnerId) {
+        if self.owner.load(Ordering::Acquire) == owner.raw() {
+            self.write(|cell| cell.count.store(0, Ordering::Release));
+        }
     }
 }

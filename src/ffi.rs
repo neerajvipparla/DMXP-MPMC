@@ -5,6 +5,7 @@
 
 use crate::error::DmxpError;
 use crate::Core::alloc::SharedMemoryAllocator;
+use crate::Core::region::claims::HeldMessages;
 use crate::MPMC::ChannelBuilder;
 use crate::MPMC::Consumer;
 use crate::MPMC::Producer;
@@ -47,12 +48,36 @@ pub struct ConsumerHandle {
     inner: Consumer,
     /// Messages taken off the queue that the caller has not received yet,
     /// because their buffer was too small. Oldest first.
-    pending: Mutex<VecDeque<Message>>,
+    pending: Mutex<Pending>,
     /// `pending.len()`, so the normal receive path takes no lock.
     pending_len: AtomicUsize,
 }
 
 type Message = (MessageMeta, Vec<u8>);
+
+#[derive(Default)]
+struct Pending {
+    messages: VecDeque<Message>,
+    /// Lets others count these messages as lost if this process dies. Exists only while there
+    /// are any, and not if the shared table is full.
+    shared_count: Option<HeldMessages>,
+}
+
+impl Pending {
+    /// Call after each change.
+    fn update_count(&mut self, consumer: &Consumer) {
+        if self.messages.is_empty() {
+            self.shared_count = None;
+            return;
+        }
+        if self.shared_count.is_none() {
+            self.shared_count = consumer.held_messages().ok().flatten();
+        }
+        if let Some(count) = &mut self.shared_count {
+            count.set(self.messages.len());
+        }
+    }
+}
 
 /// Structure to return metadata to FFI caller
 /// Must match simple layout for C
@@ -435,10 +460,11 @@ impl ConsumerHandle {
             return Some(fail_io(&err));
         }
         let mut pending = self.pending.lock();
-        let code = out.write(pending.front()?);
+        let code = out.write(pending.messages.front()?);
         if code == DMXP_SUCCESS && !keep {
-            pending.pop_front();
-            self.pending_len.store(pending.len(), Ordering::Release);
+            pending.messages.pop_front();
+            pending.update_count(&self.inner);
+            self.pending_len.store(pending.messages.len(), Ordering::Release);
         }
         Some(code)
     }
@@ -448,8 +474,9 @@ impl ConsumerHandle {
         let code = out.write(&message);
         if code != DMXP_SUCCESS {
             let mut pending = self.pending.lock();
-            pending.push_back(message);
-            self.pending_len.store(pending.len(), Ordering::Release);
+            pending.messages.push_back(message);
+            pending.update_count(&self.inner);
+            self.pending_len.store(pending.messages.len(), Ordering::Release);
         }
         code
     }
@@ -465,7 +492,7 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
         {
             Ok(inner) => Box::into_raw(Box::new(ConsumerHandle {
                 inner,
-                pending: Mutex::new(VecDeque::new()),
+                pending: Mutex::default(),
                 pending_len: AtomicUsize::new(0),
             })),
             Err(e) => {
@@ -480,7 +507,8 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
 ///
 /// # Arguments
 /// * `timeout_ms` -
-///     - negative: Blocking (wait forever)
+///     - negative: Blocking. `DMXP_ERROR_DISCONNECTED` if the channel is empty and has had
+///       no live producer for 5 seconds; call again to keep waiting
 ///     -  0: Non-blocking (return immediately)
 ///     - >0: Wait for X milliseconds
 /// * `out_len` - In: the size of `out_buf`. Out: the size of the message.
@@ -583,7 +611,7 @@ pub unsafe extern "C" fn dmxp_consumer_peek_timeout(
         let consumer = &handle.inner;
         let peeked = match u64::try_from(timeout_ms) {
             // negative: no deadline
-            Err(_) => consumer.peek_timeout(Duration::MAX),
+            Err(_) => consumer.peek_blocking().map(Some),
             Ok(0) => consumer.peek(),
             Ok(ms) => consumer.peek_timeout(Duration::from_millis(ms)),
         };

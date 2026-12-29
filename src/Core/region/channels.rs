@@ -55,6 +55,14 @@ impl ChannelHandle {
     pub fn role(&self) -> Role {
         self.role
     }
+
+    pub(crate) fn region(&self) -> &RegionCore {
+        &self.region
+    }
+
+    pub(crate) fn channel(&self) -> u32 {
+        self.channel
+    }
 }
 
 impl Drop for ChannelHandle {
@@ -78,16 +86,16 @@ fn invalid(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.into())
 }
 
-fn is_active(map: &Mapping, channel: usize) -> bool {
-    map.channel_ext(channel).state.load(Ordering::Acquire) == channel_state::ACTIVE
-}
-
 impl Mapping {
+    pub(super) fn is_active(&self, channel: usize) -> bool {
+        self.channel_ext(channel).state.load(Ordering::Acquire) == channel_state::ACTIVE
+    }
+
     /// RETIRED was published under admin.lock. Change every active signal even
     /// if a waiter is between checking the state and entering the kernel.
     pub(super) fn wake_after_reset(&self) {
         for channel in 0..MAX_CHANNELS {
-            if is_active(self, channel) {
+            if self.is_active(channel) {
                 // SAFETY: the channel table stays mapped throughout reset.
                 let signal = unsafe { &(*self.channel_ptr(channel)).signal };
                 signal.fetch_add(1, Ordering::Release);
@@ -108,7 +116,7 @@ impl Mapping {
     }
 
     pub(super) fn channel_count(&self) -> usize {
-        (0..MAX_CHANNELS).filter(|&id| is_active(self, id)).count()
+        (0..MAX_CHANNELS).filter(|&id| self.is_active(id)).count()
     }
 
     /// The header field is only for outside readers. We count the states instead.
@@ -122,12 +130,12 @@ impl Mapping {
     pub(super) fn next_free_channel(&self) -> Option<usize> {
         let next = (0..MAX_CHANNELS)
             .rev()
-            .find(|&id| is_active(self, id))
+            .find(|&id| self.is_active(id))
             .map_or(0, |highest| highest + 1);
         if next < MAX_CHANNELS {
             return Some(next);
         }
-        (0..MAX_CHANNELS).find(|&id| !is_active(self, id))
+        (0..MAX_CHANNELS).find(|&id| !self.is_active(id))
     }
 
     /// Offset of the first byte after every channel band. Fails if a channel is corrupt,
@@ -244,7 +252,7 @@ impl RegionCore {
                     MAX_CHANNELS - 1
                 )));
             }
-            Some(id) if is_active(&self.map, id as usize) => return Ok(id),
+            Some(id) if self.map.is_active(id as usize) => return Ok(id),
             Some(id) => id as usize,
             None => self
                 .map
@@ -293,7 +301,7 @@ impl RegionCore {
             if self.map.liveness(&self.dir, owner) != Liveness::Dead {
                 return Err(DmxpError::Busy("channel").into());
             }
-            recovery::recover_process(&self.map, guard, owner);
+            recovery::recover_process(&self.map, &self.dir, guard, owner);
         }
         // SAFETY: geometry checked the entry and band. No handles remain and
         // admin.lock prevents opening the channel or reusing its slots.
@@ -367,7 +375,7 @@ impl Region {
     ) -> io::Result<ChannelHandle> {
         self.check_guard(guard)?;
         let index = channel as usize;
-        if index >= MAX_CHANNELS || !is_active(&self.map, index) {
+        if index >= MAX_CHANNELS || !self.map.is_active(index) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("Channel {channel} not found"),

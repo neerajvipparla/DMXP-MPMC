@@ -260,6 +260,11 @@ impl Mapping {
         unsafe { &*(self.shm.as_ptr().add(offset) as *const ClaimCell) }
     }
 
+    pub(super) fn recovery_log(&self) -> &RecoveryLog {
+        // SAFETY: as for `process`.
+        unsafe { &*(self.shm.as_ptr().add(RECOVERY_LOG_OFFSET) as *const RecoveryLog) }
+    }
+
     /// Panics if `channel` is out of range, like `process`.
     pub(super) fn channel_ptr(&self, channel: usize) -> *mut ChannelEntry {
         assert!(channel < MAX_CHANNELS);
@@ -270,6 +275,12 @@ impl Mapping {
     pub(super) fn channel_ext(&self, channel: usize) -> &ChannelExt {
         // SAFETY: valid pointer, and the changing fields are atomic.
         unsafe { &*addr_of!((*self.channel_ptr(channel)).ext) }
+    }
+
+    /// Panics if `channel` is out of range, like `process`.
+    pub(super) fn waiters(&self, channel: u32) -> &AtomicU32 {
+        // SAFETY: valid pointer, and the field is atomic.
+        unsafe { &*addr_of!((*self.channel_ptr(channel as usize)).waiters) }
     }
 
     /// Where an `ACTIVE` channel lives, after checking that it fits in the region.

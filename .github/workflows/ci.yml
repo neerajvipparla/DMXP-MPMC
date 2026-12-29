@@ -67,6 +67,10 @@ jobs:
       - name: Test
         run: cargo test --no-fail-fast -- --test-threads=1
 
+      # Every interleaving of small models of the claim and wakeup protocols.
+      - name: Model-check
+        run: cargo test --release --features loom --test loom_model
+
       # Not blocking yet: the existing code has warnings.
       - name: Clippy
         continue-on-error: true

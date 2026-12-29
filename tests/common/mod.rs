@@ -97,7 +97,13 @@ impl TestChild {
 
     /// Spawn a child, wait until it runs, and let it open `region`.
     pub fn with_region(region: &TestRegion, size: usize) -> Self {
-        let mut child = Self::spawn();
+        Self::with_failpoint(region, size, "")
+    }
+
+    /// Like `with_region`, with `DMXP_FAILPOINT` set.
+    pub fn with_failpoint(region: &TestRegion, size: usize, failpoint: &str) -> Self {
+        let mut child =
+            Self::spawn_with(&[("DMXP_FAILPOINT", failpoint), ("DMXP_REGION", &region.0)]);
         child.answer();
         child.ok(&format!("open {} {size}", region.0));
         child
@@ -215,6 +221,24 @@ pub fn run_child() {
                 .unwrap()
                 .send(vec![number(1) as u8; number(2)])
                 .map(|()| "ok".into()),
+            // batch <byte> <length> <count>
+            "batch" => {
+                let message = vec![number(1) as u8; number(2)];
+                let batch = vec![&message[..]; number(3)];
+                producer.as_ref().unwrap().send_batch(&batch).map(|()| "ok".into())
+            }
+            "receive_blocking" => consumer
+                .as_ref()
+                .unwrap()
+                .receive_blocking()
+                .map(|data| format!("{} {}", data[0], data.len())),
+            // hold <channel>: receive a message through the C interface into a buffer that is
+            // too small, so that the handle keeps it
+            "hold" => Ok(hold_message(number(1) as u32)),
+            // flood <producer number> <file>: send until killed. See `stress_message`.
+            "flood" => flood(producer.as_ref().unwrap(), number(1) as u64, words[2]),
+            // drain <file>: receive until killed
+            "drain" => drain(consumer.as_ref().unwrap(), words[1]),
             "receive" => consumer.as_ref().unwrap().receive().map(|message| match message {
                 Some(data) => format!("{} {}", data[0], data.len()),
                 None => "empty".into(),
@@ -265,6 +289,67 @@ pub fn run_child() {
         };
         println!("{MARK}{}", answer.unwrap_or_else(|err| describe(&err)));
     }
+}
+
+/// Message `sequence` of a stress-test producer. Everything in it follows from its ID, so a
+/// receiver can tell if anything is wrong with it. About 1 in 64 is large, unless
+/// `DMXP_STRESS_SMALL` is set.
+pub fn stress_message(id: u64) -> Vec<u8> {
+    let mix = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+    let large = mix % 64 == 0 && std::env::var_os("DMXP_STRESS_SMALL").is_none();
+    let length = if large { 2000 + mix % 8000 } else { 8 + mix % 200 } as usize;
+    let mut message = vec![id as u8 ^ 0x5A; length];
+    message[..8].copy_from_slice(&id.to_le_bytes());
+    message
+}
+
+fn log_file(path: &str) -> std::fs::File {
+    std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap()
+}
+
+/// Writes the ID of each message to `path` once `send` has succeeded. Never returns.
+fn flood(producer: &Producer, number: u64, path: &str) -> ! {
+    let mut sent = log_file(path);
+    for id in (number << 32).. {
+        let message = stress_message(id);
+        while let Err(err) = producer.send(&message) {
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+            std::thread::yield_now();
+        }
+        sent.write_all(&id.to_le_bytes()).unwrap();
+    }
+    unreachable!()
+}
+
+/// Writes the ID of each message to `path`, or `u64::MAX` if it is damaged. Never returns.
+fn drain(consumer: &Consumer, path: &str) -> ! {
+    let mut received = log_file(path);
+    loop {
+        let id = match consumer.receive_timeout(Duration::from_millis(50)) {
+            Ok(Some(message)) => {
+                let id = u64::from_le_bytes(message[..8].try_into().unwrap());
+                if message == stress_message(id) { id } else { u64::MAX }
+            }
+            Ok(None) => continue,
+            Err(err) => {
+                eprintln!("receive: {err}");
+                u64::MAX
+            }
+        };
+        received.write_all(&id.to_le_bytes()).unwrap();
+    }
+}
+
+fn hold_message(channel: u32) -> String {
+    use dmxp_mpmc::ffi::{dmxp_consumer_new, dmxp_consumer_receive_ext};
+    let (mut buffer, mut length) = ([0u8; 1], 1);
+    // SAFETY: the handle is checked and never freed; the buffer has the length we pass.
+    let code = unsafe {
+        let handle = dmxp_consumer_new(channel);
+        assert!(!handle.is_null());
+        dmxp_consumer_receive_ext(handle, 0, buffer.as_mut_ptr(), &mut length, std::ptr::null_mut())
+    };
+    format!("{code} {length}")
 }
 
 /// Fork. The new process tries to use `region`, reports through a pipe, and then sleeps

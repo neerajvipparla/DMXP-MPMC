@@ -26,6 +26,12 @@ sha2 = "0.10"
 # sfb = { package = "stable-fragmented-buffer", git = "https://github.com/neerajchowdary889/stable-fragmented-buffer", branch = "main" }
 sfb = { package = "stable-fragmented-buffer", path = "../stable-fragmented-buffer" }
 
+# Only for tests/loom_model.rs.
+loom = { version = "0.7", optional = true }
+
+[features]
+loom = ["dep:loom"]
+
 [lib]
 name = "dmxp_mpmc"
 path = "src/lib.rs"
@@ -34,3 +40,7 @@ crate-type = ["cdylib", "rlib"]
 [[bench]]
 name = "queue"
 harness = false
+
+[[test]]
+name = "loom_model"
+required-features = ["loom"]

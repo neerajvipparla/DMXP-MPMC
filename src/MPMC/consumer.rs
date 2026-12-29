@@ -1,7 +1,8 @@
 // src/MPMC/consumer.rs
 
+use crate::error::DmxpError;
+use crate::Core::region::claims::HeldMessages;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,12 @@ use std::time::{Duration, Instant};
 /// together. With one every 3 us, 2 us of polling halved the median latency.
 const SPIN: Duration = Duration::from_micros(2);
 
+/// While blocked on an empty channel, look for live producers this often.
+const PRODUCER_CHECK: Duration = Duration::from_millis(100);
+
+/// How long a blocking receive waits without any live producer, unless configured otherwise.
+pub const DISCONNECT_AFTER: Duration = Duration::from_secs(5);
+
 /// A consumer for receiving messages from a shared memory channel.
 /// The consumer is responsible for reading messages from the ring buffer
 /// and managing the lifecycle of the shared memory region.
@@ -17,8 +24,8 @@ pub struct Consumer {
     _allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
     channel: crate::Core::alloc::ChannelPartition,
     channel_id: u32,
-    producer_alive: Arc<AtomicBool>,
-    last_message_time: Arc<std::sync::atomic::AtomicI64>,
+    /// See `ChannelBuilder::with_disconnect_after`.
+    disconnect_after: Option<Duration>,
 }
 
 impl Clone for Consumer {
@@ -27,8 +34,7 @@ impl Clone for Consumer {
             _allocator: self._allocator.clone(),
             channel: self.channel.clone(),
             channel_id: self.channel_id,
-            producer_alive: self.producer_alive.clone(),
-            last_message_time: self.last_message_time.clone(),
+            disconnect_after: self.disconnect_after,
         }
     }
 }
@@ -38,31 +44,13 @@ impl Consumer {
         allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
         channel: crate::Core::alloc::ChannelPartition,
         channel_id: u32,
+        disconnect_after: Option<Duration>,
     ) -> Self {
         Self {
             _allocator: allocator,
             channel,
             channel_id,
-            producer_alive: Arc::new(AtomicBool::new(true)),
-            last_message_time: Arc::new(std::sync::atomic::AtomicI64::new(0)),
-        }
-    }
-
-    /// Create a consumer with a shared lifecycle flag.
-    /// The `alive_flag` should be the same Arc shared with the Producer
-    /// so the consumer can detect when the producer terminates via its Drop impl.
-    pub(crate) fn new_with_lifecycle(
-        allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-        channel: crate::Core::alloc::ChannelPartition,
-        channel_id: u32,
-        alive_flag: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            _allocator: allocator,
-            channel,
-            channel_id,
-            producer_alive: alive_flag,
-            last_message_time: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            disconnect_after,
         }
     }
 
@@ -70,22 +58,12 @@ impl Consumer {
         self.channel.region().check_usable()
     }
 
-    /// Updates the last message timestamp to now
-    fn update_last_message_time(&self) {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        self.last_message_time.store(now, Ordering::Release);
-    }
-
     /// Receives a message from the channel if one is available.
     ///
     /// # Returns
     /// * `Ok(Some(data))` if a message was received
     /// * `Ok(None)` if no message is available
-    /// * `Err(io::Error)` if the producer has terminated or an error occurred
+    /// * `Err(io::Error)` if an error occurred. An unreadable message is one, once
     pub fn receive(&self) -> std::io::Result<Option<Vec<u8>>> {
         self.receive_with_meta()
             .map(|opt| opt.map(|(_, payload)| payload))
@@ -93,38 +71,53 @@ impl Consumer {
 
     /// Receives a message and metadata from the channel if one is available.
     pub fn receive_with_meta(&self) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
-        let buffer = self.channel.buffer();
-
-        match buffer.dequeue()? {
-            Some((meta, payload)) => {
-                self.update_last_message_time();
-                Ok(Some((meta, payload)))
-            }
-            None => {
-                // Check if producer is still alive
-                if !self.is_producer_alive() {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "Producer has terminated",
-                    ));
-                }
-                Ok(None)
-            }
-        }
+        self.channel.buffer().dequeue()
     }
 
-    /// Receives a message, blocking until one is available or the producer terminates.
+    /// Receives a message, blocking until one is available.
+    ///
+    /// Fails with [`DmxpError::Disconnected`] if the channel is empty and no live process has
+    /// had a producer for it for 5 seconds, or as long as
+    /// [`ChannelBuilder::with_disconnect_after`](crate::MPMC::ChannelBuilder::with_disconnect_after)
+    /// says. The handle stays usable: call again to wait for a new producer.
     pub fn receive_blocking(&self) -> std::io::Result<Vec<u8>> {
         self.receive_blocking_with_meta()
             .map(|(_, payload)| payload)
     }
 
-    /// Receives a message and metadata, blocking until one is available.
+    /// Like [`receive_blocking`](Self::receive_blocking), with the message's metadata.
     pub fn receive_blocking_with_meta(&self) -> std::io::Result<(MessageMeta, Vec<u8>)> {
+        self.block_on(|| self.receive_with_meta())
+    }
+
+    /// Call `attempt` until it returns something, or until the producers are gone.
+    fn block_on<T>(
+        &self,
+        mut attempt: impl FnMut() -> std::io::Result<Option<T>>,
+    ) -> std::io::Result<T> {
+        let mut alone_since = None;
         loop {
-            // Without a deadline there is always a message or an error.
-            if let Some(message) = self.wait_until(None, || self.receive_with_meta())? {
-                return Ok(message);
+            let next_check = Instant::now() + PRODUCER_CHECK;
+            if let Some(value) = self.wait_until(Some(next_check), &mut attempt)? {
+                return Ok(value);
+            }
+            let Some(grace) = self.disconnect_after else {
+                continue;
+            };
+            if self.channel.region().has_producer(self.channel_id) {
+                alone_since = None;
+                continue;
+            }
+            if alone_since.get_or_insert_with(Instant::now).elapsed() < grace {
+                continue;
+            }
+            // The last producer may have sent something between our last attempt and closing.
+            if let Some(value) = attempt()? {
+                return Ok(value);
+            }
+            // Otherwise a dead producer's slot is in the way, and recovery is still to come.
+            if self.channel.buffer().is_empty() {
+                return Err(DmxpError::Disconnected.into());
             }
         }
     }
@@ -162,27 +155,6 @@ impl Consumer {
         }
     }
 
-    /// Checks if the producer is still alive
-    fn is_producer_alive(&self) -> bool {
-        // If we've received a message recently, assume the producer is still alive
-        let last_msg_time = self.last_message_time.load(Ordering::Acquire);
-        if last_msg_time > 0 {
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64;
-
-            // If we've received a message in the last 5 seconds, assume producer is alive
-            if now - last_msg_time < 5 {
-                return true;
-            }
-        }
-
-        // Fall back to the keep-alive flag
-        self.producer_alive.load(Ordering::Acquire)
-    }
-
     /// Receives a message from the channel, waiting up to the specified timeout.
     ///
     /// # Arguments
@@ -191,7 +163,7 @@ impl Consumer {
     /// # Returns
     /// * `Ok(Some(data))` if a message was received
     /// * `Ok(None)` if the timeout was reached
-    /// * `Err(io::Error)` if the producer has terminated or an error occurred
+    /// * `Err(io::Error)` if an error occurred
     pub fn receive_timeout(&self, timeout: Duration) -> std::io::Result<Option<Vec<u8>>> {
         self.receive_timeout_with_meta(timeout)
             .map(|opt| opt.map(|(_, payload)| payload))
@@ -228,16 +200,23 @@ impl Consumer {
         Ok(found)
     }
 
+    /// Like [`peek`](Self::peek), but blocks. Ends as [`receive_blocking`](Self::receive_blocking)
+    /// does if the producers are gone.
+    pub fn peek_blocking(&self) -> std::io::Result<(MessageMeta, Vec<u8>)> {
+        let message = self.block_on(|| self.peek())?;
+        // As in `peek_timeout`.
+        self.channel.buffer().pass_on_wake();
+        Ok(message)
+    }
+
+    /// Keep count of messages that were received but not handed on. See `HeldMessages`.
+    pub(crate) fn held_messages(&self) -> std::io::Result<Option<HeldMessages>> {
+        let handle = self.channel.buffer().handle.clone();
+        handle.map(HeldMessages::new).transpose()
+    }
+
     /// Returns the channel ID for this consumer
     pub fn channel_id(&self) -> u32 {
         self.channel_id
-    }
-
-    /// Returns a reference to the producer alive flag
-    ///
-    /// This can be used to check if the producer is still alive.
-    /// When the producer drops, this flag will be set to false.
-    pub fn producer_alive(&self) -> &Arc<AtomicBool> {
-        &self.producer_alive
     }
 }

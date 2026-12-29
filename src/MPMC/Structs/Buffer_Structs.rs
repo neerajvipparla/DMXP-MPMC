@@ -17,10 +17,22 @@ pub struct MessageMeta {
     pub payload_len: u32,
     /// 0 = inline payload, 1 = overflow (BlobHandle stored in payload).
     /// Uses u8 instead of bool for guaranteed C ABI stability.
+    /// [`ABANDONED`] in a slot whose producer died before publishing it.
     pub overflow: u8,
 }
 
+/// Value of `MessageMeta::overflow` in a slot that holds no message. Crash recovery
+/// publishes it in place of a dead producer's message, and consumers skip it. Senders can't
+/// produce it: the ring sets `overflow` itself.
+pub const ABANDONED: u8 = 2;
+
 impl MessageMeta {
+    /// Whether consumers must skip this slot.
+    #[inline]
+    pub fn is_abandoned(&self) -> bool {
+        self.overflow == ABANDONED
+    }
+
     /// Check if this message is overflowed to SFB.
     #[inline]
     pub fn is_overflow(&self) -> bool {

@@ -1,0 +1,293 @@
+//! Loom models of the lock-free protocols: every interleaving, and every reordering that the
+//! memory model allows, of a few threads.
+//!
+//! These are models. They repeat the steps and orderings of the real code, whose atomics live
+//! in shared memory where loom's can't. If you change the originals, change them here:
+//! - `ClaimCell::write`, `set_idle` and `read`, `RingBuffer::claim_tail` and `publish`, `repair_channel`
+//! - `RingBuffer::wait_for_data` and `signal_consumers`
+//! - `Operation::wait_step` and `Mapping::leaked_waiters`
+//!
+//! The `should_panic` tests break one step each, to show that the model would notice.
+//!
+//! Run with `cargo test --release --features loom --test loom_model`.
+
+use loom::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering::*};
+use loom::sync::{Arc, Condvar, Mutex};
+use loom::thread;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Bug {
+    None,
+    AnnounceAfterClaim,
+    RelaxedClaim,
+    NoSecondLook,
+    IdleBeforePublishing,
+    NoProducerFence,
+    NoConsumerFence,
+    NoFirstStep,
+    OnePass,
+}
+
+// ── Claims ───────────────────────────────────────────────────────────────────
+
+const IDLE: u64 = u64::MAX;
+
+/// A claim cell. Kind, channel and count are left out: `position` is `IDLE` or one position.
+struct Cell {
+    version: AtomicU64,
+    position: AtomicU64,
+}
+
+impl Cell {
+    /// `changing`: the next odd version. The owner knows it. If it loaded the version, loom
+    /// would try far fewer interleavings: it only looks at the last access to an atomic when
+    /// it decides what may conflict, and that would then be the owner's own.
+    fn write(&self, changing: u64, position: u64) {
+        self.version.store(changing, Relaxed);
+        self.position.store(position, Release);
+        self.version.store(changing + 1, Release);
+    }
+
+    fn set_idle(&self) {
+        self.position.store(IDLE, Release);
+    }
+
+    /// `None` if it is changing.
+    fn read(&self) -> Option<u64> {
+        let before = self.version.load(Acquire);
+        if before & 1 == 1 {
+            return None;
+        }
+        let position = self.position.load(Relaxed);
+        fence(Acquire);
+        (self.version.load(Relaxed) == before).then_some(position)
+    }
+}
+
+struct Ring {
+    tail: AtomicU64,
+    sequence: [AtomicU64; 2],
+    cells: [Cell; 2],
+}
+
+/// One producer sends one message. It never dies, so nobody may touch its slot.
+fn send(ring: &Ring, cell: &Cell, bug: Bug) {
+    // Starts with a guess instead of a load, for the same reason as in `Cell::write`. A wrong
+    // one fails like any other stale value.
+    let (mut tail, mut version) = (0, 1);
+    loop {
+        if bug != Bug::AnnounceAfterClaim {
+            cell.write(version, tail);
+        }
+        let success = if bug == Bug::RelaxedClaim { Relaxed } else { AcqRel };
+        if let Err(actual) = ring.tail.compare_exchange(tail, tail + 1, success, Relaxed) {
+            tail = actual;
+            version += 2;
+            continue;
+        }
+        if bug == Bug::AnnounceAfterClaim {
+            cell.write(version, tail);
+        }
+        if bug == Bug::IdleBeforePublishing {
+            cell.set_idle();
+        }
+        ring.sequence[tail as usize].store(tail + 1, Release);
+        cell.set_idle();
+        return;
+    }
+}
+
+/// `repair_channel`, when every owner is alive.
+fn look_for_abandoned(ring: &Ring, bug: Bug) {
+    let tail = ring.tail.load(Acquire);
+    for position in 0..tail {
+        let sequence = &ring.sequence[position as usize];
+        if sequence.load(Acquire) != position {
+            continue;
+        }
+        if ring.cells.iter().any(|cell| cell.read().is_none_or(|covered| covered == position)) {
+            continue;
+        }
+        let finished = bug != Bug::NoSecondLook && sequence.load(Acquire) != position;
+        assert!(finished, "took the slot of a live producer");
+    }
+}
+
+/// `preemptions` limits how often a running thread is interrupted; `None` tries everything.
+fn check_claims(producers: usize, bug: Bug, preemptions: Option<usize>) {
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = preemptions;
+    model.check(move || {
+        let cell = || Cell { version: AtomicU64::new(0), position: AtomicU64::new(IDLE) };
+        let ring = Arc::new(Ring {
+            tail: AtomicU64::new(0),
+            sequence: [AtomicU64::new(0), AtomicU64::new(1)],
+            cells: [cell(), cell()],
+        });
+        let producers: Vec<_> = (0..producers)
+            .map(|index| {
+                let ring = Arc::clone(&ring);
+                thread::spawn(move || send(&ring, &ring.cells[index], bug))
+            })
+            .collect();
+        look_for_abandoned(&ring, bug);
+        // Without this, loom ends a run when this thread does, and tries almost nothing.
+        for producer in producers {
+            producer.join().unwrap();
+        }
+    });
+}
+
+#[test]
+fn a_live_claim_is_never_taken() {
+    check_claims(1, Bug::None, None);
+}
+
+/// The loser announces a second position after losing the first.
+#[test]
+fn competing_live_claims_are_never_taken() {
+    check_claims(2, Bug::None, Some(3));
+}
+
+#[test]
+#[should_panic(expected = "took the slot of a live producer")]
+fn announcing_after_the_claim_is_caught() {
+    check_claims(1, Bug::AnnounceAfterClaim, None);
+}
+
+#[test]
+#[should_panic(expected = "took the slot of a live producer")]
+fn a_claim_without_release_is_caught() {
+    check_claims(1, Bug::RelaxedClaim, None);
+}
+
+#[test]
+#[should_panic(expected = "took the slot of a live producer")]
+fn skipping_the_second_look_is_caught() {
+    check_claims(1, Bug::NoSecondLook, None);
+}
+
+#[test]
+#[should_panic(expected = "took the slot of a live producer")]
+fn going_idle_before_publishing_is_caught() {
+    check_claims(1, Bug::IdleBeforePublishing, None);
+}
+
+// ── Waking ───────────────────────────────────────────────────────────────────
+
+struct Channel {
+    published: AtomicU32,
+    signal: AtomicU32,
+    waiters: AtomicU32,
+    /// Stands for the kernel, which compares the word and goes to sleep in one step.
+    kernel: Mutex<()>,
+    sleepers: Condvar,
+}
+
+/// A missed wakeup leaves the consumer asleep for ever, which loom reports as a deadlock.
+/// The real code would sleep for `MAX_SLEEP`.
+fn check_wakeup(bug: Bug) {
+    loom::model(move || {
+        let channel = Arc::new(Channel {
+            published: AtomicU32::new(0),
+            signal: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            kernel: Mutex::new(()),
+            sleepers: Condvar::new(),
+        });
+        let producer = {
+            let channel = Arc::clone(&channel);
+            thread::spawn(move || {
+                channel.published.store(1, Release);
+                if bug != Bug::NoProducerFence {
+                    fence(SeqCst);
+                }
+                if channel.waiters.load(Relaxed) > 0 {
+                    channel.signal.fetch_add(1, Release);
+                    let _kernel = channel.kernel.lock().unwrap();
+                    channel.sleepers.notify_one();
+                }
+            })
+        };
+        let seen = channel.signal.load(Acquire);
+        channel.waiters.fetch_add(1, AcqRel);
+        if bug != Bug::NoConsumerFence {
+            fence(SeqCst);
+        }
+        if channel.published.load(Acquire) == 0 {
+            let kernel = channel.kernel.lock().unwrap();
+            if channel.signal.load(Acquire) == seen {
+                drop(channel.sleepers.wait(kernel).unwrap());
+            }
+            assert_eq!(channel.published.load(Acquire), 1, "woken for nothing");
+        }
+        channel.waiters.fetch_sub(1, AcqRel);
+        producer.join().unwrap();
+    });
+}
+
+#[test]
+fn no_wakeup_is_missed() {
+    check_wakeup(Bug::None);
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn a_missing_producer_fence_is_caught() {
+    check_wakeup(Bug::NoProducerFence);
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn a_missing_consumer_fence_is_caught() {
+    check_wakeup(Bug::NoConsumerFence);
+}
+
+// ── Leaked waiters ───────────────────────────────────────────────────────────
+
+/// One waiter was killed earlier. While another one comes and goes, an answer must be right.
+fn check_leaked_waiters(bug: Bug) {
+    loom::model(move || {
+        let shared = Arc::new((AtomicU64::new(0), AtomicU32::new(1)));
+        let waiter = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let (step, waiters) = &*shared;
+                if bug != Bug::NoFirstStep {
+                    step.store(1, Release);
+                }
+                waiters.fetch_add(1, AcqRel);
+                step.store(2, Release);
+                step.store(3, Release);
+                waiters.fetch_sub(1, AcqRel);
+                step.store(4, Release);
+            })
+        };
+        let (step, waiters) = &*shared;
+        let before = step.load(Acquire);
+        if before % 4 == 0 || before % 4 == 2 {
+            let counted = waiters.load(Acquire);
+            if bug == Bug::OnePass || step.load(Acquire) == before {
+                assert_eq!(counted - (before % 4 == 2) as u32, 1, "wrong number of leaked waiters");
+            }
+        }
+        waiter.join().unwrap();
+    });
+}
+
+#[test]
+fn only_leaked_waiters_are_removed() {
+    check_leaked_waiters(Bug::None);
+}
+
+#[test]
+#[should_panic(expected = "wrong number of leaked waiters")]
+fn changing_waiters_without_a_step_before_it_is_caught() {
+    check_leaked_waiters(Bug::NoFirstStep);
+}
+
+#[test]
+#[should_panic(expected = "wrong number of leaked waiters")]
+fn looking_at_the_steps_only_once_is_caught() {
+    check_leaked_waiters(Bug::OnePass);
+}
