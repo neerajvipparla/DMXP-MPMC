@@ -637,6 +637,36 @@ fn a_slot_is_kept_while_a_live_or_unknown_process_covers_it() {
     }
 }
 
+/// The bystander never opens the channel that needs recovery.
+#[cfg(debug_assertions)]
+#[test]
+#[serial]
+fn a_process_frozen_at_any_step_doesnt_stop_recovery_of_other_channels() {
+    for step in ["cell.changing", "send.announced", "send.claimed", "cell.clearing"] {
+        for lease_lost in [false, true] {
+            let context = format!("{step}, lease lost: {lease_lost}");
+            let setup = Setup::new("frozen");
+            let mut bystander = TestChild::with_failpoint(&setup.region, MB, &format!("stop:{step}"));
+            bystander.ok("producer 1 4");
+            let index = setup.mine.processes().iter().find(|p| p.pid == bystander.pid()).unwrap().owner.index();
+            bystander.send("send 1 10");
+            bystander.wait_until_stopped();
+            if lease_lost {
+                let lease = setup.region.names().lock_dir().unwrap().join(format!("lease.{index}"));
+                std::fs::remove_file(lease).unwrap();
+            }
+
+            let mut victim = setup.child("send.claimed");
+            victim.send("send 7 10");
+            victim.killed_by();
+            setup.producer.send([b'b'; 6]).unwrap();
+            let received = setup.consumer.receive_timeout(PATIENCE).unwrap();
+            assert_eq!(received, Some(vec![b'b'; 6]), "{context}");
+            assert_eq!(setup.counters().recovered_slots, 1, "{context}");
+        }
+    }
+}
+
 fn provoke_after_death(setup: &Setup) {
     setup.mine.recover().unwrap();
     let start = Instant::now();

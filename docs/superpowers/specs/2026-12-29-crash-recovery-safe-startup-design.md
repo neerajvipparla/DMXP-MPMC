@@ -231,9 +231,9 @@ keep their sizes and offsets.
 
 - **Process entry:** incarnation number, lease file identity, PID (for display only), and
   two 256-bit maps of the channels it has open for producing and consuming.
-- **Claim cell:** owning process and incarnation, version, operation number, kind (idle / storing /
-  producing / consuming), channel, start position, count. The operation number goes up once per
-  send or receive. The version changes on every write to the cell.
+- **Claim cell:** owning process and incarnation, operation number, and the claim: kind (idle /
+  storing / producing / consuming), channel, start position, count. The claim is packed into one
+  64-bit word. The operation number goes up once per send or receive.
 
 Each thread gets a cell on first use and returns it on exit. If a table is full, the caller
 gets an error. Table sizes are constants stored in the header.
@@ -260,8 +260,17 @@ Why it's safe:
 3. So if no live cell covers the slot, its owner is dead or has just finished. Re-reading
    the sequence number tells those apart.
 
-The cell's version is odd while it is being changed. A checker that sees an odd or changing
-version in a live process's cell treats it as covering the slot and tries again later.
+**A claim is one atomic word**, so it is never seen half-written, and a frozen process protects
+only the slots that it announced. (An earlier design had a version number that was odd during a
+change, and an odd version protected every slot. A process frozen at that moment stopped the
+recovery of all channels, even ones it had never opened.)
+
+The word holds the kind (3 bits), the channel (8), log2 of the count rounded up (5) and the low 48
+bits of the position. What this loses can only protect too much. The extra slots of a rounded count
+are free again when the announcing send finishes, and that never waits for another slot.
+
+The operation number is stored before the claim. A checker reads the claim first, so the number it
+gets is that of the claim or, if that operation has finished, a later one.
 
 ### 7.3 When recovery runs
 

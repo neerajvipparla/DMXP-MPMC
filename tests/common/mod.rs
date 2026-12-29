@@ -15,7 +15,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CHILD_ENV: &str = "DMXP_TEST_CHILD";
 /// Marks our answers among whatever the test harness prints.
@@ -138,6 +138,18 @@ impl TestChild {
     pub fn signal(&self, signal: i32) {
         // SAFETY: the child hasn't been waited for, so the PID is still its own.
         assert_eq!(unsafe { libc::kill(self.pid() as i32, signal) }, 0);
+    }
+
+    /// Wait for a `stop:` failpoint to pause the child.
+    pub fn wait_until_stopped(&self) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut status = 0;
+        // SAFETY: a valid destination, and the child hasn't been waited for.
+        while unsafe { libc::waitpid(self.pid() as i32, &mut status, libc::WUNTRACED | libc::WNOHANG) } == 0 {
+            assert!(Instant::now() < deadline, "the child didn't stop");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(libc::WIFSTOPPED(status), "the child died instead of stopping");
     }
 
     /// `kill -9`, and wait until it is gone.

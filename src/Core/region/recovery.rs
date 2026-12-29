@@ -148,8 +148,8 @@ pub(super) fn repair_channel(
                     abandoned.retain(|slot| !covered(slot));
                 }
             }
-            // It may cover anything, so look again later.
-            CellState::Changing { owner } if !survey.is_dead(owner) => return 0,
+            // It may cover anything. This lasts for an instant only, so look again later.
+            CellState::Changing { .. } => return 0,
             _ => {}
         }
     }

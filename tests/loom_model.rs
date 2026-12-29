@@ -3,7 +3,8 @@
 //!
 //! These are models. They repeat the steps and orderings of the real code, whose atomics live
 //! in shared memory where loom's can't. If you change the originals, change them here:
-//! - `ClaimCell::write`, `set_idle` and `read`, `RingBuffer::claim_tail` and `publish`, `repair_channel`
+//! - `Operation::announce`, `ClaimCell::set_idle` and `read`, `RingBuffer::claim_tail` and `publish`,
+//!   `repair_channel`
 //! - `RingBuffer::wait_for_data` and `signal_consumers`
 //! - `Operation::wait_step` and `Mapping::leaked_waiters`
 //!
@@ -22,6 +23,9 @@ enum Bug {
     RelaxedClaim,
     NoSecondLook,
     IdleBeforePublishing,
+    RelaxedAnnouncement,
+    NumberAfterClaim,
+    RelaxedNumber,
     NoProducerFence,
     NoConsumerFence,
     NoFirstStep,
@@ -32,67 +36,52 @@ enum Bug {
 
 const IDLE: u64 = u64::MAX;
 
-/// A claim cell. Kind, channel and count are left out: `position` is `IDLE` or one position.
-struct Cell {
-    version: AtomicU64,
-    position: AtomicU64,
-}
+/// A claim cell. Kind, channel and count are left out: it holds `IDLE` or one position.
+///
+/// The owner never loads anything it wrote itself. When loom decides what may conflict, it
+/// only looks at the last access to an atomic, so a load by the owner would hide its store.
+struct ClaimCell(AtomicU64);
 
-impl Cell {
-    /// `changing`: the next odd version. The owner knows it. If it loaded the version, loom
-    /// would try far fewer interleavings: it only looks at the last access to an atomic when
-    /// it decides what may conflict, and that would then be the owner's own.
-    fn write(&self, changing: u64, position: u64) {
-        self.version.store(changing, Relaxed);
-        self.position.store(position, Release);
-        self.version.store(changing + 1, Release);
+impl ClaimCell {
+    fn announce(&self, position: u64, bug: Bug) {
+        self.0.store(position, if bug == Bug::RelaxedAnnouncement { Relaxed } else { Release });
     }
 
     fn set_idle(&self) {
-        self.position.store(IDLE, Release);
-    }
-
-    /// `None` if it is changing.
-    fn read(&self) -> Option<u64> {
-        let before = self.version.load(Acquire);
-        if before & 1 == 1 {
-            return None;
-        }
-        let position = self.position.load(Relaxed);
-        fence(Acquire);
-        (self.version.load(Relaxed) == before).then_some(position)
+        self.0.store(IDLE, Release);
     }
 }
 
 struct Ring {
     tail: AtomicU64,
     sequence: [AtomicU64; 2],
-    cells: [Cell; 2],
+    cells: [ClaimCell; 2],
 }
 
-/// One producer sends one message. It never dies, so nobody may touch its slot.
-fn send(ring: &Ring, cell: &Cell, bug: Bug) {
-    // Starts with a guess instead of a load, for the same reason as in `Cell::write`. A wrong
-    // one fails like any other stale value.
-    let (mut tail, mut version) = (0, 1);
+/// One producer sends one message, and announces the next. It never dies, so nobody may touch
+/// its slot. The next announcement may hide that the cell was idle, but not the publication.
+fn send(ring: &Ring, cell: &ClaimCell, bug: Bug) {
+    // Starts with a guess instead of a load, for the same reason as above. A wrong one fails
+    // like any other stale value.
+    let mut tail = 0;
     loop {
         if bug != Bug::AnnounceAfterClaim {
-            cell.write(version, tail);
+            cell.announce(tail, bug);
         }
         let success = if bug == Bug::RelaxedClaim { Relaxed } else { AcqRel };
         if let Err(actual) = ring.tail.compare_exchange(tail, tail + 1, success, Relaxed) {
             tail = actual;
-            version += 2;
             continue;
         }
         if bug == Bug::AnnounceAfterClaim {
-            cell.write(version, tail);
+            cell.announce(tail, bug);
         }
         if bug == Bug::IdleBeforePublishing {
             cell.set_idle();
         }
         ring.sequence[tail as usize].store(tail + 1, Release);
         cell.set_idle();
+        cell.announce(tail + 1, bug);
         return;
     }
 }
@@ -105,7 +94,7 @@ fn look_for_abandoned(ring: &Ring, bug: Bug) {
         if sequence.load(Acquire) != position {
             continue;
         }
-        if ring.cells.iter().any(|cell| cell.read().is_none_or(|covered| covered == position)) {
+        if ring.cells.iter().any(|cell| cell.0.load(Acquire) == position) {
             continue;
         }
         let finished = bug != Bug::NoSecondLook && sequence.load(Acquire) != position;
@@ -118,7 +107,7 @@ fn check_claims(producers: usize, bug: Bug, preemptions: Option<usize>) {
     let mut model = loom::model::Builder::new();
     model.preemption_bound = preemptions;
     model.check(move || {
-        let cell = || Cell { version: AtomicU64::new(0), position: AtomicU64::new(IDLE) };
+        let cell = || ClaimCell(AtomicU64::new(IDLE));
         let ring = Arc::new(Ring {
             tail: AtomicU64::new(0),
             sequence: [AtomicU64::new(0), AtomicU64::new(1)],
@@ -171,6 +160,70 @@ fn skipping_the_second_look_is_caught() {
 #[should_panic(expected = "took the slot of a live producer")]
 fn going_idle_before_publishing_is_caught() {
     check_claims(1, Bug::IdleBeforePublishing, None);
+}
+
+#[test]
+#[should_panic(expected = "took the slot of a live producer")]
+fn a_relaxed_announcement_is_caught() {
+    check_claims(1, Bug::RelaxedAnnouncement, None);
+}
+
+// ── Operation numbers ────────────────────────────────────────────────────────
+
+/// Whoever notes a busy cell's operation number, and later finds the cell idle or with another
+/// number, may rely on the send that it saw having finished, and sees what that published.
+///
+/// The noted number can already be that of the next send. That one began after the look, so
+/// nobody relies on it.
+fn check_operation_numbers(bug: Bug) {
+    loom::model(move || {
+        // The claim, the operation number, and which sends have published.
+        let shared = Arc::new((AtomicU64::new(IDLE), AtomicU64::new(0), [AtomicU64::new(0), AtomicU64::new(0)]));
+        let sender = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let (claim, operation, published) = &*shared;
+                let order = if bug == Bug::RelaxedNumber { Relaxed } else { Release };
+                for number in [1, 2] {
+                    if bug != Bug::NumberAfterClaim {
+                        operation.store(number, order);
+                    }
+                    claim.store(number * 10, Release); // storing
+                    if bug == Bug::NumberAfterClaim {
+                        operation.store(number, order);
+                    }
+                    claim.store(number * 10 + 1, Release); // producing
+                    published[number as usize - 1].store(1, Relaxed);
+                    claim.store(IDLE, Release);
+                }
+            })
+        };
+        let (claim, operation, published) = &*shared;
+        let look = || Some(claim.load(Acquire)).filter(|&claim| claim != IDLE).map(|claim| (claim / 10, operation.load(Acquire)));
+        if let Some((send, noted)) = look() {
+            if look().map(|(_, number)| number) != Some(noted) {
+                assert_eq!(published[send as usize - 1].load(Relaxed), 1, "a live send looked finished");
+            }
+        }
+        sender.join().unwrap();
+    });
+}
+
+#[test]
+fn a_changed_operation_number_means_finished() {
+    check_operation_numbers(Bug::None);
+}
+
+#[test]
+#[should_panic(expected = "a live send looked finished")]
+fn numbering_after_the_claim_is_caught() {
+    check_operation_numbers(Bug::NumberAfterClaim);
+}
+
+#[test]
+#[should_panic(expected = "a live send looked finished")]
+fn a_relaxed_operation_number_is_caught() {
+    check_operation_numbers(Bug::RelaxedNumber);
 }
 
 // ── Waking ───────────────────────────────────────────────────────────────────

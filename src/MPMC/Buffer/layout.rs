@@ -278,25 +278,22 @@ pub struct ProcessEntry {
 /// What one thread is claiming. See `Core::region::claims` for the protocol.
 #[repr(C, align(128))]
 pub struct ClaimCell {
-    /// Odd while the fields below are being changed. Setting only `kind` to idle leaves it.
-    pub version: AtomicU64,
+    /// Kind, channel, position and count in one word, so that it can't be left half-written.
+    /// See `Core::region::claims` for the format. 0 = idle.
+    pub claim: AtomicU64,
     /// `OwnerId` of the process the cell belongs to; 0 = free.
     pub owner: AtomicU64,
     /// Goes up once per send or receive, and is never reset.
     pub operation: AtomicU64,
-    /// A `ClaimKind`.
-    pub kind: AtomicU32,
-    pub channel: AtomicU32,
-    /// First position claimed, and how many.
-    pub position: AtomicU64,
-    pub count: AtomicU64,
+    /// Messages held for a C caller, in a cell that is used for that.
+    pub held: AtomicU64,
     /// Whether this thread counts in a channel's `waiters`. Goes up by one at each step, and
     /// the remainder of 4 says which: 0 = no, 1 = about to, 2 = yes, 3 = about to stop.
     pub wait_step: AtomicU64,
     /// Which channel. Changes only while `wait_step` says "no".
     pub wait_channel: AtomicU32,
     pub _pad: u32,
-    pub _reserved: [u64; 8],
+    pub _reserved: [u64; 10],
 }
 
 /// The one repair in progress, so that it can be finished if the repairing process dies.
@@ -388,16 +385,13 @@ const _: () = {
     assert!(offset_of!(ProcessEntry, consuming) == 96);
 
     assert!(size_of::<ClaimCell>() == 128);
-    assert!(offset_of!(ClaimCell, version) == 0);
+    assert!(offset_of!(ClaimCell, claim) == 0);
     assert!(offset_of!(ClaimCell, owner) == 8);
     assert!(offset_of!(ClaimCell, operation) == 16);
-    assert!(offset_of!(ClaimCell, kind) == 24);
-    assert!(offset_of!(ClaimCell, channel) == 28);
-    assert!(offset_of!(ClaimCell, position) == 32);
-    assert!(offset_of!(ClaimCell, count) == 40);
-    assert!(offset_of!(ClaimCell, wait_step) == 48);
-    assert!(offset_of!(ClaimCell, wait_channel) == 56);
-    assert!(offset_of!(ClaimCell, _reserved) == 64);
+    assert!(offset_of!(ClaimCell, held) == 24);
+    assert!(offset_of!(ClaimCell, wait_step) == 32);
+    assert!(offset_of!(ClaimCell, wait_channel) == 40);
+    assert!(offset_of!(ClaimCell, _reserved) == 48);
 
     assert!(size_of::<RecoveryLog>() == 128);
     assert!(offset_of!(RecoveryLog, action) == 0);

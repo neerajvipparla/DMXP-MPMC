@@ -41,7 +41,7 @@ fn an_operation_shows_its_claim_and_then_goes_idle() {
         kind: ClaimKind::Producing,
         channel: 7,
         position: 100,
-        count: 3,
+        count: 4, // Rounded up to a power of two.
     };
     assert_eq!(producing, expected);
     op.finish();
@@ -82,7 +82,35 @@ fn covers_checks_kind_channel_and_range_without_overflow() {
     assert!(!c.covers(ClaimKind::Producing, 3, 10));
     assert!(!claim(10, 0).covers(ClaimKind::Producing, 2, 10));
     assert!(claim(u64::MAX, u64::MAX).covers(ClaimKind::Producing, 2, u64::MAX));
-    assert!(!claim(u64::MAX, u64::MAX).covers(ClaimKind::Producing, 2, 0));
+}
+
+/// Protecting a slot too many only delays its recovery; one too few loses a live message.
+#[test]
+#[serial]
+fn an_announced_claim_covers_every_slot_and_few_others() {
+    let name = TestRegion::new("rounded");
+    let region = Region::open(&name.0, MB).unwrap();
+    let mut op = region.begin_operation().unwrap();
+    let index = op.cell_index();
+    let wrap = 1u64 << 48;
+    for position in [0, 1000, wrap - 3, wrap, 5 * wrap - 1, u64::MAX - 1] {
+        for count in (1..=17).chain([1000, 1 << 20]) {
+            op.announce(ClaimKind::Consuming, 255, position, count);
+            let CellState::Claimed(claim) = region.claim_cell(index) else {
+                panic!("not claimed");
+            };
+            let covers = |offset| claim.covers(ClaimKind::Consuming, 255, position.wrapping_add(offset));
+            let context = format!("{count} from {position}: {claim:?}");
+            assert!((0..count).step_by(count as usize / 16 + 1).all(covers) && covers(count - 1), "{context}");
+            assert!(!covers(u64::MAX), "the slot before: {context}");
+            assert!(!covers(2 * count - (count == 1) as u64), "{context}");
+        }
+    }
+    op.announce(ClaimKind::Consuming, 255, 7, u64::MAX);
+    let CellState::Claimed(claim) = region.claim_cell(index) else {
+        panic!("not claimed");
+    };
+    assert!(claim.covers(ClaimKind::Consuming, 255, 7 + (1 << 40)));
 }
 
 #[test]
@@ -156,6 +184,26 @@ fn a_thread_can_use_two_regions_and_reopen_one() {
     assert_eq!(cells(&region_a).len(), 1);
 }
 
+/// The cell used last is cached. Whatever pushes it out of the cache mustn't lose it.
+#[test]
+#[serial]
+fn cells_are_reused_after_nesting_and_switching_regions() {
+    let (a, b) = (TestRegion::new("reuse_a"), TestRegion::new("reuse_b"));
+    let region_a = Region::open(&a.0, MB).unwrap();
+    let region_b = Region::open(&b.0, MB).unwrap();
+    for _ in 0..100 {
+        let outer = region_a.begin_operation().unwrap();
+        let inner = region_a.begin_operation().unwrap();
+        let other = region_b.begin_operation().unwrap();
+        assert_ne!(outer.cell_index(), inner.cell_index());
+        drop(outer);
+        drop(other);
+        drop(inner);
+        region_b.begin_operation().unwrap();
+    }
+    assert_eq!((cells(&region_a).len(), cells(&region_b).len()), (2, 1));
+}
+
 #[test]
 #[serial]
 fn a_panic_ends_the_operation() {
@@ -189,8 +237,11 @@ fn readers_never_see_a_torn_claim() {
                             let operation = match state {
                                 CellState::Claimed(claim) => {
                                     let n = claim.position;
-                                    assert_eq!(claim.count, n.wrapping_mul(3), "{claim:?}");
-                                    assert_eq!(claim.channel, n as u32 ^ 0xFFFF, "{claim:?}");
+                                    assert_eq!(claim.count, 1 << (n % 31), "{claim:?}");
+                                    assert_eq!(claim.channel, n as u32 % 251, "{claim:?}");
+                                    // Two announcements in each operation, of `n` and `n + 1`.
+                                    let number = n.div_ceil(2);
+                                    assert!(claim.operation >= number, "{claim:?}");
                                     seen += 1;
                                     claim.operation
                                 }
@@ -212,7 +263,7 @@ fn readers_never_see_a_torn_claim() {
                 let mut op = region.begin_operation().unwrap();
                 for _ in 0..2 {
                     n += 1;
-                    op.announce(ClaimKind::Producing, n as u32 ^ 0xFFFF, n, n.wrapping_mul(3));
+                    op.announce(ClaimKind::Producing, n as u32 % 251, n, 1 << (n % 31));
                 }
             }
         }
