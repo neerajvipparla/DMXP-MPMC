@@ -4,7 +4,8 @@
 //! - `name`: region names and file names
 //! - `locks`, `fork`: `admin.lock`, leases, and what happens to them after `fork()`
 //! - `mapping`: checked access to the shared tables
-//! - `process`, `recovery`: which processes are attached, and cleaning up after dead ones
+//! - `process`: which processes are attached
+//! - `recovery`: cleaning up after dead ones
 //! - `channels`: creating, opening and removing channels
 //! - `claims`: what each thread is claiming
 //! - `maintenance`: the background thread
@@ -38,7 +39,7 @@ use crate::Core::SharedMemory::{
     create_shared_memory_exclusive, shared_memory_size, unlink_shared_memory, SharedMemoryBackend,
 };
 use crate::DmxpError;
-use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET};
+use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET, MAX_CHANNELS};
 
 pub use channels::ChannelHandle;
 pub use fork::ForkGeneration;
@@ -49,7 +50,7 @@ pub use process::{OwnerId, ProcessInfo, Role};
 use channels::HandleCounts;
 use failpoint::failpoint;
 use locks::{LockDir, LockFile};
-use maintenance::{Maintenance, MaintenanceTask};
+use maintenance::{Maintenance, MaintenanceTask, MAINTENANCE_INTERVAL};
 use mapping::{Found, Mapping};
 
 /// An open region. Each process has at most one per name, shared by all its handles.
@@ -143,6 +144,7 @@ impl Region {
             (Found::Nothing | Found::Unfinished(_), None) => return Err(not_found()),
         };
 
+        recovery::finish_repair(&map, &guard);
         map.repair_channels(&guard);
         map.recover_dead(&dir, &guard);
         let (owner, lease) = map.register(&dir, &guard)?;
@@ -162,6 +164,7 @@ impl Region {
             _lease: lease,
         });
         let maintenance = Maintenance::start(Arc::downgrade(&core))?;
+        maintenance.add(Box::new(RegionCore::sweep));
         let region = Arc::new(Self { core, maintenance });
         *slot = Arc::downgrade(&region);
         Ok(region)
@@ -282,7 +285,8 @@ impl RegionCore {
         Err(DmxpError::RegionReset.into())
     }
 
-    /// Wait for `admin.lock`, then undo any channel change that a crash interrupted.
+    /// Wait for `admin.lock`, then finish or undo whatever a crash of its last holder
+    /// interrupted.
     ///
     /// Needed to change channels or recover processes. Not reentrant: calling this, or
     /// opening a region of the same name, while holding the guard waits until the timeout.
@@ -300,16 +304,78 @@ impl RegionCore {
         let mut guard = self.dir.lock_admin(timeout)?;
         self.check_usable()?; // It may have been reset while we waited.
         check_admin_lock(&self.map, &guard, &self.name)?;
+        recovery::finish_repair(&self.map, &guard);
         self.map.repair_channels(&guard);
         guard.region = Some((self.fork, self.local_id));
         Ok(guard)
     }
 
     /// Clean up after processes that died without closing the region. Returns how many.
-    /// Opening a region does this too.
+    ///
+    /// There is normally no need to call this. It also happens when a region is opened, about
+    /// every 500 ms while it is open, and when a sender or receiver is stuck. The slots that
+    /// dead processes had claimed are given back, so no channel stays blocked. What was lost
+    /// is counted in [`channel_counters`](Self::channel_counters).
     pub fn recover(&self) -> io::Result<usize> {
         let guard = self.lock_admin()?;
-        Ok(self.map.recover_dead(&self.dir, &guard))
+        let recovered = self.map.recover_dead(&self.dir, &guard);
+        for channel in 0..MAX_CHANNELS as u32 {
+            recovery::repair_channel(&self.map, &self.dir, &guard, channel);
+        }
+        Ok(recovered)
+    }
+
+    /// A sender or receiver has waited too long for someone else to finish with a slot of
+    /// `channel`. If that someone is dead, clean up. Never waits for `admin.lock`: whoever has
+    /// it may be doing the same, and the caller tries again anyway.
+    pub(crate) fn unblock(&self, channel: u32) {
+        if let Ok(guard) = self.try_lock_admin() {
+            self.map.recover_dead(&self.dir, &guard);
+            recovery::repair_channel(&self.map, &self.dir, &guard, channel);
+        }
+    }
+
+    /// Runs on the maintenance thread. Takes `admin.lock` only if there is something to do.
+    fn sweep(&self) {
+        // One process per round is enough. If it dies on the way, another one follows.
+        let last = &self.map.recovery_log().last_sweep_ns;
+        let (now, seen) = (monotonic_ns(), last.load(Ordering::Relaxed));
+        let recent = MAINTENANCE_INTERVAL.as_nanos() as u64 * 9 / 10;
+        // A time in the future can only be garbage.
+        let someone_just_did = seen <= now && now - seen < recent;
+        if someone_just_did
+            || last.compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        let needed = self.map.dead_processes(&self.dir).next().is_some()
+            || self.map.channels_with_leaked_waiters().next().is_some();
+        if needed {
+            if let Ok(guard) = self.try_lock_admin() {
+                self.map.recover_dead(&self.dir, &guard);
+            }
+        }
+    }
+
+    /// What went wrong on a channel since it was created. `None` if it doesn't exist.
+    pub fn channel_counters(&self, channel: u32) -> Option<ChannelCounters> {
+        let index = channel as usize;
+        if index >= MAX_CHANNELS || !self.map.is_active(index) {
+            return None;
+        }
+        let ext = self.map.channel_ext(index);
+        // Relaxed: these are only statistics.
+        Some(ChannelCounters {
+            lost_messages: ext.lost_messages.load(Ordering::Relaxed),
+            recovered_slots: ext.recovered_slots.load(Ordering::Relaxed),
+            corrupt_messages: ext.corrupt_messages.load(Ordering::Relaxed),
+        })
+    }
+
+    /// Whether any process that may be alive, this one included, has a `Producer` for
+    /// `channel`. Opens files, like `liveness`.
+    pub fn has_producer(&self, channel: u32) -> bool {
+        (channel as usize) < MAX_CHANNELS && self.map.has_producer(&self.dir, channel as usize)
     }
 
     /// Is this owner still running? Opens a file, so keep it off the send and receive paths.
@@ -355,6 +421,25 @@ impl RegionCore {
     pub(crate) fn shm(&self) -> &dyn SharedMemoryBackend {
         self.map.shm()
     }
+}
+
+/// See [`RegionCore::channel_counters`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChannelCounters {
+    /// Messages that a consumer had taken, but not finished receiving, when it died.
+    pub lost_messages: u64,
+    /// Slots that dead processes had claimed, for sending or receiving.
+    pub recovered_slots: u64,
+    /// Messages skipped because their metadata or payload was unusable.
+    pub corrupt_messages: u64,
+}
+
+/// Comparable between processes, and never set back.
+fn monotonic_ns() -> u64 {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `time` is a valid destination.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) };
+    time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64
 }
 
 fn is_incompatible(err: &io::Error) -> bool {

@@ -1,13 +1,15 @@
-use super::{Consumer, Producer};
+use super::{Consumer, Producer, DISCONNECT_AFTER};
 use crate::Core::alloc::SharedMemoryAllocator;
 use crate::Core::region::{Region, RegionName, Role};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct ChannelBuilder {
     buffer_size: usize,
     channel_id: u32,
     capacity: usize,
     region: Option<String>,
+    disconnect_after: Option<Duration>,
 }
 
 impl Default for ChannelBuilder {
@@ -17,6 +19,7 @@ impl Default for ChannelBuilder {
             channel_id: 0,                  // Default channel ID
             capacity: 1024,                 // Default capacity
             region: None,                   // DMXP_REGION, or the default region
+            disconnect_after: Some(DISCONNECT_AFTER),
         }
     }
 }
@@ -51,6 +54,14 @@ impl ChannelBuilder {
         self
     }
 
+    /// For consumers: a blocking receive fails with `DmxpError::Disconnected` once the channel
+    /// is empty and has had no live producer for this long. `None` waits forever. The default
+    /// is 5 seconds. A paused producer is alive.
+    pub fn with_disconnect_after(mut self, grace: Option<Duration>) -> Self {
+        self.disconnect_after = grace;
+        self
+    }
+
     fn region_name(&self) -> std::io::Result<RegionName> {
         match &self.region {
             Some(name) => RegionName::new(name),
@@ -74,6 +85,6 @@ impl ChannelBuilder {
         let region = Region::open_named(&self.region_name()?, None)?;
         let allocator = SharedMemoryAllocator::from_region(region);
         let channel = allocator.open_channel(self.channel_id, None, Role::Consumer)?;
-        Ok(Consumer::new(Arc::new(allocator), channel, self.channel_id))
+        Ok(Consumer::new(Arc::new(allocator), channel, self.channel_id, self.disconnect_after))
     }
 }

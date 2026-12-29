@@ -9,9 +9,12 @@ use std::time::Duration;
 use sfb::PinnedBlobStore;
 
 use super::layout::ChannelEntry;
+use super::stall::STALL_LIMIT;
 use super::Buffer::{RingBuffer, Slot, MSG_INLINE};
 use crate::error::DmxpError;
 use crate::Core::futex::{futex_wait, futex_wake};
+use crate::Core::region::claims::{ClaimKind, Operation};
+use crate::Core::region::failpoint::failpoint;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 
 /// Metadata and payload of one message.
@@ -25,6 +28,44 @@ pub const MAX_SLEEP: Duration = Duration::from_millis(100);
 enum Body<'a> {
     Inline(&'a [u8]),
     Stored(sfb::OverflowHandle),
+}
+
+/// Why nothing was sent.
+enum Refused {
+    /// The slot at this position is still in use from the previous lap.
+    Full(u64),
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Refused {
+    fn from(err: io::Error) -> Self {
+        Self::Failed(err)
+    }
+}
+
+/// One send or receive, which tells other processes what it claims so that they can clean up
+/// if we die. See [`crate::Core::region::claims`] for the rules. Drop it only once every
+/// claimed slot is published or released.
+struct Claims<'r> {
+    /// `None` for a ring outside a region, where nobody could recover anything.
+    operation: Option<Operation<'r>>,
+    channel: u32,
+}
+
+impl Claims<'_> {
+    #[inline]
+    fn announce(&mut self, kind: ClaimKind, position: u64, count: usize) {
+        if let Some(operation) = &mut self.operation {
+            operation.announce(kind, self.channel, position, count as u64);
+        }
+    }
+
+    /// See `Operation::wait_step`.
+    fn wait_step(&mut self) {
+        if let Some(operation) = &mut self.operation {
+            operation.wait_step(self.channel);
+        }
+    }
 }
 
 /// Whether a payload goes to the large-message store. The caller's overflow flag asks
@@ -63,6 +104,8 @@ impl RingBuffer {
             mask: capacity - 1,
             sfu,
             handle,
+            receive_stall: Arc::default(),
+            send_stall: Arc::default(),
         }
     }
 
@@ -90,7 +133,18 @@ impl RingBuffer {
         base as *mut Slot
     }
 
-    /// Check before touching slots or the store, and again on contention.
+    /// Start a send or receive. Fails if the region can't be used any more, or if too many
+    /// threads are using it.
+    #[inline]
+    fn begin(&self) -> io::Result<Claims<'_>> {
+        let Some(handle) = &self.handle else {
+            return Ok(Claims { operation: None, channel: 0 });
+        };
+        let operation = Some(handle.region().begin_operation()?);
+        Ok(Claims { operation, channel: handle.channel() })
+    }
+
+    /// `begin` checks this too. Check again on contention.
     /// The raw constructor leaves the lifetime checks to its unsafe caller.
     #[inline]
     fn check_usable(&self) -> io::Result<()> {
@@ -105,29 +159,43 @@ impl RingBuffer {
     /// Fails with `WouldBlock` if the ring is full. Other errors carry a [`DmxpError`].
     /// A failed call leaves nothing behind.
     pub fn enqueue(&self, meta: MessageMeta, payload: &[u8]) -> io::Result<usize> {
-        self.check_usable()?;
-        if needs_store(&meta, payload) && !self.has_room(1) {
-            return Err(io::ErrorKind::WouldBlock.into());
+        self.try_enqueue(meta, payload).map_err(|refused| self.explain(refused))
+    }
+
+    fn try_enqueue(&self, meta: MessageMeta, payload: &[u8]) -> Result<usize, Refused> {
+        let mut claims = self.begin()?;
+        if needs_store(&meta, payload) {
+            self.check_room(1)?;
+            claims.announce(ClaimKind::Storing, 0, 0);
+            failpoint!("send.storing");
         }
         let body = self.store_body(&meta, payload)?;
-        self.commit(&[(&meta, body)])
+        failpoint!("send.stored");
+        self.commit(&mut claims, &[(&meta, body)])
     }
 
     /// Add several messages in consecutive slots, or none of them.
     /// Returns the index of the first slot. Errors are as for `enqueue`.
+    ///
+    /// Only a crash can split a batch: the messages published by then are delivered.
     pub fn enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> io::Result<usize> {
-        self.check_usable()?;
+        self.try_enqueue_batch(messages).map_err(|refused| self.explain(refused))
+    }
+
+    fn try_enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> Result<usize, Refused> {
+        let mut claims = self.begin()?;
         if messages.is_empty() {
             return Ok(0);
         }
         if messages.len() > self.capacity {
-            return Err(io::Error::new(
+            return Err(Refused::Failed(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "batch has more messages than the channel has slots",
-            ));
+            )));
         }
-        if messages.iter().any(|(m, p)| needs_store(m, p)) && !self.has_room(messages.len()) {
-            return Err(io::ErrorKind::WouldBlock.into());
+        if messages.iter().any(|(m, p)| needs_store(m, p)) {
+            self.check_room(messages.len())?;
+            claims.announce(ClaimKind::Storing, 0, 0);
         }
         let mut items = Vec::with_capacity(messages.len());
         for &(meta, payload) in messages {
@@ -135,11 +203,56 @@ impl RingBuffer {
                 Ok(body) => items.push((meta, body)),
                 Err(e) => {
                     self.discard(&items);
-                    return Err(e);
+                    return Err(e.into());
                 }
             }
         }
-        self.commit(&items)
+        self.commit(&mut claims, &items)
+    }
+
+    /// Turn a refusal into the caller's error. Our own claim cell must be idle by now. If the
+    /// ring is full because a dead consumer never released a slot, this is where that ends.
+    fn explain(&self, refused: Refused) -> io::Error {
+        let position = match refused {
+            Refused::Full(position) => position,
+            Refused::Failed(err) => return err,
+        };
+        // Unread messages are the usual reason, and not a consumer's fault.
+        let taken_but_not_released = || {
+            let previous = position.wrapping_sub(self.capacity as u64);
+            // SAFETY: `metadata` points at a live channel entry for the life of this view.
+            let head = unsafe { &(*self.metadata).head }.load(Relaxed);
+            head.wrapping_sub(previous) as i64 > 0 && self.sequence_distance(previous, 1) == 0
+        };
+        if let Some(handle) = &self.handle {
+            if self.send_stall.is_stuck(position, taken_but_not_released) {
+                handle.region().unblock(handle.channel());
+            }
+        }
+        io::ErrorKind::WouldBlock.into()
+    }
+
+    /// Nothing was ready at `head`. If that is because a dead producer never published the
+    /// slot, this is where that ends. Our own claim cell must be idle.
+    fn check_receive_stall(&self, head: u64) {
+        if let Some(handle) = &self.handle {
+            if self.receive_stall.is_stuck(head, || self.is_claimed_unpublished(head)) {
+                handle.region().unblock(handle.channel());
+            }
+        }
+    }
+
+    fn is_claimed_unpublished(&self, position: u64) -> bool {
+        // SAFETY: `metadata` points at a live channel entry for the life of this view.
+        let tail = unsafe { &(*self.metadata).tail }.load(Relaxed);
+        tail.wrapping_sub(position) as i64 > 0 && self.sequence_distance(position, 0) == 0
+    }
+
+    /// Whether every message ever sent has been taken.
+    pub(crate) fn is_empty(&self) -> bool {
+        // `head` first, so that it can't pass `tail` in between.
+        let head = self.head();
+        self.tail() == head
     }
 
     /// Get a payload ready for its slot. Everything that can fail happens here,
@@ -169,8 +282,13 @@ impl RingBuffer {
 
     /// Claim slots for `items`, fill them and publish them. After the claim there are
     /// only memory copies, so nothing can fail or panic.
-    fn commit(&self, items: &[(&MessageMeta, Body)]) -> io::Result<usize> {
-        let first = self.claim_tail(items.len()).inspect_err(|_| self.discard(items))?;
+    fn commit(
+        &self,
+        claims: &mut Claims<'_>,
+        items: &[(&MessageMeta, Body)],
+    ) -> Result<usize, Refused> {
+        let first = self.claim_tail(claims, items.len()).inspect_err(|_| self.discard(items))?;
+        failpoint!("send.claimed");
         for (position, (meta, body)) in (0..).map(|i| first.wrapping_add(i)).zip(items) {
             let (bytes, overflow) = match body {
                 Body::Inline(payload) => (*payload, 0),
@@ -188,16 +306,21 @@ impl RingBuffer {
                 let target = ptr::addr_of_mut!((*slot).payload) as *mut u8;
                 ptr::copy_nonoverlapping(bytes.as_ptr(), target, bytes.len());
             }
+            failpoint!("send.written");
             self.publish(position);
+            failpoint!("send.published");
         }
         Ok(first as usize & self.mask)
     }
 
     /// Whether `count` messages would fit right now.
-    fn has_room(&self, count: usize) -> bool {
+    fn check_room(&self, count: usize) -> Result<(), Refused> {
         // SAFETY: `metadata` points at a live channel entry for the life of this view.
         let tail = unsafe { &(*self.metadata).tail }.load(Relaxed);
-        (0..count as u64).all(|i| self.sequence_distance(tail.wrapping_add(i), 0) >= 0)
+        let full = (0..count as u64)
+            .map(|i| tail.wrapping_add(i))
+            .find(|&position| self.sequence_distance(position, 0) < 0);
+        full.map_or(Ok(()), |position| Err(Refused::Full(position)))
     }
 
     /// How far the slot at `position` is ahead of (positive) or behind (negative) the
@@ -212,15 +335,15 @@ impl RingBuffer {
     }
 
     /// Producer side: take `count` consecutive free slots. Returns the first position,
-    /// or `WouldBlock` if they aren't all free. Every one must then be passed to `publish`.
+    /// or `Full` if they aren't all free. Every one must then be passed to `publish`.
     #[inline]
-    fn claim_tail(&self, count: usize) -> io::Result<u64> {
+    fn claim_tail(&self, claims: &mut Claims<'_>, count: usize) -> Result<u64, Refused> {
         // SAFETY: `metadata` points at a live channel entry for the life of this view.
         let tail_atomic = unsafe { &(*self.metadata).tail };
         'retry: loop {
             let tail = tail_atomic.load(Relaxed);
-            for i in 0..count as u64 {
-                match self.sequence_distance(tail.wrapping_add(i), 0) {
+            for position in (0..count as u64).map(|i| tail.wrapping_add(i)) {
+                match self.sequence_distance(position, 0) {
                     0 => {}
                     // Another producer got here first, so `tail` is stale.
                     1.. => {
@@ -229,9 +352,12 @@ impl RingBuffer {
                         continue 'retry;
                     }
                     // A consumer hasn't released this slot yet.
-                    _ => return Err(io::ErrorKind::WouldBlock.into()),
+                    _ => return Err(Refused::Full(position)),
                 }
             }
+            claims.announce(ClaimKind::Producing, tail, count);
+            failpoint!("send.announced");
+            // The release half makes the announcement visible to whoever sees the claim.
             if tail_atomic
                 .compare_exchange_weak(tail, tail.wrapping_add(count as u64), AcqRel, Relaxed)
                 .is_ok()
@@ -256,47 +382,85 @@ impl RingBuffer {
     /// An unreadable message is returned as an error, once. Its slot is released like
     /// any other, so the next call continues with the message after it.
     pub fn dequeue(&self) -> io::Result<Option<Message>> {
-        let Some(position) = self.claim_head()? else {
-            return Ok(None);
-        };
-        let slot = self.slot(position);
-        // SAFETY: we claimed this position and haven't released it, so no one else
-        // writes to the slot, and any bytes are valid for these types.
-        let (meta, payload) = unsafe { (&(*slot).meta, &(*slot).payload) };
-        let result = self.decode(meta, payload);
-        if let Ok((_, Some(handle))) = &result {
-            self.sfu.acknowledge_shared(handle);
+        loop {
+            let mut claims = self.begin()?;
+            let position = match self.claim_head(&mut claims)? {
+                Ok(position) => position,
+                Err(head) => {
+                    drop(claims);
+                    self.check_receive_stall(head);
+                    return Ok(None);
+                }
+            };
+            failpoint!("receive.claimed");
+            let slot = self.slot(position);
+            // SAFETY: we claimed this position and haven't released it, so no one else
+            // writes to the slot, and any bytes are valid for these types.
+            let (meta, payload) = unsafe { (&(*slot).meta, &(*slot).payload) };
+            if meta.is_abandoned() {
+                self.release(position);
+                continue;
+            }
+            let result = self.decode(meta, payload);
+            failpoint!("receive.copied");
+            if let Ok((_, Some(handle))) = &result {
+                self.sfu.acknowledge_shared(handle);
+            }
+            failpoint!("receive.acknowledged");
+            // Only after the copy: from here on a producer may overwrite the slot.
+            self.release(position);
+            failpoint!("receive.released");
+            drop(claims);
+            failpoint!("receive.finished");
+            self.pass_on_wake();
+            if result.is_err() {
+                // SAFETY: `metadata` points at a live channel entry for the life of this view.
+                unsafe { &(*self.metadata).ext }.corrupt_messages.fetch_add(1, Relaxed);
+            }
+            let (message, _) = result?;
+            return Ok(Some(message));
         }
-        // Only after the copy: from here on a producer may overwrite the slot.
-        self.release(position);
-        self.pass_on_wake();
-        let (message, _) = result?;
-        Ok(Some(message))
     }
 
-    /// Consumer side: take the next published slot. Returns its position, or `None`
-    /// if nothing is ready. It must then be passed to `release`.
+    /// Consumer side: take the next published slot. Returns its position, which must then be
+    /// passed to `release`. The inner error is the position where nothing is ready.
     #[inline]
-    fn claim_head(&self) -> io::Result<Option<u64>> {
+    fn claim_head(&self, claims: &mut Claims<'_>) -> io::Result<Result<u64, u64>> {
         // SAFETY: `metadata` points at a live channel entry for the life of this view.
         let head_atomic = unsafe { &(*self.metadata).head };
         loop {
-            self.check_usable()?;
             let head = head_atomic.load(Relaxed);
             match self.sequence_distance(head, 1) {
                 0 => {
+                    claims.announce(ClaimKind::Consuming, head, 1);
+                    failpoint!("receive.announced");
+                    // The release half is as in `claim_tail`.
                     if head_atomic
                         .compare_exchange_weak(head, head.wrapping_add(1), AcqRel, Relaxed)
                         .is_ok()
                     {
-                        return Ok(Some(head));
+                        return Ok(Ok(head));
                     }
                 }
                 // Another consumer got here first, so `head` is stale.
                 1.. => std::hint::spin_loop(),
-                _ => return Ok(None),
+                _ => return Ok(Err(head)),
             }
+            self.check_usable()?;
         }
+    }
+
+    /// Take the slot at `position` out of the way if it is still next, and holds no message.
+    fn skip_abandoned(&self, position: u64) -> io::Result<()> {
+        let mut claims = self.begin()?;
+        claims.announce(ClaimKind::Consuming, position, 1);
+        // SAFETY: `metadata` points at a live channel entry for the life of this view.
+        let head = unsafe { &(*self.metadata).head };
+        // Cursors never return to an old value, so success means that nothing has changed.
+        if head.compare_exchange(position, position.wrapping_add(1), AcqRel, Relaxed).is_ok() {
+            self.release(position);
+        }
+        Ok(())
     }
 
     /// Consumer side: hand a slot back to producers, for one lap later.
@@ -394,17 +558,40 @@ impl RingBuffer {
         let seen = signal.load(Acquire);
         // If reset changed the signal first, the acquire sees RETIRED. Otherwise
         // the changed word prevents sleep or reset wakes us in the kernel.
-        if self.check_usable().is_err() {
-            return;
-        }
-        // AcqRel, here and below: see `pass_on_wake`.
+        let mut claims = match self.begin() {
+            Ok(claims) => claims,
+            Err(_) if self.check_usable().is_err() => return,
+            Err(_) => {
+                // No claim cell is free, so we may not register: if we were killed, nobody
+                // could tell. Look again soon instead.
+                std::thread::sleep(timeout.min(Duration::from_millis(1)));
+                return;
+            }
+        };
+        // Record each change of `waiters`, in case we are killed while asleep.
+        claims.wait_step();
+        failpoint!("wait.registering");
+        // AcqRel, here and below: see `pass_on_wake` and `Mapping::leaked_waiters`.
         waiters.fetch_add(1, AcqRel);
+        failpoint!("wait.registered");
+        claims.wait_step();
         // Pairs with the fence in `signal_consumers`.
         fence(SeqCst);
         if !self.has_message() {
-            futex_wait(signal, seen, timeout.min(MAX_SLEEP));
+            // If the next slot is claimed, its owner may be dead: see `check_receive_stall`.
+            // SAFETY: as above.
+            let head = unsafe { &(*self.metadata).head }.load(Relaxed);
+            let limit = if self.is_claimed_unpublished(head) { STALL_LIMIT } else { MAX_SLEEP };
+            failpoint!("wait.sleeping");
+            futex_wait(signal, seen, timeout.min(limit));
         }
-        waiters.fetch_sub(1, AcqRel);
+        claims.wait_step();
+        failpoint!("wait.leaving");
+        // Never below zero: memory that a crash or a stray write damaged must not turn into
+        // four billion waiters.
+        let _ = waiters.fetch_update(AcqRel, Relaxed, |waiters| waiters.checked_sub(1));
+        failpoint!("wait.left");
+        claims.wait_step();
     }
 
     /// Copy the next message without consuming it. `None` if nothing is ready.
@@ -423,7 +610,10 @@ impl RingBuffer {
                 // The slot moved on, so `head` was stale.
                 1.. => continue,
                 // Nothing published at the head yet.
-                _ => return Ok(None),
+                _ => {
+                    self.check_receive_stall(head);
+                    return Ok(None);
+                }
             }
 
             // A consumer may take this message, and a producer may refill the slot,
@@ -447,6 +637,10 @@ impl RingBuffer {
                 self.sequence_distance(head, 1) == 0 && head_atomic.load(Relaxed) == head
             };
             if !unchanged() {
+                continue;
+            }
+            if meta.is_abandoned() {
+                self.skip_abandoned(head)?;
                 continue;
             }
 

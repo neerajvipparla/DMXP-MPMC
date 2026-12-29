@@ -4,7 +4,8 @@
 //! [GlobalHeader]        98,432 B   header fields, then 256 ChannelEntry
 //! [ProcessEntry × 128]  16 KB      who has the region open
 //! [ClaimCell × 1,024]   128 KB     what each thread is claiming right now
-//! [reserved]            1 KB       zeroed, for later versions of this layout
+//! [RecoveryLog]         128 B      the repair in progress after a crash
+//! [reserved]            896 B      zeroed, for later versions of this layout
 //! [channel bands …]                arrays of Slot
 //! ```
 //!
@@ -41,11 +42,15 @@ pub const PROCESS_TABLE_OFFSET: usize = size_of::<GlobalHeader>();
 pub const CLAIM_TABLE_OFFSET: usize =
     PROCESS_TABLE_OFFSET + MAX_PROCESSES * size_of::<ProcessEntry>();
 
+/// Byte offset of the `RecoveryLog`.
+pub const RECOVERY_LOG_OFFSET: usize =
+    CLAIM_TABLE_OFFSET + MAX_CLAIM_CELLS * size_of::<ClaimCell>();
+
 /// Byte offset of the zeroed area kept for later additions.
-pub const RESERVED_OFFSET: usize = CLAIM_TABLE_OFFSET + MAX_CLAIM_CELLS * size_of::<ClaimCell>();
+pub const RESERVED_OFFSET: usize = RECOVERY_LOG_OFFSET + size_of::<RecoveryLog>();
 
 /// Byte offset of the first channel band, and so the smallest possible region.
-pub const DATA_OFFSET: usize = RESERVED_OFFSET + 1024;
+pub const DATA_OFFSET: usize = RECOVERY_LOG_OFFSET + 1024;
 
 /// Offsets of the two spare words in every `Slot`, used by at-least-once channels:
 /// the holder's `OwnerId`, then the delivery state. They are zero in a new channel.
@@ -285,6 +290,32 @@ pub struct ClaimCell {
     /// First position claimed, and how many.
     pub position: AtomicU64,
     pub count: AtomicU64,
+    /// Whether this thread counts in a channel's `waiters`. Goes up by one at each step, and
+    /// the remainder of 4 says which: 0 = no, 1 = about to, 2 = yes, 3 = about to stop.
+    pub wait_step: AtomicU64,
+    /// Which channel. Changes only while `wait_step` says "no".
+    pub wait_channel: AtomicU32,
+    pub _pad: u32,
+    pub _reserved: [u64; 8],
+}
+
+/// The one repair in progress, so that it can be finished if the repairing process dies.
+/// Used only under `admin.lock`. See `Core::region::recovery`.
+#[repr(C, align(128))]
+pub struct RecoveryLog {
+    /// What to do; 0 = nothing in progress. Stored last.
+    pub action: AtomicU32,
+    pub channel: AtomicU32,
+    /// The slot's position, or the index of a claim cell.
+    pub target: AtomicU64,
+    /// Owner of that claim cell.
+    pub owner: AtomicU64,
+    /// Values of the channel's counters once this repair is done.
+    pub lost_messages: AtomicU64,
+    pub recovered_slots: AtomicU64,
+    /// When a process last looked for dead ones, in ns of the system-wide monotonic clock.
+    /// Not part of the log; it only keeps processes from all looking at once.
+    pub last_sweep_ns: AtomicU64,
     pub _reserved: [u64; 10],
 }
 
@@ -364,11 +395,23 @@ const _: () = {
     assert!(offset_of!(ClaimCell, channel) == 28);
     assert!(offset_of!(ClaimCell, position) == 32);
     assert!(offset_of!(ClaimCell, count) == 40);
-    assert!(offset_of!(ClaimCell, _reserved) == 48);
+    assert!(offset_of!(ClaimCell, wait_step) == 48);
+    assert!(offset_of!(ClaimCell, wait_channel) == 56);
+    assert!(offset_of!(ClaimCell, _reserved) == 64);
+
+    assert!(size_of::<RecoveryLog>() == 128);
+    assert!(offset_of!(RecoveryLog, action) == 0);
+    assert!(offset_of!(RecoveryLog, channel) == 4);
+    assert!(offset_of!(RecoveryLog, target) == 8);
+    assert!(offset_of!(RecoveryLog, owner) == 16);
+    assert!(offset_of!(RecoveryLog, lost_messages) == 24);
+    assert!(offset_of!(RecoveryLog, recovered_slots) == 32);
+    assert!(offset_of!(RecoveryLog, last_sweep_ns) == 40);
 
     assert!(PROCESS_TABLE_OFFSET == 98_432);
     assert!(CLAIM_TABLE_OFFSET == 114_816);
-    assert!(RESERVED_OFFSET == 245_888);
+    assert!(RECOVERY_LOG_OFFSET == 245_888);
+    assert!(RESERVED_OFFSET == 246_016);
     assert!(DATA_OFFSET == 246_912);
     assert!(DATA_OFFSET % 128 == 0);
 };

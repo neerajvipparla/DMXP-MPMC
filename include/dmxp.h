@@ -90,7 +90,8 @@ ConsumerHandle *dmxp_consumer_new(uint32_t channel_id);
 /*
  * Receive the next message.
  *
- *   timeout_ms  negative: wait forever; 0: don't wait; else milliseconds
+ *   timeout_ms  negative: wait as long as there is a producer (see below);
+ *               0: don't wait; else milliseconds
  *   out_buf     receives the message
  *   out_len     in: size of out_buf; out: size of the message (required)
  *   out_meta    filled in on success; may be NULL
@@ -100,6 +101,10 @@ ConsumerHandle *dmxp_consumer_new(uint32_t channel_id);
  * returns it. Passing out_buf == NULL asks for the size the same way (an empty
  * message is simply delivered). If threads share the handle, another thread may
  * take the held message first, so be ready to be told a new size.
+ *
+ * With a negative timeout, returns DMXP_ERROR_DISCONNECTED if the channel is
+ * empty and no live process has had a producer for it for 5 seconds. The
+ * handle stays usable: call again to keep waiting.
  */
 int32_t dmxp_consumer_receive_ext(ConsumerHandle *handle,
                                   int32_t timeout_ms,

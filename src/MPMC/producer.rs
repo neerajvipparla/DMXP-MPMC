@@ -1,7 +1,7 @@
 // In src/MPMC/producer.rs
 use crate::MPMC::Buffer::MSG_INLINE;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +12,6 @@ pub struct Producer {
     _allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
     channel: crate::Core::alloc::ChannelPartition,
     channel_id: u32,
-    keep_alive: Arc<AtomicBool>,
     sequence_counter: Arc<AtomicU64>,
 }
 
@@ -22,7 +21,6 @@ impl Clone for Producer {
             _allocator: self._allocator.clone(),
             channel: self.channel.clone(),
             channel_id: self.channel_id,
-            keep_alive: self.keep_alive.clone(),
             sequence_counter: self.sequence_counter.clone(),
         }
     }
@@ -38,32 +36,14 @@ impl Producer {
             _allocator: allocator,
             channel,
             channel_id,
-            keep_alive: Arc::new(AtomicBool::new(true)),
-            sequence_counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Create a producer with a shared lifecycle flag.
-    /// The `alive_flag` should be the same Arc shared with the Consumer
-    /// so the consumer can detect when the producer terminates.
-    pub(crate) fn new_with_lifecycle(
-        allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-        channel: crate::Core::alloc::ChannelPartition,
-        channel_id: u32,
-        alive_flag: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            _allocator: allocator,
-            channel,
-            channel_id,
-            keep_alive: alive_flag,
             sequence_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Send a batch of messages.
     ///
-    /// Either every message is sent or none is. Errors are as for [`send`](Self::send),
+    /// Either every message is sent or none is, unless this process is killed on the way: then
+    /// a first part of the batch can still arrive. Errors are as for [`send`](Self::send),
     /// plus `InvalidInput` if the batch has more messages than the channel has slots.
     pub fn send_batch(&self, messages: &[&[u8]]) -> std::io::Result<()> {
         if messages.is_empty() {
@@ -167,24 +147,5 @@ impl Producer {
     /// Returns the channel ID for this producer
     pub fn channel_id(&self) -> u32 {
         self.channel_id
-    }
-
-    /// Returns a reference to the keep-alive flag
-    ///
-    /// This can be used to check if the consumer is still alive.
-    /// When the consumer drops, this flag will be set to false.
-    pub fn keep_alive(&self) -> &Arc<AtomicBool> {
-        &self.keep_alive
-    }
-}
-
-impl Drop for Producer {
-    fn drop(&mut self) {
-        // Signal that this producer is terminating
-        self.keep_alive.store(false, Ordering::Release);
-        // Wake any blocked consumers so they can detect producer death
-        if self.channel.region().check_usable().is_ok() {
-            self.channel.buffer().signal_consumers(usize::MAX);
-        }
     }
 }

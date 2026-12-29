@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::failpoint::failpoint;
 use super::locks::{AdminGuard, FileId, Liveness, LockDir, LockFile};
 use super::mapping::Mapping;
-use super::recovery;
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::{process_state, ProcessEntry, MAX_CHANNELS, MAX_PROCESSES};
 
@@ -128,19 +127,19 @@ impl Mapping {
         result
     }
 
-    /// Recover every process that died without closing the region. Returns how many.
-    pub(super) fn recover_dead(&self, dir: &LockDir, guard: &AdminGuard) -> usize {
-        let mut recovered = 0;
-        for index in 0..MAX_PROCESSES {
-            let Some(owner) = self.owner_of(index) else {
-                continue;
-            };
-            if self.liveness(dir, owner) == Liveness::Dead {
-                recovery::recover_process(self, guard, owner);
-                recovered += 1;
-            }
-        }
-        recovered
+    /// Processes that died without closing the region. Works with or without `admin.lock`.
+    pub(super) fn dead_processes<'a>(&'a self, dir: &'a LockDir) -> impl Iterator<Item = OwnerId> + 'a {
+        (0..MAX_PROCESSES)
+            .filter_map(|index| self.owner_of(index))
+            .filter(|&owner| self.liveness(dir, owner) == Liveness::Dead)
+    }
+
+    /// Whether any process that may be alive has `channel` open for sending.
+    pub(super) fn has_producer(&self, dir: &LockDir, channel: usize) -> bool {
+        (0..MAX_PROCESSES)
+            .filter(|&index| self.process(index).has_open(channel, Role::Producer))
+            .filter_map(|index| self.owner_of(index))
+            .any(|owner| self.liveness(dir, owner) != Liveness::Dead)
     }
 
     /// Take a free entry and its lease for this process. Call `recover_dead` first.
