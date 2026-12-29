@@ -300,8 +300,6 @@ impl RingBuffer {
         self.capacity
     }
 
-    // ─────────────────────────────────────────────────────────────────────────
-
     // ── Sleeping and waking ──────────────────────────────────────────────────
     //
     // A producer publishes, then looks for waiters. A consumer registers as a waiter,
