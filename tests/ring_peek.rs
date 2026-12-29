@@ -1,7 +1,9 @@
 //! `peek` must agree with `receive` about what is ready, and never consume it.
 mod ring_support;
 
-use ring_support::{within, Channel};
+use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
+use dmxp_mpmc::MPMC::Structs::MessageMeta;
+use ring_support::{store_name, within, Channel, HeapRing};
 use serial_test::serial;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -114,5 +116,51 @@ fn peek_never_returns_a_torn_message_while_others_consume() {
             peekers.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
         });
         assert!(seen > 1000, "the peekers barely ran: {seen}");
+    });
+}
+
+#[test]
+fn peek_copes_with_large_messages_being_freed_under_it() {
+    within(60, || {
+        // One message per chunk, and each chunk is freed right after it is received.
+        let store = BlobStoreBuilder::new()
+            .with_shared_mode(&store_name(), 6000)
+            .with_decay_timeout(0)
+            .with_cleanup_interval(None)
+            .build()
+            .unwrap();
+        let ring = HeapRing::new(2, store.clone());
+        let meta = MessageMeta { overflow: 1, ..Default::default() };
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            // One producer only: this store version can fail with several per chunk.
+            s.spawn(|| {
+                for i in 0..20_000u32 {
+                    while ring.enqueue(meta, &[i as u8; 5000]).is_err() {
+                        std::hint::spin_loop();
+                    }
+                }
+            });
+            for _ in 0..3 {
+                s.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        if let Some((_, data)) = ring.peek().expect("no data is missing") {
+                            assert!(data.len() == 5000 && data.iter().all(|b| *b == data[0]));
+                        }
+                    }
+                });
+            }
+            for i in 0..20_000u32 {
+                let (_, data) = loop {
+                    if let Some(m) = ring.dequeue().unwrap() {
+                        break m;
+                    }
+                    std::hint::spin_loop();
+                };
+                assert!(data == [i as u8; 5000]);
+                store.cleanup_shared();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
     });
 }
