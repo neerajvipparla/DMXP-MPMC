@@ -5,7 +5,10 @@ use crate::MPMC::Consumer;
 use crate::MPMC::Producer;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 use parking_lot::Mutex;
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::ffi::c_char;
 use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -23,6 +26,63 @@ const DMXP_ERROR_CORRUPT: i32 = -9;
 const DMXP_ERROR_DISCONNECTED: i32 = -10;
 const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
 const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
+
+thread_local! {
+    static LAST_ERROR: RefCell<Cow<'static, str>> = const { RefCell::new(Cow::Borrowed("")) };
+}
+
+fn set_last_error(text: impl Into<Cow<'static, str>>) {
+    // try_with: may run while the thread is exiting.
+    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = text.into());
+}
+
+/// Record why a call failed and return its code.
+fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
+    set_last_error(text);
+    code
+}
+
+fn fail_io(err: &io::Error) -> i32 {
+    fail(error_code(err), err.to_string())
+}
+
+fn null_argument() -> i32 {
+    fail(DMXP_ERROR_NULL_POINTER, "a required argument is null")
+}
+
+fn buffer_too_small(needed: usize) -> i32 {
+    fail(
+        DMXP_ERROR_INVALID_ARG,
+        format!("the buffer is too small; the message is {needed} bytes"),
+    )
+}
+
+/// Copy the text of this thread's last failure into `buf`, truncated to fit and
+/// null-terminated. Returns the length of the whole text, without the
+/// terminator (as `snprintf` does); 0 if nothing has failed on this thread.
+///
+/// # Safety
+/// `buf` must be null or valid for writes of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_last_error(buf: *mut c_char, len: usize) -> usize {
+    LAST_ERROR
+        .try_with(|last| {
+            let text = last.borrow();
+            if !buf.is_null() && len > 0 {
+                let mut n = text.len().min(len - 1);
+                while !text.is_char_boundary(n) {
+                    n -= 1;
+                }
+                // SAFETY: n + 1 <= len bytes, which the caller says are writable.
+                unsafe {
+                    ptr::copy_nonoverlapping(text.as_ptr(), buf.cast::<u8>(), n);
+                    *buf.add(n) = 0;
+                }
+            }
+            text.len()
+        })
+        .unwrap_or(0)
+}
 
 /// The one mapping from a library error to a C code.
 fn error_code(err: &io::Error) -> i32 {
@@ -112,7 +172,7 @@ impl ConsumerHandle {
         let message = pending.front()?;
         // SAFETY: guaranteed by the caller of this function.
         if !unsafe { out.write(message) } {
-            return Some(DMXP_ERROR_INVALID_ARG);
+            return Some(buffer_too_small(message.1.len()));
         }
         if !keep {
             pending.pop_front();
@@ -130,10 +190,12 @@ impl ConsumerHandle {
         if unsafe { out.write(&message) } {
             return DMXP_SUCCESS;
         }
+        let needed = message.1.len();
         let mut pending = self.pending.lock();
         pending.push_back(message);
         self.pending_len.store(pending.len(), Ordering::Release);
-        DMXP_ERROR_INVALID_ARG
+        drop(pending);
+        buffer_too_small(needed)
     }
 }
 
@@ -177,7 +239,10 @@ pub extern "C" fn dmxp_channel_count() -> i32 {
     match SharedMemoryAllocator::attach(SHM_SIZE) {
         Ok(allocator) => allocator.channel_count() as i32,
         // -1 predates the error codes; keep it unless the cause is specific.
-        Err(e) => DmxpError::from_io(&e).map_or(-1, |_| error_code(&e)),
+        Err(e) => {
+            let code = fail_io(&e);
+            DmxpError::from_io(&e).map_or(-1, |_| code)
+        }
     }
 }
 
@@ -199,7 +264,7 @@ pub extern "C" fn dmxp_list_channels(
     const SHM_SIZE: usize = 128 * 1024 * 1024;
 
     if out_count.is_null() {
-        return DMXP_ERROR_NULL_POINTER;
+        return null_argument();
     }
 
     match SharedMemoryAllocator::attach(SHM_SIZE) {
@@ -216,7 +281,7 @@ pub extern "C" fn dmxp_list_channels(
             }
             DMXP_SUCCESS
         }
-        Err(e) => error_code(&e),
+        Err(e) => fail_io(&e),
     }
 }
 
@@ -242,7 +307,7 @@ pub extern "C" fn dmxp_producer_new(channel_id: u32, capacity: u32) -> *mut Prod
             Box::into_raw(handle)
         }
         Err(e) => {
-            eprintln!("FFI Error: Failed to build producer: {}", e);
+            set_last_error(format!("failed to build producer: {e}"));
             ptr::null_mut()
         }
     }
@@ -256,7 +321,7 @@ pub extern "C" fn dmxp_producer_send_batch(
     count: usize,
 ) -> i32 {
     if handle.is_null() || data_ptrs.is_null() || data_lens.is_null() {
-        return DMXP_ERROR_NULL_POINTER;
+        return null_argument();
     }
 
     let producer = unsafe { &(*handle).inner };
@@ -272,7 +337,7 @@ pub extern "C" fn dmxp_producer_send_batch(
             let ptr = *data_ptrs.add(i);
             let len = *data_lens.add(i);
             if ptr.is_null() {
-                return DMXP_ERROR_NULL_POINTER;
+                return null_argument();
             }
             let slice = std::slice::from_raw_parts(ptr, len);
             messages.push(slice);
@@ -281,7 +346,7 @@ pub extern "C" fn dmxp_producer_send_batch(
 
     match producer.send_batch(&messages) {
         Ok(_) => DMXP_SUCCESS,
-        Err(e) => error_code(&e),
+        Err(e) => fail_io(&e),
     }
 }
 
@@ -292,7 +357,7 @@ pub extern "C" fn dmxp_producer_send(
     len: usize,
 ) -> i32 {
     if handle.is_null() || data.is_null() {
-        return DMXP_ERROR_NULL_POINTER;
+        return null_argument();
     }
 
     let producer = unsafe { &(*handle).inner };
@@ -300,7 +365,7 @@ pub extern "C" fn dmxp_producer_send(
 
     match producer.send(slice) {
         Ok(_) => DMXP_SUCCESS,
-        Err(e) => error_code(&e),
+        Err(e) => fail_io(&e),
     }
 }
 
@@ -332,7 +397,7 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
             Box::into_raw(handle)
         }
         Err(e) => {
-            eprintln!("FFI Error: Failed to build consumer: {}", e);
+            set_last_error(format!("failed to build consumer: {e}"));
             ptr::null_mut()
         }
     }
@@ -358,7 +423,7 @@ pub extern "C" fn dmxp_consumer_receive_ext(
     out_meta: *mut FFIMessageMeta,
 ) -> i32 {
     if handle.is_null() || out_len.is_null() {
-        return DMXP_ERROR_NULL_POINTER;
+        return null_argument();
     }
 
     let handle = unsafe { &*handle };
@@ -376,14 +441,14 @@ pub extern "C" fn dmxp_consumer_receive_ext(
         // Blocking
         match consumer.receive_blocking_with_meta() {
             Ok(res) => res,
-            Err(e) => return error_code(&e),
+            Err(e) => return fail_io(&e),
         }
     } else if timeout_ms == 0 {
         // Non-blocking
         match consumer.receive_with_meta() {
             Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_EMPTY,
-            Err(e) => return error_code(&e),
+            Err(e) => return fail_io(&e),
         }
     } else {
         // Timeout
@@ -392,7 +457,7 @@ pub extern "C" fn dmxp_consumer_receive_ext(
         {
             Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_TIMEOUT,
-            Err(e) => return error_code(&e),
+            Err(e) => return fail_io(&e),
         }
     };
 
@@ -435,7 +500,7 @@ pub extern "C" fn dmxp_consumer_peek_timeout(
     out_meta: *mut FFIMessageMeta,
 ) -> i32 {
     if handle.is_null() || out_len.is_null() {
-        return DMXP_ERROR_NULL_POINTER;
+        return null_argument();
     }
 
     let handle = unsafe { &*handle };
@@ -460,12 +525,12 @@ pub extern "C" fn dmxp_consumer_peek_timeout(
             if unsafe { out.write(&message) } {
                 DMXP_SUCCESS
             } else {
-                DMXP_ERROR_INVALID_ARG
+                buffer_too_small(message.1.len())
             }
         }
         Ok(None) if timeout_ms > 0 => DMXP_ERROR_TIMEOUT,
         Ok(None) => DMXP_ERROR_EMPTY,
-        Err(e) => error_code(&e),
+        Err(e) => fail_io(&e),
     }
 }
 

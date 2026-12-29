@@ -202,3 +202,74 @@ fn threads_sharing_a_handle_lose_and_duplicate_nothing() {
     assert_eq!(seen, (0..COUNT).collect::<Vec<_>>());
     close(p, c);
 }
+
+// ---------------------------------------------------------------------------
+// Last error text
+// ---------------------------------------------------------------------------
+
+/// (full length, text) using a buffer of `cap` bytes.
+fn last_error(cap: usize) -> (usize, String) {
+    let mut buf = vec![0x7f as std::ffi::c_char; cap.max(1)];
+    let need = unsafe { dmxp_last_error(buf.as_mut_ptr(), cap) };
+    if cap == 0 {
+        return (need, String::new());
+    }
+    // SAFETY: the call above null-terminates when cap > 0.
+    let text = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    (need, text.to_str().expect("utf-8").to_owned())
+}
+
+#[test]
+#[serial]
+fn failed_constructors_set_the_last_error() {
+    let (_, p, c) = channel();
+
+    assert!(dmxp_consumer_new(250).is_null());
+    let (need, text) = last_error(256);
+    assert!(text.contains("Channel 250 not found"), "{text}");
+    assert_eq!(need, text.len());
+
+    assert!(dmxp_producer_new(251, 3).is_null());
+    assert!(last_error(256).1.contains("power of two"));
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn last_error_is_truncated_safely_and_is_per_thread() {
+    fresh_region();
+    let (_, p, c) = channel();
+    assert!(dmxp_consumer_new(250).is_null());
+    let (need, full) = last_error(256);
+
+    assert_eq!(last_error(6), (need, full[..5].to_owned()));
+    assert_eq!(last_error(1), (need, String::new()));
+    assert_eq!(last_error(0), (need, String::new()));
+    assert_eq!(unsafe { dmxp_last_error(ptr::null_mut(), 100) }, need);
+
+    std::thread::spawn(|| assert_eq!(last_error(16), (0, String::new())))
+        .join()
+        .unwrap();
+
+    // success leaves it alone
+    assert_eq!(send(p, b"x"), OK);
+    assert_eq!(last_error(256).1, full);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn failed_calls_describe_themselves() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, b"12345"), OK);
+    assert_eq!(receive(c, 2).0, INVALID_ARG);
+    let text = last_error(256).1;
+    assert!(text.contains('5') && text.contains("buffer"), "{text}");
+
+    assert_eq!(
+        unsafe { dmxp_producer_send(ptr::null_mut(), b"a".as_ptr(), 1) },
+        -1
+    );
+    assert!(last_error(256).1.contains("null"));
+    close(p, c);
+}
