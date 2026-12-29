@@ -196,6 +196,7 @@ impl Region {
                 }
                 // Tells processes that still have it mapped to stop using it.
                 map.state().store(region_state::RETIRED, Ordering::Release);
+                map.wake_after_reset();
             }
             Ok(Found::Nothing | Found::Unfinished) => {}
             Err(err) if is_incompatible(&err) || force => {}
@@ -278,10 +279,7 @@ impl RegionCore {
         if self.map.state().load(Ordering::Relaxed) == region_state::READY {
             return Ok(());
         }
-        Err(io::Error::new(
-            io::ErrorKind::BrokenPipe,
-            "the region was reset; open it again",
-        ))
+        Err(DmxpError::RegionReset.into())
     }
 
     /// Wait for `admin.lock`, then undo any channel change that a crash interrupted.

@@ -66,6 +66,10 @@ impl Consumer {
         }
     }
 
+    pub(crate) fn check_usable(&self) -> std::io::Result<()> {
+        self.channel.region().check_usable()
+    }
+
     /// Updates the last message timestamp to now
     fn update_last_message_time(&self) {
         use std::time::{SystemTime, UNIX_EPOCH};

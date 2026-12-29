@@ -28,6 +28,8 @@ pub enum DmxpError {
     Busy(&'static str),
     /// The handle was created before `fork()`; open a new one in the child.
     UsedAfterFork,
+    /// The region was retired by a reset. Open a new handle.
+    RegionReset,
     /// The channel exists with a different delivery mode, or the call doesn't suit its mode.
     DeliveryModeMismatch,
     /// This delivery was already settled or was handed to another consumer.
@@ -41,7 +43,7 @@ impl DmxpError {
         match self {
             Self::MessageTooLarge { .. } | Self::DeliveryModeMismatch => K::InvalidInput,
             Self::CorruptMessage(_) | Self::PayloadMissing => K::InvalidData,
-            Self::Disconnected => K::BrokenPipe,
+            Self::Disconnected | Self::RegionReset => K::BrokenPipe,
             Self::IncompatibleVersion { .. } => K::Unsupported,
             Self::OutOfSharedMemory | Self::TableFull(_) => K::OutOfMemory,
             Self::Busy(_) => K::ResourceBusy,
@@ -73,6 +75,7 @@ impl fmt::Display for DmxpError {
             Self::TableFull(what) => write!(f, "too many {what}"),
             Self::Busy(what) => write!(f, "{what} is in use by a live process"),
             Self::UsedAfterFork => write!(f, "handle was created before fork(); open a new one"),
+            Self::RegionReset => write!(f, "the region was reset; open it again"),
             Self::DeliveryModeMismatch => write!(f, "wrong delivery mode for this channel"),
             Self::StaleDelivery => write!(f, "delivery was already settled or reassigned"),
         }

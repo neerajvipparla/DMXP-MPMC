@@ -127,7 +127,7 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::IncompatibleVersion { .. }) => DMXP_ERROR_INCOMPATIBLE_VERSION,
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
         Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
-        Some(E::Busy(_) | E::UsedAfterFork | E::StaleDelivery) => DMXP_ERROR_INTERNAL,
+        Some(E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery) => DMXP_ERROR_INTERNAL,
         None => match err.kind() {
             io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
             io::ErrorKind::OutOfMemory => DMXP_ERROR_OUT_OF_MEMORY,
@@ -329,7 +329,10 @@ pub unsafe extern "C" fn dmxp_producer_send_batch(
             return null_argument();
         };
         if count == 0 {
-            return DMXP_SUCCESS;
+            return match handle.inner.send_batch(&[]) {
+                Ok(()) => DMXP_SUCCESS,
+                Err(err) => fail_io(&err),
+            };
         }
         if data_ptrs.is_null() || data_lens.is_null() {
             return null_argument();
@@ -420,6 +423,11 @@ impl ConsumerHandle {
         // Acquire pairs with the Release in `deliver`.
         if self.pending_len.load(Ordering::Acquire) == 0 {
             return None;
+        }
+        // This path bypasses the ring. Check before touching a mutex that may
+        // have been locked by another thread at fork.
+        if let Err(err) = self.inner.check_usable() {
+            return Some(fail_io(&err));
         }
         let mut pending = self.pending.lock();
         let code = out.write(pending.front()?);
@@ -655,6 +663,7 @@ mod tests {
             (E::DeliveryModeMismatch, -2),
             (E::Busy("x"), -6),
             (E::UsedAfterFork, -6),
+            (E::RegionReset, -6),
             (E::StaleDelivery, -6),
         ];
         for (err, code) in cases {

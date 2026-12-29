@@ -67,7 +67,7 @@ impl Producer {
     /// plus `InvalidInput` if the batch has more messages than the channel has slots.
     pub fn send_batch(&self, messages: &[&[u8]]) -> std::io::Result<()> {
         if messages.is_empty() {
-            return Ok(());
+            return self.channel.region().check_usable();
         }
 
         let batch_size = messages.len();
@@ -183,6 +183,8 @@ impl Drop for Producer {
         // Signal that this producer is terminating
         self.keep_alive.store(false, Ordering::Release);
         // Wake any blocked consumers so they can detect producer death
-        self.channel.buffer().signal_consumers(usize::MAX);
+        if self.channel.region().check_usable().is_ok() {
+            self.channel.buffer().signal_consumers(usize::MAX);
+        }
     }
 }

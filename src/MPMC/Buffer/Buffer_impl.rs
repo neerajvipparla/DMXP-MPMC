@@ -79,11 +79,22 @@ impl RingBuffer {
         base as *mut Slot
     }
 
+    /// Check before touching slots or the store, and again on contention.
+    /// The raw constructor leaves the lifetime checks to its unsafe caller.
+    #[inline]
+    fn check_usable(&self) -> io::Result<()> {
+        if let Some(handle) = &self.handle {
+            handle.check_usable()?;
+        }
+        Ok(())
+    }
+
     /// Add one message. Returns the index of its slot.
     ///
     /// Fails with `WouldBlock` if the ring is full. Other errors carry a [`DmxpError`].
     /// A failed call leaves nothing behind.
     pub fn enqueue(&self, meta: MessageMeta, payload: &[u8]) -> io::Result<usize> {
+        self.check_usable()?;
         if needs_store(&meta, payload) && !self.has_room(1) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -94,6 +105,7 @@ impl RingBuffer {
     /// Add several messages in consecutive slots, or none of them.
     /// Returns the index of the first slot. Errors are as for `enqueue`.
     pub fn enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> io::Result<usize> {
+        self.check_usable()?;
         if messages.is_empty() {
             return Ok(0);
         }
@@ -147,10 +159,7 @@ impl RingBuffer {
     /// Claim slots for `items`, fill them and publish them. After the claim there are
     /// only memory copies, so nothing can fail or panic.
     fn commit(&self, items: &[(&MessageMeta, Body)]) -> io::Result<usize> {
-        let Some(first) = self.claim_tail(items.len()) else {
-            self.discard(items);
-            return Err(io::ErrorKind::WouldBlock.into());
-        };
+        let first = self.claim_tail(items.len()).inspect_err(|_| self.discard(items))?;
         for (position, (meta, body)) in (0..).map(|i| first.wrapping_add(i)).zip(items) {
             let (bytes, overflow) = match body {
                 Body::Inline(payload) => (*payload, 0),
@@ -192,9 +201,9 @@ impl RingBuffer {
     }
 
     /// Producer side: take `count` consecutive free slots. Returns the first position,
-    /// or `None` if they aren't all free. Every one must then be passed to `publish`.
+    /// or `WouldBlock` if they aren't all free. Every one must then be passed to `publish`.
     #[inline]
-    fn claim_tail(&self, count: usize) -> Option<u64> {
+    fn claim_tail(&self, count: usize) -> io::Result<u64> {
         // SAFETY: `metadata` points at a live channel entry for the life of this view.
         let tail_atomic = unsafe { &(*self.metadata).tail };
         'retry: loop {
@@ -205,19 +214,21 @@ impl RingBuffer {
                     // Another producer got here first, so `tail` is stale.
                     1.. => {
                         std::hint::spin_loop();
+                        self.check_usable()?;
                         continue 'retry;
                     }
                     // A consumer hasn't released this slot yet.
-                    _ => return None,
+                    _ => return Err(io::ErrorKind::WouldBlock.into()),
                 }
             }
             if tail_atomic
                 .compare_exchange_weak(tail, tail.wrapping_add(count as u64), AcqRel, Relaxed)
                 .is_ok()
             {
-                return Some(tail);
+                return Ok(tail);
             }
             std::hint::spin_loop();
+            self.check_usable()?;
         }
     }
 
@@ -234,7 +245,7 @@ impl RingBuffer {
     /// An unreadable message is returned as an error, once. Its slot is released like
     /// any other, so the next call continues with the message after it.
     pub fn dequeue(&self) -> io::Result<Option<Message>> {
-        let Some(position) = self.claim_head() else {
+        let Some(position) = self.claim_head()? else {
             return Ok(None);
         };
         let slot = self.slot(position);
@@ -255,10 +266,11 @@ impl RingBuffer {
     /// Consumer side: take the next published slot. Returns its position, or `None`
     /// if nothing is ready. It must then be passed to `release`.
     #[inline]
-    fn claim_head(&self) -> Option<u64> {
+    fn claim_head(&self) -> io::Result<Option<u64>> {
         // SAFETY: `metadata` points at a live channel entry for the life of this view.
         let head_atomic = unsafe { &(*self.metadata).head };
         loop {
+            self.check_usable()?;
             let head = head_atomic.load(Relaxed);
             match self.sequence_distance(head, 1) {
                 0 => {
@@ -266,12 +278,12 @@ impl RingBuffer {
                         .compare_exchange_weak(head, head.wrapping_add(1), AcqRel, Relaxed)
                         .is_ok()
                     {
-                        return Some(head);
+                        return Ok(Some(head));
                     }
                 }
                 // Another consumer got here first, so `head` is stale.
                 1.. => std::hint::spin_loop(),
-                _ => return None,
+                _ => return Ok(None),
             }
         }
     }
@@ -369,6 +381,11 @@ impl RingBuffer {
         let (signal, waiters) = unsafe { (&(*self.metadata).signal, &(*self.metadata).waiters) };
         // Acquire: pairs with `wake`.
         let seen = signal.load(Acquire);
+        // If reset changed the signal first, the acquire sees RETIRED. Otherwise
+        // the changed word prevents sleep or reset wakes us in the kernel.
+        if self.check_usable().is_err() {
+            return;
+        }
         // AcqRel, here and below: see `pass_on_wake`.
         waiters.fetch_add(1, AcqRel);
         // Pairs with the fence in `signal_consumers`.
@@ -384,6 +401,7 @@ impl RingBuffer {
     /// A bad message is reported but stays in place: only `dequeue` may release a slot.
     pub fn peek(&self) -> io::Result<Option<Message>> {
         loop {
+            self.check_usable()?;
             // SAFETY: `metadata` points at a live channel entry for the life of this view.
             let head_atomic = unsafe { &(*self.metadata).head };
             // Acquire: see the release (and slot reuse) that came before this head value.

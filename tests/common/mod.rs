@@ -205,7 +205,11 @@ pub fn run_child() {
                 std::mem::forget(op);
                 "ok".into()
             }),
-            "fork" => Ok(fork_and_report(region.as_ref().unwrap())),
+            "fork" => Ok(fork_and_report(
+                region.as_ref().unwrap(),
+                producer.as_ref().unwrap(),
+                consumer.as_ref().unwrap(),
+            )),
             "close" | "exit" => {
                 producer = None;
                 consumer = None;
@@ -223,7 +227,7 @@ pub fn run_child() {
 
 /// Fork. The new process tries to use `region`, reports through a pipe, and then sleeps
 /// until killed. Returns its PID and its report.
-fn fork_and_report(region: &Arc<Region>) -> String {
+fn fork_and_report(region: &Arc<Region>, producer: &Producer, consumer: &Consumer) -> String {
     let mut pipe = [0; 2];
     // SAFETY: `pipe` has room for two descriptors.
     assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
@@ -239,6 +243,11 @@ fn fork_and_report(region: &Arc<Region>) -> String {
             check(region.check_usable()),
             check(region.begin_operation().map(drop)),
             check(region.lock_admin().map(drop)),
+            check(producer.send(b"inherited")),
+            check(producer.send_batch(&[b"inherited"])),
+            check(producer.send_batch(&[])),
+            check(consumer.receive_with_meta().map(drop)),
+            check(consumer.peek().map(drop)),
         ];
         let own = match Region::attach(region.name()) {
             Ok(own) => format!("own:{}", own.owner() != region.owner() && own.check_usable().is_ok()),

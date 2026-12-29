@@ -362,6 +362,9 @@ fn reset_refuses_while_anyone_is_attached() {
 fn a_forced_reset_tells_old_handles() {
     let region = TestRegion::new("force");
     let old = Region::open(&region.0, MB).unwrap();
+    let producer = builder(&region).build_producer().unwrap();
+    let consumer = builder(&region).build_consumer().unwrap();
+    producer.send(b"old").unwrap();
     Region::reset(&region.0, true).unwrap();
     assert_eq!(old.check_usable().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
     assert!(old.lock_admin().is_err());
@@ -370,8 +373,89 @@ fn a_forced_reset_tells_old_handles() {
     let new = Region::open(&region.0, MB).unwrap();
     assert!(!Arc::ptr_eq(&old, &new));
     new.check_usable().unwrap();
+    let fresh = builder(&region).build_producer().unwrap();
+    let reader = builder(&region).build_consumer().unwrap();
+    for error in [
+        producer.send(b"lost").unwrap_err(),
+        producer.send_batch(&[b"lost"]).unwrap_err(),
+        producer.send_batch(&[]).unwrap_err(),
+        consumer.receive().unwrap_err(),
+        consumer.receive_with_meta().unwrap_err(),
+        consumer.peek().unwrap_err(),
+    ] {
+        assert_eq!(dmxp_error(&error), &DmxpError::RegionReset);
+    }
+    fresh.send(b"new").unwrap();
+    assert_eq!(reader.receive().unwrap().unwrap(), b"new");
+    assert_eq!(reader.receive().unwrap(), None);
+    drop((producer, consumer));
     drop(old);
     assert_eq!(new.processes().len(), 1);
+}
+
+#[test]
+#[serial]
+fn reset_rejects_even_a_pending_ffi_message() {
+    use dmxp_mpmc::ffi::*;
+    use std::ptr;
+
+    let region = TestRegion::new("pending");
+    let producer = builder(&region).build_producer().unwrap();
+    producer.send(b"pending").unwrap();
+    // As in the environment test, serialize all users of the default API.
+    std::env::set_var("DMXP_REGION", &region.0);
+    let consumer = dmxp_consumer_new(0);
+    std::env::remove_var("DMXP_REGION");
+    assert!(!consumer.is_null());
+    let mut buf = [0; 16];
+    let mut len = 1;
+    // SAFETY: the handle stays live and the buffer fits each requested length.
+    unsafe {
+        assert_eq!(dmxp_consumer_receive(consumer, false, buf.as_mut_ptr(), &mut len), -2);
+        assert_eq!(len, 7);
+        Region::reset(&region.0, true).unwrap();
+        assert_eq!(dmxp_consumer_peek(consumer, buf.as_mut_ptr(), &mut len, ptr::null_mut()), -6);
+        assert_eq!(dmxp_consumer_receive(consumer, false, buf.as_mut_ptr(), &mut len), -6);
+        dmxp_consumer_free(consumer);
+    }
+}
+
+#[test]
+#[serial]
+fn forced_reset_wakes_blocked_receivers_and_peekers() {
+    let region = TestRegion::new("blocked");
+    let allocator = open(&region);
+    let producer = builder(&region).build_producer().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut workers = Vec::new();
+    for mode in 0..3 {
+        let consumer = builder(&region).build_consumer().unwrap();
+        let tx = tx.clone();
+        workers.push(std::thread::spawn(move || {
+            let result = match mode {
+                0 => consumer.receive_blocking().map(drop),
+                1 => consumer.receive_timeout(Duration::MAX).map(drop),
+                _ => consumer.peek_timeout(Duration::MAX).map(drop),
+            };
+            tx.send(result).unwrap();
+        }));
+    }
+    // SAFETY: the producer pins this entry and the allocator keeps it mapped.
+    let entry = unsafe { &(*allocator.header_ptr()).channels[0] };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while entry.waiters.load(Ordering::Acquire) < 3 {
+        assert!(Instant::now() < deadline, "receivers did not start waiting");
+        std::thread::yield_now();
+    }
+    let before = entry.signal.load(Ordering::Acquire);
+    Region::reset(&region.0, true).unwrap();
+    assert_ne!(entry.signal.load(Ordering::Acquire), before);
+    for worker in workers {
+        let err = rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap_err();
+        assert_eq!(dmxp_error(&err), &DmxpError::RegionReset);
+        worker.join().unwrap();
+    }
+    drop(producer);
 }
 
 #[test]
@@ -702,10 +786,14 @@ fn a_forked_child_cant_use_or_hide_its_parent() {
     let mut parent = TestChild::with_region(&region, MB);
     parent.ok("producer 0 16");
 
+    parent.ok("consumer 0");
+    parent.ok("send 7 1");
     let answer = parent.ok("fork");
     let (pid, report) = answer.split_once(' ').unwrap();
     let forked: i32 = pid.parse().unwrap();
-    assert_eq!(report, "UsedAfterFork UsedAfterFork UsedAfterFork own:true");
+    assert_eq!(report, format!("{}own:true", "UsedAfterFork ".repeat(8)));
+    assert_eq!(parent.ok("receive"), "7 1");
+    assert_eq!(parent.ok("receive"), "empty");
 
     // The parent is unaffected by what its child closed.
     assert_eq!(liveness_of(&mine, parent.pid()), Some(Liveness::Alive));

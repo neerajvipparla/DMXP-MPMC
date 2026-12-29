@@ -35,6 +35,11 @@ pub struct ChannelHandle {
 }
 
 impl ChannelHandle {
+    #[inline]
+    pub(crate) fn check_usable(&self) -> io::Result<()> {
+        self.region.check_usable()
+    }
+
     pub fn role(&self) -> Role {
         self.role
     }
@@ -66,6 +71,19 @@ fn is_active(map: &Mapping, channel: usize) -> bool {
 }
 
 impl Mapping {
+    /// RETIRED was published under admin.lock. Change every active signal even
+    /// if a waiter is between checking the state and entering the kernel.
+    pub(super) fn wake_after_reset(&self) {
+        for channel in 0..MAX_CHANNELS {
+            if is_active(self, channel) {
+                // SAFETY: the channel table stays mapped throughout reset.
+                let signal = unsafe { &(*self.channel_ptr(channel)).signal };
+                signal.fetch_add(1, Ordering::Release);
+                crate::Core::futex::futex_wake(signal, u32::MAX);
+            }
+        }
+    }
+
     /// Undo channel creations that a crash interrupted, and correct the channel count.
     pub(super) fn repair_channels(&self, _guard: &AdminGuard) {
         for channel in 0..MAX_CHANNELS {
