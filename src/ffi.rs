@@ -12,6 +12,7 @@ use std::ffi::c_char;
 use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 // Error codes
 const DMXP_SUCCESS: i32 = 0;
@@ -453,7 +454,7 @@ pub extern "C" fn dmxp_consumer_receive_ext(
     } else {
         // Timeout
         match consumer
-            .receive_timeout_with_meta(std::time::Duration::from_millis(timeout_ms as u64))
+            .receive_timeout_with_meta(Duration::from_millis(timeout_ms as u64))
         {
             Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_TIMEOUT,
@@ -514,10 +515,10 @@ pub extern "C" fn dmxp_consumer_peek_timeout(
     }
     let consumer = &handle.inner;
 
-    let result = if timeout_ms <= 0 {
-        consumer.peek()
-    } else {
-        consumer.peek_timeout(std::time::Duration::from_millis(timeout_ms as u64))
+    let result = match timeout_ms {
+        0 => consumer.peek(),
+        // negative: no deadline
+        ms => consumer.peek_timeout(u64::try_from(ms).map_or(Duration::MAX, Duration::from_millis)),
     };
 
     match result {

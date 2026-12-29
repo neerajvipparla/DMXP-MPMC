@@ -273,3 +273,72 @@ fn failed_calls_describe_themselves() {
     assert!(last_error(256).1.contains("null"));
     close(p, c);
 }
+
+// ---------------------------------------------------------------------------
+// Peek. These need the ring buffer's peek fix.
+// ---------------------------------------------------------------------------
+
+const TIMEOUT: i32 = -7;
+
+/// Peek on another thread and fail, instead of hanging, if it doesn't return.
+fn peek_within(consumer: *mut ConsumerHandle, timeout_ms: i32) -> (i32, Vec<u8>) {
+    let c = consumer as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let code = unsafe {
+            dmxp_consumer_peek_timeout(
+                c as *mut ConsumerHandle,
+                timeout_ms,
+                buf.as_mut_ptr(),
+                &mut len,
+                ptr::null_mut(),
+            )
+        };
+        let data = if code == OK { buf[..len].to_vec() } else { Vec::new() };
+        tx.send((code, data)).ok();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("peek did not return")
+}
+
+#[test]
+#[serial]
+#[ignore = "needs peek fix from fix/ring-buffer"]
+fn peek_on_an_empty_channel_reports_no_message() {
+    let (_, p, c) = channel();
+    assert_eq!(peek_within(c, 0).0, EMPTY);
+    assert_eq!(peek_within(c, 30).0, TIMEOUT);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+#[ignore = "needs peek fix from fix/ring-buffer"]
+fn peek_returns_a_ready_message_without_consuming_it() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, b"ready"), OK);
+    for timeout in [0, 100, -1] {
+        assert_eq!(peek_within(c, timeout), (OK, b"ready".to_vec()));
+    }
+    assert_eq!(receive(c, 16).2, b"ready");
+    close(p, c);
+}
+
+#[test]
+#[serial]
+#[ignore = "needs peek fix from fix/ring-buffer"]
+fn peek_with_a_negative_timeout_waits_for_a_message() {
+    let (_, p, c) = channel();
+    let producer = p as usize;
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(send(producer as *mut ProducerHandle, b"late"), OK);
+    });
+    let start = std::time::Instant::now();
+    assert_eq!(peek_within(c, -1), (OK, b"late".to_vec()));
+    assert!(start.elapsed() >= std::time::Duration::from_millis(150));
+    sender.join().unwrap();
+    close(p, c);
+}
