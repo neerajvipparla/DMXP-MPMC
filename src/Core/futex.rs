@@ -192,7 +192,11 @@ mod tests {
     /// One shared word mapped at two addresses, as two processes would see it.
     /// A process-private wait is keyed by address and would never see the wake.
     fn two_views() -> [&'static AtomicU32; 2] {
-        let name = std::ffi::CString::new(format!("/dmxp_futex_{}", std::process::id())).unwrap();
+        // Tests run at the same time, so each call needs its own name.
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        let call = CALLS.fetch_add(1, SeqCst);
+        let name = format!("/dmxp_futex_{}_{call}", std::process::id());
+        let name = std::ffi::CString::new(name).unwrap();
         unsafe {
             let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
             let fd = libc::shm_open(name.as_ptr(), flags, 0o600);
