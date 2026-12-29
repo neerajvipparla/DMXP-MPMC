@@ -124,16 +124,17 @@ pub(super) struct LockFd {
 }
 
 impl LockFd {
-    /// Open `path` for reading and writing. `create` makes the file if it is missing.
-    pub(super) fn open(path: &CStr, create: bool) -> io::Result<Self> {
-        let flags = libc::O_RDWR | libc::O_CLOEXEC | if create { libc::O_CREAT } else { 0 };
+    /// Open a single file name relative to the validated lock directory.
+    pub(super) fn open_at(dir: RawFd, name: &CStr, create: bool) -> io::Result<Self> {
+        let flags = libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK
+            | if create { libc::O_CREAT } else { 0 };
         let _table = FdTable::lock();
         let slot = LOCK_FDS
             .iter()
             .position(|slot| slot.load(Ordering::Relaxed) < 0)
             .ok_or(DmxpError::TableFull("open lock files in this process"))?;
-        // SAFETY: `path` is a valid C string; the mode argument matches `O_CREAT`.
-        let fd = unsafe { libc::open(path.as_ptr(), flags, 0o600 as libc::c_int) };
+        // SAFETY: `name` is a valid C string and the mode matches `O_CREAT`.
+        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, 0o600 as libc::c_int) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }

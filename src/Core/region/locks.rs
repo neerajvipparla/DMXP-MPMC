@@ -4,9 +4,11 @@
 //! closed, however the process died. A paused process keeps its locks.
 
 use std::ffi::CString;
+use std::fs::{File, OpenOptions};
 use std::io;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,16 +42,48 @@ pub(super) struct LockFile {
     id: FileId,
 }
 
+/// Pin the directory while resolving a lock. Revalidate on every open, since
+/// an administrator might have removed the original directory.
+fn trusted_directory(path: &Path) -> io::Result<File> {
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = dir.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    if !meta.is_dir() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "lock directory must be private and owned by the current user",
+        ));
+    }
+    Ok(dir)
+}
+
 impl LockFile {
     fn open(path: &Path, create: bool) -> io::Result<Self> {
-        let c_path = CString::new(path.as_os_str().as_bytes())
+        // Both paths come from LockDir, with a fixed single-component file name.
+        let dir = trusted_directory(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = CString::new(name.as_bytes())
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
-        let fd = LockFd::open(&c_path, create)?;
+        let fd = LockFd::open_at(dir.as_raw_fd(), &name, create)?;
         // SAFETY: an all-zero `stat` is valid, and `fd` is open.
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         // SAFETY: as above; `stat` is a valid destination.
         if unsafe { libc::fstat(fd.raw(), &mut stat) } != 0 {
             return Err(io::Error::last_os_error());
+        }
+        // SAFETY: geteuid has no preconditions. Reject hard links before any PID write.
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG
+            || stat.st_uid != unsafe { libc::geteuid() }
+            || stat.st_mode & 0o077 != 0
+            || stat.st_nlink != 1
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "expected a private, singly linked regular lock file owned by the current user",
+            ));
         }
         Ok(Self {
             fd,
@@ -88,7 +122,7 @@ impl LockFile {
     }
 
     fn is_at(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|meta| meta.dev() == self.id.dev && meta.ino() == self.id.ino)
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.dev() == self.id.dev && meta.ino() == self.id.ino)
     }
 }
 
@@ -108,7 +142,10 @@ impl LockDir {
             .recursive(true)
             .mode(0o700)
             .create(&self.0)
-            .map_err(|err| with_path(err, "can't create lock directory", &self.0))
+            .map_err(|err| with_path(err, "can't create lock directory", &self.0))?;
+        trusted_directory(&self.0)
+            .map(drop)
+            .map_err(|err| with_path(err, "unsafe lock directory", &self.0))
     }
 
     fn admin(&self) -> PathBuf {
@@ -131,7 +168,7 @@ impl LockDir {
         let Ok(file) = LockFile::open(&self.lease(index), false) else {
             return Liveness::Unknown;
         };
-        if file.id != expected {
+        if file.id != expected || !file.is_at(&self.lease(index)) {
             return Liveness::Unknown;
         }
         // Shared, so that two processes probing at once don't look like an owner.
@@ -151,14 +188,19 @@ impl LockDir {
         let mut pause = Duration::from_micros(100);
         loop {
             // Reopening each time also picks up a file that was replaced while we waited.
-            if let Some(file) = LockFile::acquire(&path).map_err(|e| with_path(e, "can't lock", &path))? {
+            let file = LockFile::open(&path, true).map_err(|e| with_path(e, "can't lock", &path))?;
+            if file.try_lock(libc::LOCK_EX)? && file.is_at(&path) {
                 let guard = AdminGuard { file, region: None };
                 guard.write_pid();
                 return Ok(guard);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                let holder = std::fs::read_to_string(&path).unwrap_or_default();
+                // Read only the PID, through the already verified descriptor.
+                let mut pid = [0u8; 11];
+                // SAFETY: the file is open and the destination has room for 11 bytes.
+                let n = unsafe { libc::pread(file.fd.raw(), pid.as_mut_ptr().cast(), pid.len(), 0) };
+                let holder = String::from_utf8_lossy(&pid[..n.max(0) as usize]);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
@@ -224,6 +266,40 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0 .0);
         }
+    }
+
+    #[test]
+    fn unsafe_lock_directories_are_refused() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = TempDir::new("mode");
+        let alias = LockDir::new(tmp.0 .0.join("alias"));
+        symlink(&tmp.0 .0, &alias.0).unwrap();
+        assert!(alias.prepare().is_err());
+        std::fs::set_permissions(&tmp.0 .0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(tmp.0.prepare().unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(tmp.0.lock_admin(Duration::ZERO).is_err());
+        assert!(!tmp.0.admin().exists());
+    }
+
+    #[test]
+    fn lock_links_and_special_files_are_refused_before_writing() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new("links");
+        let target = tmp.0 .0.join("target");
+        OpenOptions::new().write(true).create_new(true).mode(0o600).open(&target).unwrap();
+        std::fs::write(&target, b"unchanged").unwrap();
+        symlink(&target, tmp.0.admin()).unwrap();
+        symlink(&target, tmp.0.lease(1)).unwrap();
+        assert!(tmp.0.lock_admin(Duration::ZERO).is_err());
+        assert!(tmp.0.take_lease(1).is_err());
+        std::fs::remove_file(tmp.0.admin()).unwrap();
+        std::fs::hard_link(&target, tmp.0.admin()).unwrap();
+        assert!(tmp.0.lock_admin(Duration::ZERO).is_err());
+        assert_eq!(std::fs::read(target).unwrap(), b"unchanged");
+        let fifo = CString::new(tmp.0.lease(2).as_os_str().as_bytes()).unwrap();
+        // SAFETY: the path is a valid C string in this test's private directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(tmp.0.take_lease(2).is_err());
     }
 
     #[test]
