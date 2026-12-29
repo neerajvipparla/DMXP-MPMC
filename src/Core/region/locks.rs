@@ -74,15 +74,17 @@ impl LockFile {
         if unsafe { libc::fstat(fd.raw(), &mut stat) } != 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: geteuid has no preconditions. Reject hard links before any PID write.
+        // Reject hard links before any PID write. No links means that the file was just removed,
+        // which `is_at` handles.
+        // SAFETY: geteuid has no preconditions.
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG
             || stat.st_uid != unsafe { libc::geteuid() }
             || stat.st_mode & 0o077 != 0
-            || stat.st_nlink != 1
+            || stat.st_nlink > 1
         {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "expected a private, singly linked regular lock file owned by the current user",
+                "expected a private regular lock file owned by the current user",
             ));
         }
         Ok(Self {
