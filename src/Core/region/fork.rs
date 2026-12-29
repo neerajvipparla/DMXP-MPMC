@@ -133,11 +133,21 @@ impl LockFd {
             .iter()
             .position(|slot| slot.load(Ordering::Relaxed) < 0)
             .ok_or(DmxpError::TableFull("open lock files in this process"))?;
-        // SAFETY: `name` is a valid C string and the mode matches `O_CREAT`.
-        let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, 0o600 as libc::c_int) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // On macOS, `openat` with O_CREAT can report ENOENT while another process creates the
+        // same file. Trying again finds it. The limit is for a directory that is really gone.
+        let mut attempts = if create { 100 } else { 1 };
+        let fd = loop {
+            // SAFETY: `name` is a valid C string and the mode matches `O_CREAT`.
+            let fd = unsafe { libc::openat(dir, name.as_ptr(), flags, 0o600 as libc::c_int) };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = io::Error::last_os_error();
+            attempts -= 1;
+            if attempts == 0 || err.kind() != io::ErrorKind::NotFound {
+                return Err(err);
+            }
+        };
         LOCK_FDS[slot].store(fd, Ordering::Relaxed);
         Ok(Self {
             fd,
