@@ -204,6 +204,11 @@ pub fn run_child() {
                 consumer = Some(c);
                 "ok".into()
             }),
+            // remove <channel>
+            "remove" => region.as_ref().unwrap().lock_admin().and_then(|mut guard| {
+                region.as_ref().unwrap().remove_channel(&mut guard, number(1) as u32)?;
+                Ok("ok".into())
+            }),
             // send <byte> <length>
             "send" => producer
                 .as_ref()

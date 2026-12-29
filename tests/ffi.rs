@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 const OK: i32 = 0;
 const INVALID_ARG: i32 = -2;
 const EMPTY: i32 = -5;
+const INTERNAL: i32 = -6;
 
 /// A producer and consumer on a channel no other test uses.
 fn channel() -> (TestRegion, u32, *mut ProducerHandle, *mut ConsumerHandle) {
@@ -51,6 +52,32 @@ fn receive(consumer: *mut ConsumerHandle, cap: usize) -> (i32, usize, Vec<u8>, F
         unsafe { dmxp_consumer_receive_ext(consumer, 0, buf.as_mut_ptr(), &mut len, &mut m) };
     buf.truncate(if code == OK { len } else { 0 });
     (code, len, buf, m)
+}
+
+#[test]
+#[serial]
+fn listing_channels_opens_none_and_reports_failure() {
+    use dmxp_mpmc::Core::region::Region;
+
+    let (test_region, id, producer, consumer) = channel();
+    close(producer, consumer);
+    let region = Region::attach(&test_region.0).unwrap();
+    let list = || {
+        let (mut ids, mut count) = ([u32::MAX; 256], usize::MAX);
+        // SAFETY: `ids` has room for 256 values.
+        let code = unsafe { dmxp_list_channels(ids.as_mut_ptr(), ids.len(), &mut count) };
+        (code, count, ids[0])
+    };
+    assert_eq!(list(), (OK, 1, id));
+
+    // Without its lock file, the channel table can't be read safely.
+    let admin = test_region.names().lock_dir().unwrap().join("admin.lock");
+    let hidden = admin.with_extension("hidden");
+    std::fs::rename(&admin, &hidden).unwrap();
+    let (code, count, _) = list();
+    std::fs::rename(&hidden, &admin).unwrap();
+    assert_eq!((code, count), (INTERNAL, usize::MAX));
+    drop(region);
 }
 
 // ---------------------------------------------------------------------------

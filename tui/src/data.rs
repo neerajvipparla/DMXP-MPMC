@@ -50,6 +50,8 @@ pub struct AppSnapshot {
     pub shm_total_bytes: usize,
     /// Total shared memory used in bytes.
     pub shm_used_bytes: usize,
+    /// Why the latest poll failed. The rest is then from the last one that worked.
+    pub error: Option<String>,
 }
 
 /// Internal per-channel state for computing deltas between polls.
@@ -89,6 +91,7 @@ impl Poller {
             throughput_history: vec![],
             shm_total_bytes: 0,
             shm_used_bytes: 0,
+            error: None,
         }));
 
         let snapshot_clone = snapshot.clone();
@@ -104,7 +107,19 @@ impl Poller {
             let mut history: Vec<VecDeque<f64>> = Vec::new();
 
             loop {
-                let channels = allocator.get_channels();
+                // Don't open the channels: that would keep others from removing them.
+                let region = allocator.region();
+                let polled = region.list_channels().and_then(|list| Ok((list, region.used()?)));
+                let (channels, used) = match polled {
+                    Ok(polled) => polled,
+                    Err(err) => {
+                        if let Ok(mut snap) = snapshot_clone.lock() {
+                            snap.error = Some(err.to_string());
+                        }
+                        thread::sleep(interval);
+                        continue;
+                    }
+                };
                 // Read from shared memory, so it covers every process.
                 let store = allocator.sfu().shared_stats();
 
@@ -121,10 +136,8 @@ impl Poller {
                     .iter()
                     .enumerate()
                     .map(|(i, ch)| {
-                        let buf = ch.buffer();
-                        let tail = buf.tail();
-                        let head = buf.head();
-                        let capacity = buf.capacity() as u64;
+                        let (head, tail) = (ch.head, ch.tail);
+                        let capacity = ch.capacity as u64;
                         let fill = tail.saturating_sub(head).min(capacity);
                         let fill_pct = if capacity > 0 {
                             fill as f64 / capacity as f64 * 100.0
@@ -149,7 +162,7 @@ impl Poller {
                         }
 
                         ChannelSnapshot {
-                            id: ch.channel_id,
+                            id: ch.id,
                             capacity,
                             fill,
                             fill_pct,
@@ -186,8 +199,9 @@ impl Poller {
                     snap.channels = channel_snaps;
                     snap.sfb = sfb_snap;
                     snap.throughput_history = history.iter().map(|h| h.clone()).collect();
-                    snap.shm_total_bytes = allocator.used_memory() + allocator.available_memory();
-                    snap.shm_used_bytes = allocator.used_memory();
+                    snap.shm_total_bytes = region.size();
+                    snap.shm_used_bytes = used;
+                    snap.error = None;
                 }
 
                 thread::sleep(interval);

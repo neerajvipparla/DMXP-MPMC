@@ -64,7 +64,7 @@ let allocator = SharedMemoryAllocator::new(128 * 1024 * 1024)?;
 let channel = allocator.create_channel(1024)?;
 
 // Get channel info
-let channels = allocator.get_channels();
+let channels = allocator.list_channels()?;
 println!("Active channels: {}", channels.len());
 ```
 

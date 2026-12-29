@@ -3,7 +3,7 @@
 //! [`SharedMemoryAllocator`] is a thin layer over [`Region`], which does the hard parts:
 //! safe startup, locking and tracking who uses what.
 
-use crate::Core::region::{AdminGuard, Region, RegionName, Role};
+use crate::Core::region::{AdminGuard, ChannelInfo, Region, RegionName, Role};
 use crate::MPMC::Buffer::layout::MAX_CHANNELS;
 use crate::MPMC::Buffer::RingBuffer;
 use std::io;
@@ -109,7 +109,14 @@ impl SharedMemoryAllocator {
         self.partition(&mut guard, channel_id, Role::Consumer).ok().flatten()
     }
 
-    /// Every channel, in order of ID.
+    /// Every channel, in order of ID, without opening any.
+    pub fn list_channels(&self) -> io::Result<Vec<ChannelInfo>> {
+        self.region.list_channels()
+    }
+
+    /// Open every channel, in order of ID. Nobody can remove them until the result is
+    /// dropped. Returns nothing if the channels can't be read; to look at them, use
+    /// [`list_channels`](Self::list_channels).
     pub fn get_channels(&self) -> Vec<ChannelPartition> {
         let Ok(mut guard) = self.region.lock_admin() else {
             return Vec::new();

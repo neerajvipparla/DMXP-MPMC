@@ -27,6 +27,18 @@ impl Default for HandleCounts {
     }
 }
 
+/// What a channel looked like at one moment. Having one doesn't keep the channel open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChannelInfo {
+    pub id: u32,
+    /// In slots.
+    pub capacity: usize,
+    /// Positions of the next message to receive and to send, counted since the channel was
+    /// created. They are read one after the other while others send and receive.
+    pub head: u64,
+    pub tail: u64,
+}
+
 /// Marks a channel as open for as long as it exists, so nobody can remove the channel.
 pub struct ChannelHandle {
     region: Arc<Region>,
@@ -243,6 +255,22 @@ impl RegionCore {
         Ok(channel as u32)
     }
 
+    /// Every channel, in order of ID, without opening any. Leaves out channels whose
+    /// metadata is corrupt.
+    pub fn list_channels(&self) -> io::Result<Vec<ChannelInfo>> {
+        let guard = self.lock_admin()?;
+        let channels = (0..MAX_CHANNELS).filter_map(|channel| {
+            let Geometry { entry, capacity, .. } = self.map.geometry(&guard, channel).ok()??;
+            // SAFETY: geometry checked the entry, and the table stays mapped.
+            let entry = unsafe { &*entry };
+            // Head first: it never passes the tail, so head <= tail in what we return.
+            let head = entry.head.load(Ordering::Acquire);
+            let tail = entry.tail.load(Ordering::Acquire);
+            Some(ChannelInfo { id: channel as u32, capacity, head, tail })
+        });
+        Ok(channels.collect())
+    }
+
     /// Remove a channel and whatever messages it still holds.
     ///
     /// Returns `DmxpError::Busy` if any handle in this process, or any other process that
@@ -295,6 +323,7 @@ impl RegionCore {
             if let Some(handle) = sfb::OverflowHandle::from_bytes(bytes) {
                 // The store checks the generation. No need to copy the discarded blob.
                 self.store().acknowledge_shared(&handle);
+                failpoint!("channel.acknowledged");
             }
         }
         self.map.store_channel_count();

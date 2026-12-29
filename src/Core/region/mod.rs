@@ -40,7 +40,7 @@ use crate::Core::SharedMemory::{
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET};
 
-pub use channels::ChannelHandle;
+pub use channels::{ChannelHandle, ChannelInfo};
 pub use fork::ForkGeneration;
 pub use locks::{AdminGuard, Liveness, ADMIN_LOCK_TIMEOUT};
 pub use name::{RegionName, DEFAULT_REGION, REGION_ENV};
@@ -368,7 +368,7 @@ impl RegionCore {
     }
 
     /// Bytes in use, counting any gaps left by removed channels.
-    pub(crate) fn used(&self) -> io::Result<usize> {
+    pub fn used(&self) -> io::Result<usize> {
         let guard = self.lock_admin()?;
         self.map.used(&guard)
     }
@@ -507,5 +507,42 @@ mod tests {
         assert_eq!(Region::attach(name.as_str()).unwrap().id(), id);
         Region::reset_named(&name, false).unwrap();
         std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
+    }
+
+    /// Somebody deletes the lock files, so the next process takes a different `admin.lock`
+    /// while we still believe that we hold it.
+    #[test]
+    fn a_creator_whose_lock_was_replaced_changes_nothing() {
+        let tag = format!("replaced_{}_{:x}", std::process::id(), fastrand::u64(..));
+        let name = RegionName::new(&tag).unwrap();
+        let size = 1024 * 1024;
+        let dir = LockDir::new(name.lock_dir().unwrap());
+        dir.prepare().unwrap();
+        let old = dir.lock_admin(ADMIN_LOCK_TIMEOUT).unwrap();
+        let namespace = name.store_namespace();
+        drop(sfu::open_store(&namespace, StoreMode::Create { max_chunks: 1 }, 1).unwrap());
+        std::fs::remove_file(name.lock_dir().unwrap().join("admin.lock")).unwrap();
+        let new = dir.lock_admin(ADMIN_LOCK_TIMEOUT).unwrap();
+
+        // It may take an unused name, but then neither publish it nor delete the store.
+        let first = create(&name, CreateOptions::new(size), &dir, &old, Found::Nothing).err();
+        let unfinished = |name| match mapping::inspect(name) {
+            Ok(Found::Unfinished(id)) => id,
+            _ => None,
+        };
+        let left = unfinished(&name);
+        let store = sfu::open_store(&namespace, StoreMode::Attach, 1).map(drop);
+        // Nor may it replace what a creator with the new lock is working on.
+        let second = create(&name, CreateOptions::new(size), &dir, &old, Found::Unfinished(left)).err();
+        let left_after = unfinished(&name);
+
+        drop((old, new));
+        Region::reset_named(&name, true).unwrap();
+        std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
+        assert_eq!(first.map(|err| err.kind()), Some(io::ErrorKind::Other));
+        store.unwrap();
+        assert!(left.is_some());
+        assert_eq!(second.map(|err| err.kind()), Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(left_after, left);
     }
 }

@@ -61,15 +61,15 @@ fn main() -> std::io::Result<()> {
     // Try to attach to existing shared memory first to see what channels exist
     let existing_channels = match SharedMemoryAllocator::attach(128 * 1024 * 1024) {
         Ok(allocator) => {
-            let channels = allocator.get_channels();
+            let channels = allocator.list_channels()?;
             println!(
                 "Producer: Found existing shared memory with {} channels",
                 channels.len()
             );
             for ch in &channels {
-                println!("  - Channel {}: {} slots", ch.id(), ch.capacity);
+                println!("  - Channel {}: {} slots", ch.id, ch.capacity);
             }
-            channels.into_iter().map(|ch| ch.id()).collect::<Vec<_>>()
+            channels.into_iter().map(|ch| ch.id).collect::<Vec<_>>()
         }
         Err(_) => {
             println!("Producer: No existing shared memory found, will create new channels");

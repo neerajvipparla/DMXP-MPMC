@@ -4,7 +4,7 @@ mod common;
 
 use common::{TestChild, TestRegion, MB};
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{Liveness, Region, Role};
+use dmxp_mpmc::Core::region::{ChannelInfo, Liveness, Region, Role};
 use dmxp_mpmc::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
 use dmxp_mpmc::DmxpError;
 use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader, MAGIC_NUMBER, MAX_PROCESSES};
@@ -605,6 +605,28 @@ fn remove_channel_is_busy_while_this_process_has_it_open() {
 
 #[test]
 #[serial]
+fn a_list_of_channels_doesnt_keep_them_open() {
+    let region = TestRegion::new("list");
+    let allocator = open(&region);
+    let producer = builder(&region).with_channel_id(3).build_producer().unwrap();
+    let consumer = builder(&region).with_channel_id(3).build_consumer().unwrap();
+    for _ in 0..2 {
+        producer.send(b"x").unwrap();
+    }
+    consumer.receive().unwrap().unwrap();
+    drop((producer, consumer));
+
+    let list = allocator.list_channels().unwrap();
+    let expected = ChannelInfo { id: 3, capacity: 16, head: 1, tail: 2 };
+    assert_eq!(list, [expected]);
+    let me = allocator.region().processes().remove(0);
+    assert!(me.producing.is_empty() && me.consuming.is_empty());
+    allocator.remove_channel(3).unwrap();
+    assert_eq!(allocator.list_channels().unwrap(), []);
+}
+
+#[test]
+#[serial]
 fn channel_mutations_reject_another_regions_guard() {
     let a = TestRegion::new("guarda");
     let b = TestRegion::new("guardb");
@@ -649,8 +671,6 @@ fn detached_rings_keep_the_mapping_and_channel_open() {
 #[test]
 #[serial]
 fn removal_acknowledges_only_unread_overflow_payloads() {
-    use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
-
     let region = TestRegion::new("discard");
     let allocator = open(&region);
     let removed = builder(&region).build_producer().unwrap();
@@ -667,19 +687,109 @@ fn removal_acknowledges_only_unread_overflow_payloads() {
     removed.send(&blob).unwrap();
     removed.send(b"inline").unwrap();
     removed.send(&blob).unwrap();
-    let sweep = BlobStoreBuilder::new()
-        .with_shared_attach(&region.names().store_namespace(), 32 * MB)
-        .with_decay_timeout(0)
-        .with_ttl(u64::MAX)
-        .with_cleanup_interval(None)
-        .build()
-        .unwrap();
+    let sweep = store_of(&region);
     assert!(is_busy(allocator.remove_channel(0)));
     drop((removed, reader));
     allocator.remove_channel(0).unwrap();
     assert_eq!(sweep.cleanup_shared(), 0, "channel 1 still owns a payload");
     assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
     assert_eq!(sweep.cleanup_shared(), 1, "the first chunk is fully acknowledged");
+}
+
+/// Attach to the large-message store of `region`, to free chunks that are done with.
+fn store_of(region: &TestRegion) -> Arc<sfb::PinnedBlobStore> {
+    dmxp_mpmc::Core::sfu::BlobStoreBuilder::new()
+        .with_shared_attach(&region.names().store_namespace(), 32 * MB)
+        .with_decay_timeout(0)
+        .with_ttl(u64::MAX)
+        .with_cleanup_interval(None)
+        .build()
+        .unwrap()
+}
+
+/// Move this thread's writes on to the store's next chunk, so the first can be freed.
+/// Its part of the first chunk is acknowledged.
+fn fill_first_chunk(region: &TestRegion) {
+    let producer = builder(region).with_channel_id(9).build_producer().unwrap();
+    let consumer = builder(region).with_channel_id(9).build_consumer().unwrap();
+    for _ in 0..2 {
+        producer.send(vec![9; 17 * MB]).unwrap();
+        consumer.receive().unwrap().unwrap();
+    }
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[serial]
+fn a_removal_killed_halfway_never_acknowledges_twice() {
+    let region = TestRegion::new("halfway");
+    let allocator = open(&region);
+    let removed = builder(&region).build_producer().unwrap();
+    let kept = builder(&region).with_channel_id(1).build_producer().unwrap();
+    let other = builder(&region).with_channel_id(1).build_consumer().unwrap();
+    removed.send([1; 2048]).unwrap();
+    kept.send([2; 2048]).unwrap();
+    drop(removed);
+    fill_first_chunk(&region);
+
+    let mut child = TestChild::spawn_with(&[("DMXP_FAILPOINT", "channel.acknowledged")]);
+    child.answer();
+    child.ok(&format!("open {} {MB}", region.0));
+    child.send("remove 0");
+    assert_eq!(child.killed_by(), Some(libc::SIGKILL));
+
+    // The channel is gone, so nobody can acknowledge its payload again. That would count
+    // for channel 1's payload in the same chunk, and free it.
+    let retry = allocator.remove_channel(0);
+    let sweep = store_of(&region);
+    assert_eq!(sweep.cleanup_shared(), 0, "channel 1 still owns a payload");
+    assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
+    assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(sweep.cleanup_shared(), 1, "the child acknowledged its payload");
+}
+
+#[test]
+#[serial]
+fn removal_ignores_inline_messages_that_look_like_handles() {
+    use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
+    use dmxp_mpmc::MPMC::Buffer::Slot;
+
+    let region = TestRegion::new("lookalike");
+    let allocator = open(&region);
+    let kept = builder(&region).with_channel_id(1).build_producer().unwrap();
+    let other = builder(&region).with_channel_id(1).build_consumer().unwrap();
+    kept.send([2; 2048]).unwrap();
+    // SAFETY: the producer keeps the channel open and `allocator` keeps it mapped. Its
+    // first slot is published and nobody has received it.
+    let handle: [u8; 24] = unsafe {
+        let header = allocator.header_ptr();
+        let entry: *const ChannelEntry = std::ptr::addr_of!((*header).channels[1]);
+        let slot = header.cast::<u8>().add((*entry).band_offset as usize).cast::<Slot>();
+        assert_eq!((*slot).meta.overflow, 1);
+        (&(*slot).payload)[..24].try_into().unwrap()
+    };
+    builder(&region).build_producer().unwrap().send(handle).unwrap();
+    fill_first_chunk(&region);
+
+    allocator.remove_channel(0).unwrap();
+    assert_eq!(store_of(&region).cleanup_shared(), 0, "channel 1 still owns the payload");
+    assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
+}
+
+#[test]
+#[serial]
+fn waiting_on_a_reset_region_returns_at_once() {
+    let region = TestRegion::new("waitreset");
+    let allocator = open(&region);
+    allocator.create_channel(16, Some(0)).unwrap();
+    let ring = allocator.region().view_channel(0).unwrap().unwrap();
+    Region::reset(&region.0, true).unwrap();
+    let start = Instant::now();
+    for _ in 0..20 {
+        // Up to 100 ms each if it sleeps.
+        ring.wait_for_data(Duration::from_secs(1));
+    }
+    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
 }
 
 #[test]
