@@ -5,6 +5,11 @@
 //! - *Claimed for sending, not published:* publish a marker that consumers skip.
 //! - *Claimed for receiving, not released:* release it, and count one lost message.
 //!
+//! The large-message store needs every message acknowledged exactly once: one too many can free
+//! a chunk that is still in use. So recovery never acknowledges anything. A dead receiver may
+//! have done it already, and what a dead sender left in its slot can be the handle of an
+//! earlier message. Payloads that nobody acknowledged stay until leftovers are collected.
+//!
 //! The rules for telling an abandoned slot from a busy one are in [`super::claims`].
 //!
 //! The recovering process can be killed too. Every repair is therefore first written to the
@@ -267,6 +272,7 @@ fn publish_marker(geometry: &Geometry, position: u64) {
     if slot(geometry, position).sequence.load(Ordering::Acquire) != position {
         return;
     }
+    // Replaces all of it: an old large-message handle must not look valid.
     // SAFETY: inside the checked band. The slot is claimed but unpublished and its owner is
     // dead, so nobody else reads or writes its contents.
     unsafe {

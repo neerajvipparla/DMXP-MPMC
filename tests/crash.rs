@@ -193,7 +193,7 @@ fn a_sender_killed_at_any_step_blocks_nobody() {
         ("send.claimed", 0, 1),
         ("send.written", 0, 1),
         ("send.published", 1, 0),
-        ("cell.changing@1", 1, 0), // while setting the cell back to idle
+        ("cell.clearing", 1, 0),
     ] {
         check_killed_sender(step, "send 7 100", 100, delivered, recovered);
     }
@@ -281,6 +281,7 @@ fn a_receiver_killed_at_any_step_blocks_nobody() {
             ("receive.acknowledged", true, 1),
             // Too late to tell whether the application got it, so not counted.
             ("receive.released", true, 0),
+            ("cell.clearing", true, 0),
             ("receive.finished", true, 0),
         ] {
             let context = format!("{length} bytes, {step}");
@@ -349,6 +350,101 @@ fn a_receiver_killed_on_an_abandoned_slot_lost_nothing() {
     setup.check_healthy("marker");
     let expected = ChannelCounters { recovered_slots: 2, ..Default::default() };
     assert_eq!(setup.counters(), expected);
+}
+
+/// Large messages of other channels that share the store's first chunk with those of channel 0.
+/// The store frees a chunk once it counts as many acknowledgements as messages. So if recovery
+/// acknowledges anything a second time, the chunk goes while `kept` is still unread.
+#[cfg(debug_assertions)]
+struct SharedChunk {
+    kept: Consumer,
+    sweep: Arc<sfb::PinnedBlobStore>,
+    _others: (Producer, Consumer),
+}
+
+#[cfg(debug_assertions)]
+impl SharedChunk {
+    /// Call after sending what channel 0 needs: this moves the writer on to the next chunk.
+    fn new(setup: &Setup) -> Self {
+        let open = |id| {
+            let builder = || builder(&setup.region).with_channel_id(id).with_capacity(CAPACITY);
+            (builder().build_producer().unwrap(), builder().build_consumer().unwrap())
+        };
+        let (keeper, kept) = open(1);
+        keeper.send([42; LARGE]).unwrap();
+        let (filler, reader) = open(2);
+        let blob = vec![3; 17 * MB];
+        filler.send(&blob).unwrap();
+        filler.send(&blob).unwrap();
+        assert_eq!(reader.receive().unwrap().unwrap().len(), blob.len());
+        let sweep = dmxp_mpmc::Core::sfu::BlobStoreBuilder::new()
+            .with_shared_attach(&setup.region.names().store_namespace(), 32 * MB)
+            .with_decay_timeout(0)
+            .with_ttl(u64::MAX)
+            .with_cleanup_interval(None)
+            .build()
+            .unwrap();
+        Self { kept, sweep, _others: (filler, reader) }
+    }
+
+    fn check_not_acknowledged_twice(&self) {
+        assert_eq!(self.sweep.cleanup_shared(), 0, "freed a chunk with an unread message");
+        assert_eq!(self.kept.receive().unwrap(), Some(vec![42; LARGE]));
+        assert_eq!(self.sweep.cleanup_shared(), 1, "everything in it has been read now");
+    }
+}
+
+/// The dead sender's slot still holds the large message of the previous lap.
+#[cfg(debug_assertions)]
+#[test]
+#[serial]
+fn an_old_large_message_in_an_abandoned_slot_is_not_acknowledged_again() {
+    for peek in [false, true] {
+        let setup = Setup::new("stale");
+        for byte in 0..CAPACITY {
+            setup.send(byte as u8, LARGE);
+            assert_eq!(setup.receive(), (byte as u8, LARGE));
+        }
+        let chunk = SharedChunk::new(&setup);
+        // SAFETY: the band lies inside the mapping, and nobody writes to the slot right now.
+        let overflow = || unsafe {
+            let slot = setup.base().add(setup.entry().band_offset as usize);
+            (*(slot as *const dmxp_mpmc::MPMC::Buffer::Slot)).meta.overflow
+        };
+        assert_eq!(overflow(), 1, "the test needs an old handle in the slot");
+        let mut child = setup.child("send.claimed");
+        child.send("send 7 10");
+        assert_eq!(child.killed_by(), Some(libc::SIGKILL));
+        setup.send(8, 10);
+        if peek {
+            assert_eq!(setup.consumer.peek_timeout(PATIENCE).unwrap().unwrap().1, vec![8; 10]);
+        }
+        assert_eq!(setup.receive(), (8, 10));
+        assert_ne!(overflow(), 1);
+        chunk.check_not_acknowledged_twice();
+        let expected = ChannelCounters { recovered_slots: 1, ..Default::default() };
+        assert_eq!(setup.counters(), expected);
+    }
+}
+
+/// It acknowledged the message itself, just before it could release the slot.
+#[cfg(debug_assertions)]
+#[test]
+#[serial]
+fn a_dead_receivers_large_message_is_not_acknowledged_again() {
+    let setup = Setup::new("acked");
+    setup.send(1, LARGE);
+    let chunk = SharedChunk::new(&setup);
+    let mut child = setup.child("receive.acknowledged");
+    child.send("receive");
+    assert_eq!(child.killed_by(), Some(libc::SIGKILL));
+    until("the slot to be recovered", || (setup.counters().recovered_slots == 1).then_some(()));
+    assert_eq!(setup.counters().lost_messages, 1);
+    chunk.check_not_acknowledged_twice();
+    for i in 0..2 * CAPACITY {
+        setup.send(i as u8, 10);
+        assert_eq!(setup.receive(), (i as u8, 10));
+    }
 }
 
 // ── Killed while recovering ──────────────────────────────────────────────────
