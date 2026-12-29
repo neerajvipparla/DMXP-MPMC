@@ -78,10 +78,28 @@ fn a_process_from_before_a_forced_reset_cant_delete_new_messages() {
     new.exit();
 }
 
-/// Descriptors this process has open, and its address space in bytes.
+/// Descriptors this process has open, and the bytes of address space it uses.
 fn resources() -> (usize, usize) {
     let descriptors = std::fs::read_dir("/dev/fd").unwrap().count();
-    (descriptors, memory_stats::memory_stats().unwrap().virtual_mem)
+    (descriptors, mapped_bytes())
+}
+
+/// Shared memory only: glibc reserves 64 MB of address space for a new thread's heap.
+#[cfg(target_os = "linux")]
+fn mapped_bytes() -> usize {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let shared = maps.lines().filter(|line| line.contains(" /dev/shm/"));
+    shared
+        .map(|line| {
+            let (start, end) = line.split_once(' ').unwrap().0.split_once('-').unwrap();
+            usize::from_str_radix(end, 16).unwrap() - usize::from_str_radix(start, 16).unwrap()
+        })
+        .sum()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mapped_bytes() -> usize {
+    memory_stats::memory_stats().unwrap().virtual_mem
 }
 
 #[test]
