@@ -1,3 +1,4 @@
+use crate::error::DmxpError;
 use crate::Core::alloc::SharedMemoryAllocator;
 use crate::MPMC::ChannelBuilder;
 use crate::MPMC::Consumer;
@@ -5,6 +6,7 @@ use crate::MPMC::Producer;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
+use std::io;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,6 +18,30 @@ const DMXP_ERROR_CHANNEL_FULL: i32 = -4;
 const DMXP_ERROR_EMPTY: i32 = -5;
 const DMXP_ERROR_INTERNAL: i32 = -6;
 const DMXP_ERROR_TIMEOUT: i32 = -7;
+const DMXP_ERROR_MESSAGE_TOO_LARGE: i32 = -8;
+const DMXP_ERROR_CORRUPT: i32 = -9;
+const DMXP_ERROR_DISCONNECTED: i32 = -10;
+const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
+const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
+
+/// The one mapping from a library error to a C code.
+fn error_code(err: &io::Error) -> i32 {
+    use DmxpError as E;
+    match DmxpError::from_io(err) {
+        Some(E::MessageTooLarge { .. }) => DMXP_ERROR_MESSAGE_TOO_LARGE,
+        Some(E::CorruptMessage(_) | E::PayloadMissing) => DMXP_ERROR_CORRUPT,
+        Some(E::Disconnected) => DMXP_ERROR_DISCONNECTED,
+        Some(E::IncompatibleVersion { .. }) => DMXP_ERROR_INCOMPATIBLE_VERSION,
+        Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
+        Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
+        Some(E::Busy(_) | E::UsedAfterFork | E::StaleDelivery) => DMXP_ERROR_INTERNAL,
+        None => match err.kind() {
+            io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
+            io::ErrorKind::OutOfMemory => DMXP_ERROR_OUT_OF_MEMORY,
+            _ => DMXP_ERROR_INTERNAL,
+        },
+    }
+}
 
 /// Handle to a producer instance (opaque pointer)
 pub struct ProducerHandle {
@@ -150,7 +176,8 @@ pub extern "C" fn dmxp_channel_count() -> i32 {
     const SHM_SIZE: usize = 128 * 1024 * 1024;
     match SharedMemoryAllocator::attach(SHM_SIZE) {
         Ok(allocator) => allocator.channel_count() as i32,
-        Err(_) => -1, // Error attaching
+        // -1 predates the error codes; keep it unless the cause is specific.
+        Err(e) => DmxpError::from_io(&e).map_or(-1, |_| error_code(&e)),
     }
 }
 
@@ -189,7 +216,7 @@ pub extern "C" fn dmxp_list_channels(
             }
             DMXP_SUCCESS
         }
-        Err(_) => DMXP_ERROR_INTERNAL,
+        Err(e) => error_code(&e),
     }
 }
 
@@ -254,8 +281,7 @@ pub extern "C" fn dmxp_producer_send_batch(
 
     match producer.send_batch(&messages) {
         Ok(_) => DMXP_SUCCESS,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
-        Err(_) => DMXP_ERROR_INTERNAL,
+        Err(e) => error_code(&e),
     }
 }
 
@@ -274,8 +300,7 @@ pub extern "C" fn dmxp_producer_send(
 
     match producer.send(slice) {
         Ok(_) => DMXP_SUCCESS,
-        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
-        Err(_) => DMXP_ERROR_INTERNAL,
+        Err(e) => error_code(&e),
     }
 }
 
@@ -351,14 +376,14 @@ pub extern "C" fn dmxp_consumer_receive_ext(
         // Blocking
         match consumer.receive_blocking_with_meta() {
             Ok(res) => res,
-            Err(_) => return DMXP_ERROR_INTERNAL,
+            Err(e) => return error_code(&e),
         }
     } else if timeout_ms == 0 {
         // Non-blocking
         match consumer.receive_with_meta() {
             Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_EMPTY,
-            Err(_) => return DMXP_ERROR_INTERNAL,
+            Err(e) => return error_code(&e),
         }
     } else {
         // Timeout
@@ -367,7 +392,7 @@ pub extern "C" fn dmxp_consumer_receive_ext(
         {
             Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_TIMEOUT,
-            Err(_) => return DMXP_ERROR_INTERNAL,
+            Err(e) => return error_code(&e),
         }
     };
 
@@ -440,7 +465,7 @@ pub extern "C" fn dmxp_consumer_peek_timeout(
         }
         Ok(None) if timeout_ms > 0 => DMXP_ERROR_TIMEOUT,
         Ok(None) => DMXP_ERROR_EMPTY,
-        Err(_) => DMXP_ERROR_INTERNAL,
+        Err(e) => error_code(&e),
     }
 }
 
@@ -450,5 +475,34 @@ pub extern "C" fn dmxp_consumer_free(handle: *mut ConsumerHandle) {
         unsafe {
             let _ = Box::from_raw(handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_error_has_its_code() {
+        use DmxpError as E;
+        let cases = [
+            (E::MessageTooLarge { size: 2, max: 1 }, -8),
+            (E::CorruptMessage("x"), -9),
+            (E::PayloadMissing, -9),
+            (E::Disconnected, -10),
+            (E::IncompatibleVersion { found: 1, expected: 2 }, -11),
+            (E::OutOfSharedMemory, -12),
+            (E::TableFull("threads"), -12),
+            (E::DeliveryModeMismatch, -2),
+            (E::Busy("x"), -6),
+            (E::UsedAfterFork, -6),
+            (E::StaleDelivery, -6),
+        ];
+        for (err, code) in cases {
+            assert_eq!(error_code(&err.clone().into()), code, "{err:?}");
+        }
+        assert_eq!(error_code(&io::ErrorKind::WouldBlock.into()), -4);
+        assert_eq!(error_code(&io::ErrorKind::OutOfMemory.into()), -12);
+        assert_eq!(error_code(&io::ErrorKind::NotFound.into()), -6);
     }
 }
