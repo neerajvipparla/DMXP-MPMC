@@ -626,6 +626,42 @@ fn detached_rings_keep_the_mapping_and_channel_open() {
 
 #[test]
 #[serial]
+fn removal_acknowledges_only_unread_overflow_payloads() {
+    use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
+
+    let region = TestRegion::new("discard");
+    let allocator = open(&region);
+    let removed = builder(&region).build_producer().unwrap();
+    let reader = builder(&region).build_consumer().unwrap();
+    let kept = builder(&region).with_channel_id(1).build_producer().unwrap();
+    let other = builder(&region).with_channel_id(1).build_consumer().unwrap();
+
+    // A consumed entry, an unread one and an entry for another channel
+    // share the first chunk. Advance this thread's writer to the next chunk.
+    removed.send([1; 2048]).unwrap();
+    assert_eq!(reader.receive().unwrap().unwrap(), vec![1; 2048]);
+    kept.send([2; 2048]).unwrap();
+    let blob = vec![3; 17 * MB];
+    removed.send(&blob).unwrap();
+    removed.send(b"inline").unwrap();
+    removed.send(&blob).unwrap();
+    let sweep = BlobStoreBuilder::new()
+        .with_shared_attach(&region.names().store_namespace(), 32 * MB)
+        .with_decay_timeout(0)
+        .with_ttl(u64::MAX)
+        .with_cleanup_interval(None)
+        .build()
+        .unwrap();
+    assert!(is_busy(allocator.remove_channel(0)));
+    drop((removed, reader));
+    allocator.remove_channel(0).unwrap();
+    assert_eq!(sweep.cleanup_shared(), 0, "channel 1 still owns a payload");
+    assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
+    assert_eq!(sweep.cleanup_shared(), 1, "the first chunk is fully acknowledged");
+}
+
+#[test]
+#[serial]
 fn a_reused_channel_starts_clean() {
     let region = TestRegion::new("reuse");
     let allocator = open(&region);

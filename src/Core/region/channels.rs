@@ -250,9 +250,9 @@ impl RegionCore {
     pub fn remove_channel(&self, guard: &mut AdminGuard, channel: u32) -> io::Result<()> {
         self.check_guard(guard)?;
         let index = channel as usize;
-        if index >= MAX_CHANNELS || !is_active(&self.map, index) {
+        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(guard, index)? else {
             return Err(invalid(format!("channel {channel} doesn't exist")));
-        }
+        };
         for process in 0..MAX_PROCESSES {
             let Some(owner) = self.map.owner_of(process) else {
                 continue;
@@ -267,10 +267,36 @@ impl RegionCore {
             }
             recovery::recover_process(&self.map, guard, owner);
         }
-        self.map
-            .channel_ext(index)
-            .state
-            .store(channel_state::FREE, Ordering::Release);
+        // SAFETY: geometry checked the entry and band. No handles remain and
+        // admin.lock prevents opening the channel or reusing its slots.
+        let entry = unsafe { &*entry };
+        let head = entry.head.load(Ordering::Acquire);
+        let unread = entry.tail.load(Ordering::Acquire).wrapping_sub(head);
+        if unread > capacity as u64 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid channel cursors"));
+        }
+
+        // Retire before acknowledging anything. A retry after an interrupted
+        // removal must never acknowledge the same chunk entries twice.
+        entry.ext.state.store(channel_state::FREE, Ordering::Release);
+        for i in 0..unread {
+            let position = head.wrapping_add(i);
+            let slot_index = position as usize & (capacity - 1);
+            // SAFETY: the masked index lies in the still exclusively held band.
+            let slot = unsafe { &*band.cast::<Slot>().add(slot_index) };
+            // Skip unpublished reservations, including holes before later messages.
+            if slot.sequence.load(Ordering::Acquire) != position.wrapping_add(1)
+                || slot.meta.overflow != 1
+                || slot.meta.payload_len as usize != size_of::<sfb::OverflowHandle>()
+            {
+                continue;
+            }
+            let bytes = &slot.payload[..size_of::<sfb::OverflowHandle>()];
+            if let Some(handle) = sfb::OverflowHandle::from_bytes(bytes) {
+                // The store checks the generation. No need to copy the discarded blob.
+                self.store().acknowledge_shared(&handle);
+            }
+        }
         self.map.store_channel_count();
         Ok(())
     }
