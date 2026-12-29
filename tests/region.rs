@@ -73,7 +73,7 @@ fn create_empty_object(name: &std::ffi::CStr, mode: libc::c_uint) {
 #[test]
 #[serial]
 fn sixteen_processes_opening_at_once_get_one_region() {
-    let rounds = std::env::var("DMXP_TEST_ROUNDS").map_or(25, |n| n.parse().unwrap());
+    let rounds = std::env::var("DMXP_TEST_ROUNDS").map_or(200, |n| n.parse().unwrap());
     for round in 0..rounds {
         let region = TestRegion::new("race");
         let mut children: Vec<_> = (0..16).map(|_| TestChild::spawn()).collect();
@@ -543,6 +543,10 @@ fn bad_channel_requests_are_errors() {
         let err = allocator.create_channel(capacity, None).err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{capacity}");
     }
+    // Such a channel used to work, and silently overwrite unread messages.
+    let err = builder(&region).with_capacity(1).build_producer().err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+
     let err = allocator.create_channel(1 << 63, None).err().unwrap();
     assert_eq!(dmxp_error(&err), &DmxpError::OutOfSharedMemory);
     assert!(allocator.create_channel(16, Some(256)).is_err());

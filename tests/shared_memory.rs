@@ -367,6 +367,22 @@ mod full_dev_shm {
     }
 }
 
+/// See `full_dev_shm`, which this belongs to by name.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "needs a small /dev/shm"]
+fn full_dev_shm_is_reported_when_opening_a_region() {
+    use dmxp_mpmc::Core::region::Region;
+    use dmxp_mpmc::DmxpError;
+
+    let name = format!("full_{}", std::process::id());
+    let err = Region::open(&name, 1 << 30).err().unwrap();
+    assert_eq!(DmxpError::from_io(&err), Some(&DmxpError::OutOfSharedMemory));
+    // Nothing was left behind, so there is nothing to attach to either.
+    let err = Region::attach(&name).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn huge_page_hint_is_optional_and_leaves_the_memory_usable() {
