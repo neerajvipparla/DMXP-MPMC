@@ -1,33 +1,30 @@
 #!/usr/bin/env python3
-"""
-Blocking Python consumer example
+"""Print messages from a channel until Ctrl-C.
+
+Usage: python blocking_consumer.py <channel_id>
 """
 
-from consumer import PythonConsumer
 import sys
+
+from dmxp import Consumer
+
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: python blocking_consumer.py <channel_id>")
-        sys.exit(1)
-        
+        sys.exit("Usage: python blocking_consumer.py <channel_id>")
     channel_id = int(sys.argv[1])
-    
-    print(f"Blocking Consumer: Connecting to channel {channel_id}")
-    consumer = PythonConsumer()
-    consumer.attach()
-    
-    print("Blocking Consumer: Waiting for messages...")
-    
-    try:
-        while True:
-            msg = consumer.receive_blocking(channel_id)
-            payload = msg.payload.decode('utf-8', errors='ignore')
-            print(f"Received: {payload}")
-    except KeyboardInterrupt:
-        print("\nStopping...")
-    finally:
-        consumer.close()
+
+    with Consumer(channel_id) as consumer:
+        print("Waiting for messages...", flush=True)
+        try:
+            while True:
+                # a timed wait, so that Ctrl-C is noticed
+                received = consumer.receive(timeout_ms=200)
+                if received is not None:
+                    print(f"Received: {received[0].decode('utf-8', 'replace')}", flush=True)
+        except KeyboardInterrupt:
+            print("\nStopping...")
+
 
 if __name__ == "__main__":
     main()

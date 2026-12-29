@@ -68,10 +68,10 @@ fn track_allocations_with_dhat() {
 
     // Test enqueue/dequeue operations
     for _ in 0..1000 {
-        while rb.enqueue(meta, &payload).is_none() {
+        while rb.enqueue(meta, &payload).is_err() {
             std::hint::spin_loop();
         }
-        while rb.dequeue().is_none() {
+        while rb.dequeue().unwrap().is_none() {
             std::hint::spin_loop();
         }
     }
@@ -103,7 +103,7 @@ fn track_allocations_with_memory_stats() {
     let meta = MessageMeta::default();
 
     for _ in 0..100 {
-        rb.enqueue(meta, &payload);
+        let _ = rb.enqueue(meta, &payload);
     }
 
     let after = memory_stats();
@@ -139,8 +139,8 @@ fn verify_zero_allocation_enqueue_dequeue() {
     // Now measure allocations during enqueue/dequeue operations
     // Note: dequeue now allocates a Vec for the payload, so this won't be zero allocation anymore
     for _ in 0..1000 {
-        rb.enqueue(meta, &payload);
-        if let Some((_meta, _data)) = rb.dequeue() {
+        let _ = rb.enqueue(meta, &payload);
+        if let Some((_meta, _data)) = rb.dequeue().unwrap() {
             // Successful dequeue
         }
     }

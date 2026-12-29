@@ -4,27 +4,7 @@
 #include <time.h>
 #include <string.h>
 
-// --- FFI Declarations ---
-typedef struct {
-    uint64_t message_id;
-    uint64_t timestamp_ns;
-    uint32_t channel_id;
-    uint32_t message_type;
-    uint32_t sender_pid;
-    uint16_t sender_runtime;
-    uint16_t flags;
-    uint32_t payload_len;
-} FFIMessageMeta;
-
-void* dmxp_producer_new(uint32_t channel_id, uint32_t capacity);
-int32_t dmxp_producer_send_batch(void* handle, const uint8_t** data_ptrs, const size_t* data_lens, size_t count);
-void dmxp_producer_free(void* handle);
-
-void* dmxp_consumer_new(uint32_t channel_id);
-int32_t dmxp_consumer_receive_ext(void* handle, int32_t timeout_ms, uint8_t* out_buf, size_t* out_len, FFIMessageMeta* out_meta);
-void dmxp_consumer_free(void* handle);
-
-#define DMXP_SUCCESS 0
+#include "../include/dmxp.h"
 
 // --- Benchmark ---
 
@@ -38,11 +18,11 @@ int main() {
     printf("Starting C Batch Benchmark (Batch Size: %d)...\n", BATCH_SIZE);
     
     // 1. Setup Producer
-    void* producer = dmxp_producer_new(channel_id, capacity);
+    ProducerHandle* producer = dmxp_producer_new(channel_id, capacity);
     if (!producer) { fprintf(stderr, "Failed to create producer\n"); return 1; }
 
     // 2. Setup Consumer
-    void* consumer = dmxp_consumer_new(channel_id);
+    ConsumerHandle* consumer = dmxp_consumer_new(channel_id);
     if (!consumer) { fprintf(stderr, "Failed to create consumer\n"); return 1; }
 
     // Prepare Batch

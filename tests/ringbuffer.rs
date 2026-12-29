@@ -62,10 +62,10 @@ fn simple_enqueue_dequeue() {
 
     // Enqueue
     let idx = rb.enqueue(meta, &payload);
-    assert!(idx.is_some());
+    assert!(idx.is_ok());
 
     // Dequeue
-    let result = rb.dequeue();
+    let result = rb.dequeue().unwrap();
     assert!(result.is_some());
     let (_meta_out, data) = result.unwrap();
     assert_eq!(data, payload);
@@ -91,17 +91,17 @@ fn full_buffer() {
 
     // Fill buffer
     for _ in 0..4 {
-        assert!(rb.enqueue(meta, &payload).is_some());
+        assert!(rb.enqueue(meta, &payload).is_ok());
     }
 
     // Next enqueue should fail
-    assert!(rb.enqueue(meta, &payload).is_none());
+    assert!(rb.enqueue(meta, &payload).is_err());
 
     // Dequeue one
-    assert!(rb.dequeue().is_some());
+    assert!(rb.dequeue().unwrap().is_some());
 
     // Enqueue should succeed now
-    assert!(rb.enqueue(meta, &payload).is_some());
+    assert!(rb.enqueue(meta, &payload).is_ok());
 
     unsafe {
         std::alloc::dealloc(ptr, layout);
@@ -131,7 +131,7 @@ fn small_spsc_fifo_correctness() {
         let meta = MessageMeta::default();
         for i in 0..100 {
             let payload = vec![i as u8];
-            while rb_prod.0.enqueue(meta, &payload).is_none() {
+            while rb_prod.0.enqueue(meta, &payload).is_err() {
                 std::hint::spin_loop();
             }
         }
@@ -141,7 +141,7 @@ fn small_spsc_fifo_correctness() {
     let c = thread::spawn(move || {
         let mut count = 0;
         while count < 100 {
-            if let Some((_meta, data)) = rb_cons.0.dequeue() {
+            if let Some((_meta, data)) = rb_cons.0.dequeue().unwrap() {
                 assert_eq!(data[0], count as u8);
                 count += 1;
             } else {
@@ -180,10 +180,10 @@ fn overflow_roundtrip_shared() {
 
     // Enqueue
     let idx = rb.enqueue(meta, &overflow_payload);
-    assert!(idx.is_some(), "enqueue of overflow message should succeed");
+    assert!(idx.is_ok(), "enqueue of overflow message should succeed");
 
     // Dequeue — the ring buffer should resolve the OverflowHandle via SharedBackend
-    let result = rb.dequeue();
+    let result = rb.dequeue().unwrap();
     assert!(result.is_some(), "dequeue of overflow message should succeed");
 
     let (out_meta, data) = result.unwrap();

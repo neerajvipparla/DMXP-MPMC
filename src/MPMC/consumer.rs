@@ -5,6 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// How long to poll an empty channel before sleeping. Waking a sleeping thread takes
+/// 3-6 us (Apple silicon, `ring_bench`), so this is worth it when messages come close
+/// together. With one every 3 us, 2 us of polling halved the median latency.
+const SPIN: Duration = Duration::from_micros(2);
+
 /// A consumer for receiving messages from a shared memory channel.
 /// The consumer is responsible for reading messages from the ring buffer
 /// and managing the lifecycle of the shared memory region.
@@ -86,7 +91,7 @@ impl Consumer {
     pub fn receive_with_meta(&self) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
         let buffer = self.channel.buffer();
 
-        match buffer.dequeue() {
+        match buffer.dequeue()? {
             Some((meta, payload)) => {
                 self.update_last_message_time();
                 Ok(Some((meta, payload)))
@@ -111,39 +116,44 @@ impl Consumer {
     }
 
     /// Receives a message and metadata, blocking until one is available.
-    ///
-    /// Uses a hybrid spin-then-futex strategy to avoid both busy-spinning
-    /// and missed wake-ups:
-    /// - First few iterations: spin with hint (low latency for burst traffic)
-    /// - After spins exhausted: block on futex (low CPU for idle periods)
     pub fn receive_blocking_with_meta(&self) -> std::io::Result<(MessageMeta, Vec<u8>)> {
-        let buffer = self.channel.buffer();
-        let mut spin_count: u32 = 0;
-        const MAX_SPINS: u32 = 4;
-
         loop {
-            match buffer.dequeue() {
-                Some((meta, payload)) => {
-                    self.update_last_message_time();
-                    return Ok((meta, payload));
+            // Without a deadline there is always a message or an error.
+            if let Some(message) = self.wait_until(None, || self.receive_with_meta())? {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// Call `attempt` until it returns something, sleeping while the channel is empty.
+    /// `None` once `deadline` has passed; no deadline means no limit.
+    fn wait_until<T>(
+        &self,
+        deadline: Option<Instant>,
+        mut attempt: impl FnMut() -> std::io::Result<Option<T>>,
+    ) -> std::io::Result<Option<T>> {
+        let buffer = self.channel.buffer();
+        loop {
+            // Always before the deadline check: a wake that arrives together with the
+            // deadline was meant for a message, and nobody else was woken for it.
+            if let Some(value) = attempt()? {
+                return Ok(Some(value));
+            }
+            let start = Instant::now();
+            let remaining = match deadline {
+                Some(deadline) => deadline.saturating_duration_since(start),
+                None => Duration::MAX,
+            };
+            if remaining.is_zero() {
+                return Ok(None);
+            }
+            let spin = SPIN.min(remaining);
+            while !buffer.has_message() {
+                if start.elapsed() >= spin {
+                    buffer.wait_for_data(remaining.saturating_sub(spin));
+                    break;
                 }
-                None => {
-                    if !self.is_producer_alive() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "Producer has terminated",
-                        ));
-                    }
-                    if spin_count < MAX_SPINS {
-                        // Brief spin for low-latency burst scenarios
-                        std::hint::spin_loop();
-                        spin_count += 1;
-                    } else {
-                        // Fall back to futex wait (blocks, saves CPU)
-                        buffer.wait_for_data();
-                        spin_count = 0;
-                    }
-                }
+                std::hint::spin_loop();
             }
         }
     }
@@ -188,71 +198,30 @@ impl Consumer {
         &self,
         timeout: Duration,
     ) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
-        let start = Instant::now();
-
-        loop {
-            match self.receive_with_meta() {
-                Ok(Some(data)) => return Ok(Some(data)),
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        return Ok(None);
-                    }
-                    // Use exponential backoff to reduce CPU usage
-                    let elapsed = start.elapsed();
-                    let remaining = timeout.saturating_sub(elapsed);
-                    let sleep_time = std::cmp::min(remaining, Duration::from_millis(10));
-                    std::thread::sleep(sleep_time);
-                }
-                Err(e) => return Err(e),
-            }
-
-            if start.elapsed() >= timeout {
-                return Ok(None);
-            }
-        }
+        // A timeout too large for the clock means no deadline.
+        let deadline = Instant::now().checked_add(timeout);
+        self.wait_until(deadline, || self.receive_with_meta())
     }
 
     /// Peeks at a message without consuming it.
     /// Returns a copy of the message and metadata, but leaves the message in the queue.
     /// If no message is available, returns None.
+    /// An unreadable message is an error, and stays there until it is received.
     pub fn peek(&self) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
-        let buffer = self.channel.buffer();
-        
-        match buffer.peek() {
-            Some((meta, data)) => {
-                // Create a copy of the data for the caller
-                let data_copy = data.to_vec();
-                Ok(Some((meta, data_copy)))
-            }
-            None => Ok(None),
-        }
+        self.channel.buffer().peek()
     }
 
     /// Peeks at a message with timeout without consuming it.
     /// Returns a copy of the message and metadata, but leaves the message in the queue.
+    /// `Duration::MAX` waits forever.
     pub fn peek_timeout(&self, timeout: Duration) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
-        let start = Instant::now();
-
-        loop {
-            match self.peek() {
-                Ok(Some(data)) => return Ok(Some(data)),
-                Ok(None) => {
-                    if start.elapsed() >= timeout {
-                        return Ok(None);
-                    }
-                    // Use exponential backoff to reduce CPU usage
-                    let elapsed = start.elapsed();
-                    let remaining = timeout.saturating_sub(elapsed);
-                    let sleep_time = std::cmp::min(remaining, Duration::from_millis(10));
-                    std::thread::sleep(sleep_time);
-                }
-                Err(e) => return Err(e),
-            }
-
-            if start.elapsed() >= timeout {
-                return Ok(None);
-            }
+        let deadline = Instant::now().checked_add(timeout);
+        let found = self.wait_until(deadline, || self.peek())?;
+        if found.is_some() {
+            // We may have been woken in place of a consumer that would take the message.
+            self.channel.buffer().pass_on_wake();
         }
+        Ok(found)
     }
 
     /// Returns the channel ID for this consumer
