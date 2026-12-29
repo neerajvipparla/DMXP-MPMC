@@ -1,6 +1,8 @@
 use crate::Core::SharedMemory::SharedMemoryBackend;
 use crate::Core::sfu::BlobStoreBuilder;
-use crate::MPMC::Buffer::layout::{GlobalHeader, MAX_CHANNELS};
+use crate::MPMC::Buffer::layout::{
+    GlobalHeader, DATA_OFFSET, LAYOUT_VERSION, MAGIC_NUMBER, MAX_CHANNELS,
+};
 use crate::MPMC::Buffer::RingBuffer;
 use crossbeam_utils::CachePadded;
 use sfb::PinnedBlobStore;
@@ -69,8 +71,6 @@ mod getters;
 // Use parking_lot's Mutex for better performance
 use parking_lot::Mutex;
 
-const MAGIC_NUMBER: u64 = 0x444D58505F4D454D; // "DMXP_MEM"
-
 /// Represents a single channel's memory region
 #[derive(Clone)]
 pub struct ChannelPartition {
@@ -98,7 +98,7 @@ impl SharedMemoryAllocator {
     pub fn new(size: usize) -> io::Result<Self> {
         // Ensure the shared memory size is a multiple of the cache line size
         let aligned_size = (size + 127) & !127; // Align to 128 bytes
-        let control_size = std::mem::size_of::<GlobalHeader>();
+        let control_size = DATA_OFFSET;
 
         // Ensure there's enough space after the header
         if aligned_size < control_size {
@@ -133,17 +133,11 @@ impl SharedMemoryAllocator {
 
         // Initialize global header
         unsafe {
-            std::ptr::write(
-                header_ptr,
-                GlobalHeader {
-                    magic: MAGIC_NUMBER,
-                    version: 1,
-                    max_channels: MAX_CHANNELS as u32,
-                    channel_count: 0,
-                    reserved: 0,
-                    channels: std::mem::zeroed(),
-                },
-            );
+            // The rest is zero already, because the object is new.
+            (*header_ptr).version = LAYOUT_VERSION;
+            (*header_ptr).max_channels = MAX_CHANNELS as u32;
+            (*header_ptr).data_offset = DATA_OFFSET as u64;
+            (*header_ptr).magic = MAGIC_NUMBER;
         }
 
         Ok(Self {
@@ -159,7 +153,7 @@ impl SharedMemoryAllocator {
     pub fn attach(size: usize) -> io::Result<Self> {
         // Align the size
         let aligned_size = (size + 127) & !127;
-        let min_required_size = std::mem::size_of::<GlobalHeader>();
+        let min_required_size = DATA_OFFSET;
 
         // Attach to shared memory
         let shm = crate::Core::SharedMemory::attach_shared_memory("dmxp_alloc", aligned_size)?;
@@ -279,7 +273,7 @@ impl SharedMemoryAllocator {
         }
 
         // Calculate offset for this channel's data
-        let control_size = std::mem::size_of::<GlobalHeader>();
+        let control_size = DATA_OFFSET;
         let mut offset = control_size;
 
         // Find the end of the last channel's data
@@ -358,7 +352,7 @@ impl SharedMemoryAllocator {
 
     // Get the total used memory in bytes
     pub fn used_memory(&self) -> usize {
-        let control_size = std::mem::size_of::<GlobalHeader>();
+        let control_size = DATA_OFFSET;
         let mut max_offset = control_size;
 
         unsafe {

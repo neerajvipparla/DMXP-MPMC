@@ -1,5 +1,5 @@
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::Buffer::layout::GlobalHeader;
+use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
 use serial_test::serial;
 use std::fs;
@@ -18,7 +18,7 @@ fn test_shared_memory_creation() -> io::Result<()> {
     cleanup_shared_memory();
 
     // Get the exact minimum required size (aligned)
-    let min_required = (std::mem::size_of::<GlobalHeader>() + 127) & !127;
+    let min_required = (DATA_OFFSET + 127) & !127;
     let test_sizes = &[min_required, min_required * 2, 1024 * 1024]; // 1MB
 
     for &size in test_sizes {
@@ -36,7 +36,7 @@ fn test_shared_memory_creation() -> io::Result<()> {
 
     // Test with size smaller than header (should fail)
     // We need to ensure the size is small enough that even after alignment it's still too small
-    let too_small = std::mem::size_of::<GlobalHeader>() - 128; // Subtract a full alignment to be safe
+    let too_small = DATA_OFFSET - 128; // Subtract a full alignment to be safe
     assert!(
         SharedMemoryAllocator::new(too_small).is_err(),
         "Should fail with size smaller than header"
@@ -271,7 +271,7 @@ fn test_memory_management() -> io::Result<()> {
     cleanup_shared_memory();
 
     // Calculate required sizes more accurately
-    let header_size = std::mem::size_of::<GlobalHeader>();
+    let header_size = DATA_OFFSET;
     let slot_stride = RingBuffer::slot_stride();
     println!("Slot stride: {} bytes", slot_stride);
     println!("Header size: {} bytes", header_size);

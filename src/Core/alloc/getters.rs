@@ -37,7 +37,7 @@ impl SharedMemoryAllocator {
     /// This can be used to verify the allocator is attached to valid shared memory.
     pub fn is_initialized(&self) -> bool {
         // Safety: We assume the header pointer is valid if the allocator exists
-        unsafe { !self.header.is_null() && (*self.header).magic == super::MAGIC_NUMBER }
+        unsafe { !self.header.is_null() && (*self.header).magic == crate::MPMC::Buffer::layout::MAGIC_NUMBER }
     }
 
     /// Get a reference to the shared SFB (Stable Fragmented Buffer) blob store.

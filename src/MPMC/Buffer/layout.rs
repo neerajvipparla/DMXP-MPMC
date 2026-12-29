@@ -1,9 +1,131 @@
+//! Layout version 2 of the shared-memory region.
+//!
+//! ```text
+//! [GlobalHeader]        98,432 B   header fields, then 256 ChannelEntry
+//! [ProcessEntry × 128]  16 KB      who has the region open
+//! [ClaimCell × 1,024]   128 KB     what each thread is claiming right now
+//! [reserved]            1 KB       zeroed, for later versions of this layout
+//! [channel bands …]                arrays of Slot
+//! ```
+//!
+//! Every offset is checked at compile time at the end of this file.
+
 use crossbeam_utils::CachePadded;
-use std::sync::atomic::AtomicU64;
+use std::mem::{offset_of, size_of};
+use std::sync::atomic::{AtomicU32, AtomicU64};
+
+use super::Buffer::Slot;
+
+/// Identifies a DMXP region ("DMXP_MEM"). Unchanged since version 1.
+pub const MAGIC_NUMBER: u64 = 0x444D58505F4D454D;
+
+/// Version of the layout in this file.
+pub const LAYOUT_VERSION: u32 = 2;
 
 /// The maximum number of channels that can be configured in the shared memory region.
 /// This must be a constant to allow for a fixed-size array in the GlobalHeader.
 pub const MAX_CHANNELS: usize = 256;
+
+/// Entries in the process table.
+pub const MAX_PROCESSES: usize = 128;
+
+/// Entries in the thread claim-cell table.
+pub const MAX_CLAIM_CELLS: usize = 1024;
+
+/// Longest region name, in bytes.
+pub const MAX_REGION_NAME: usize = 40;
+
+/// Byte offset of the process table.
+pub const PROCESS_TABLE_OFFSET: usize = size_of::<GlobalHeader>();
+
+/// Byte offset of the claim-cell table.
+pub const CLAIM_TABLE_OFFSET: usize =
+    PROCESS_TABLE_OFFSET + MAX_PROCESSES * size_of::<ProcessEntry>();
+
+/// Byte offset of the zeroed area kept for later additions.
+pub const RESERVED_OFFSET: usize = CLAIM_TABLE_OFFSET + MAX_CLAIM_CELLS * size_of::<ClaimCell>();
+
+/// Byte offset of the first channel band, and so the smallest possible region.
+pub const DATA_OFFSET: usize = RESERVED_OFFSET + 1024;
+
+/// Offsets of the two spare words in every `Slot`, used by at-least-once channels:
+/// the holder's `OwnerId`, then the delivery state. They are zero in a new channel.
+pub const SLOT_OWNER_OFFSET: usize = 1072;
+pub const SLOT_DELIVERY_OFFSET: usize = 1080;
+
+/// Values of `GlobalHeader::state`. Anything but `READY` means nobody may attach.
+pub mod region_state {
+    pub const EMPTY: u32 = 0;
+    pub const INITIALISING: u32 = 1;
+    pub const READY: u32 = 2;
+    /// Destroyed by `Region::reset`. Processes still mapping it must reopen.
+    pub const RETIRED: u32 = 3;
+}
+
+/// Values of `ChannelExt::state`. Anything but `ACTIVE` must be ignored.
+pub mod channel_state {
+    pub const FREE: u32 = 0;
+    pub const INITIALISING: u32 = 1;
+    pub const ACTIVE: u32 = 2;
+}
+
+/// Values of `ProcessEntry::state`.
+pub mod process_state {
+    pub const FREE: u32 = 0;
+    pub const IN_USE: u32 = 1;
+}
+
+/// Reliability fields of a channel, in what was padding at bytes 32-128 of
+/// `ChannelEntry`. Offsets in the comments are relative to the entry.
+#[repr(C)]
+pub struct ChannelExt {
+    /// 32: see [`channel_state`]. `ACTIVE` is stored last, with release ordering.
+    pub state: AtomicU32,
+    /// 36: 0 = at most once, 1 = at least once.
+    pub delivery_mode: AtomicU32,
+    /// 40: attempts before dead-lettering; 0 = the default.
+    pub max_attempts: AtomicU32,
+    /// 44: channel that takes dead letters; [`NO_CHANNEL`] = none.
+    pub dead_letter_channel: AtomicU32,
+    /// 48: redeliver after this long without an ack; 0 = never.
+    pub ack_timeout_ms: AtomicU64,
+    /// 56: hint that some slots are waiting for redelivery.
+    pub retry_pending: AtomicU32,
+    /// 60: goes up each time this entry is reused for a new channel.
+    pub generation: AtomicU32,
+    /// 64: messages lost to consumer crashes.
+    pub lost_messages: AtomicU64,
+    /// 72: slots repaired after a crash.
+    pub recovered_slots: AtomicU64,
+    /// 80: messages skipped because their metadata or payload was unusable.
+    pub corrupt_messages: AtomicU64,
+    /// 88: messages moved to the dead-letter channel.
+    pub dead_lettered: AtomicU64,
+    /// 96
+    pub _reserved: [u64; 4],
+}
+
+/// `ChannelExt::dead_letter_channel` when there is none.
+pub const NO_CHANNEL: u32 = u32::MAX;
+
+impl Default for ChannelExt {
+    fn default() -> Self {
+        Self {
+            state: AtomicU32::new(channel_state::FREE),
+            delivery_mode: AtomicU32::new(0),
+            max_attempts: AtomicU32::new(0),
+            dead_letter_channel: AtomicU32::new(NO_CHANNEL),
+            ack_timeout_ms: AtomicU64::new(0),
+            retry_pending: AtomicU32::new(0),
+            generation: AtomicU32::new(0),
+            lost_messages: AtomicU64::new(0),
+            recovered_slots: AtomicU64::new(0),
+            corrupt_messages: AtomicU64::new(0),
+            dead_lettered: AtomicU64::new(0),
+            _reserved: [0; 4],
+        }
+    }
+}
 
 /// Defines the metadata for a single MPMC channel within the global header.
 ///
@@ -33,6 +155,9 @@ pub struct ChannelEntry {
     /// Number of consumers currently sleeping (or about to sleep) on `signal`.
     /// Producers skip the wake system call when it is zero.
     pub waiters: std::sync::atomic::AtomicU32,
+
+    /// Channel state, delivery settings and counters.
+    pub ext: ChannelExt,
 
     /// The "tail" cursor for producers. Atomically incremented to claim a slot for writing.
     /// Padded to prevent false sharing with adjacent channel metadata.
@@ -67,9 +192,161 @@ pub struct GlobalHeader {
     /// The number of channels currently active and configured.
     pub channel_count: u32,
 
-    /// Reserved/padding (align to 16 or 64 bytes).
-    pub reserved: u32,
+    /// See [`region_state`]. `READY` is stored last, with release ordering.
+    pub state: AtomicU32,
+
+    /// Random ID of this region. The large-message store carries the same one.
+    pub region_id: u64,
+
+    /// Usable size in bytes. The mapping can be larger, because macOS rounds up to a page.
+    pub region_size: u64,
+
+    /// Where the tables are and how many entries they have.
+    pub process_table_offset: u32,
+    pub process_table_len: u32,
+    pub claim_table_offset: u32,
+    pub claim_table_len: u32,
+
+    /// Where channel bands start.
+    pub data_offset: u64,
+
+    /// Next producer number; the high half of a message ID.
+    pub next_producer_number: AtomicU32,
+
+    pub _reserved: u32,
+
+    /// Identity of the `admin.lock` that guards this region. If the file on disk differs,
+    /// someone deleted the lock files and the lock no longer excludes anyone.
+    pub admin_lock_dev: u64,
+    pub admin_lock_ino: u64,
+
+    /// Readable region name, padded with zeros.
+    pub name: [u8; MAX_REGION_NAME],
 
     /// The table of metadata for each channel.
     pub channels: [ChannelEntry; MAX_CHANNELS],
 }
+
+/// One process that has the region open.
+///
+/// Changed only under `admin.lock`, except that a process clears its own bitmap bits and
+/// frees its own entry without it.
+#[repr(C, align(128))]
+pub struct ProcessEntry {
+    /// See [`process_state`].
+    pub state: AtomicU32,
+    /// For display only; never used to decide whether the process is alive.
+    pub pid: AtomicU32,
+    /// Goes up each time the entry is reused, so old owners can be told apart.
+    pub incarnation: AtomicU64,
+    /// Identity of the lease file that the process holds locked.
+    pub lease_dev: AtomicU64,
+    pub lease_ino: AtomicU64,
+    /// Unix time in milliseconds, for display only.
+    pub started_at_ms: AtomicU64,
+    pub _reserved: [u64; 3],
+    /// One bit per channel that the process has open for producing.
+    pub producing: [AtomicU64; MAX_CHANNELS / 64],
+    /// One bit per channel that the process has open for consuming.
+    pub consuming: [AtomicU64; MAX_CHANNELS / 64],
+}
+
+/// What one thread is claiming. See `Core::region::claims` for the protocol.
+#[repr(C, align(128))]
+pub struct ClaimCell {
+    /// Odd while the fields below are being changed.
+    pub version: AtomicU64,
+    /// `OwnerId` of the process the cell belongs to; 0 = free.
+    pub owner: AtomicU64,
+    /// Goes up once per send or receive, and is never reset.
+    pub operation: AtomicU64,
+    /// A `ClaimKind`.
+    pub kind: AtomicU32,
+    pub channel: AtomicU32,
+    /// First position claimed, and how many.
+    pub position: AtomicU64,
+    pub count: AtomicU64,
+    pub _reserved: [u64; 10],
+}
+
+// Every process must agree on these, whatever compiler built it.
+const _: () = {
+    assert!(size_of::<Slot>() == 1088);
+    assert!(offset_of!(Slot, sequence) == 0);
+    assert!(offset_of!(Slot, meta) == 8);
+    assert!(offset_of!(Slot, payload) == 48);
+    assert!(SLOT_OWNER_OFFSET == offset_of!(Slot, payload) + super::Buffer::MSG_INLINE);
+    assert!(SLOT_DELIVERY_OFFSET + 8 == size_of::<Slot>());
+
+    assert!(size_of::<ChannelEntry>() == 384);
+    assert!(offset_of!(ChannelEntry, channel_id) == 0);
+    assert!(offset_of!(ChannelEntry, flags) == 4);
+    assert!(offset_of!(ChannelEntry, capacity) == 8);
+    assert!(offset_of!(ChannelEntry, band_offset) == 16);
+    assert!(offset_of!(ChannelEntry, signal) == 24);
+    assert!(offset_of!(ChannelEntry, waiters) == 28);
+    assert!(offset_of!(ChannelEntry, ext) == 32);
+    assert!(offset_of!(ChannelEntry, tail) == 128);
+    assert!(offset_of!(ChannelEntry, head) == 256);
+
+    assert!(size_of::<ChannelExt>() == 96);
+    assert!(offset_of!(ChannelExt, state) == 0);
+    assert!(offset_of!(ChannelExt, delivery_mode) == 4);
+    assert!(offset_of!(ChannelExt, max_attempts) == 8);
+    assert!(offset_of!(ChannelExt, dead_letter_channel) == 12);
+    assert!(offset_of!(ChannelExt, ack_timeout_ms) == 16);
+    assert!(offset_of!(ChannelExt, retry_pending) == 24);
+    assert!(offset_of!(ChannelExt, generation) == 28);
+    assert!(offset_of!(ChannelExt, lost_messages) == 32);
+    assert!(offset_of!(ChannelExt, recovered_slots) == 40);
+    assert!(offset_of!(ChannelExt, corrupt_messages) == 48);
+    assert!(offset_of!(ChannelExt, dead_lettered) == 56);
+    assert!(offset_of!(ChannelExt, _reserved) == 64);
+
+    assert!(size_of::<GlobalHeader>() == 98_432);
+    assert!(offset_of!(GlobalHeader, magic) == 0);
+    assert!(offset_of!(GlobalHeader, version) == 8);
+    assert!(offset_of!(GlobalHeader, max_channels) == 12);
+    assert!(offset_of!(GlobalHeader, channel_count) == 16);
+    assert!(offset_of!(GlobalHeader, state) == 20);
+    assert!(offset_of!(GlobalHeader, region_id) == 24);
+    assert!(offset_of!(GlobalHeader, region_size) == 32);
+    assert!(offset_of!(GlobalHeader, process_table_offset) == 40);
+    assert!(offset_of!(GlobalHeader, process_table_len) == 44);
+    assert!(offset_of!(GlobalHeader, claim_table_offset) == 48);
+    assert!(offset_of!(GlobalHeader, claim_table_len) == 52);
+    assert!(offset_of!(GlobalHeader, data_offset) == 56);
+    assert!(offset_of!(GlobalHeader, next_producer_number) == 64);
+    assert!(offset_of!(GlobalHeader, _reserved) == 68);
+    assert!(offset_of!(GlobalHeader, admin_lock_dev) == 72);
+    assert!(offset_of!(GlobalHeader, admin_lock_ino) == 80);
+    assert!(offset_of!(GlobalHeader, name) == 88);
+    assert!(offset_of!(GlobalHeader, channels) == 128);
+
+    assert!(size_of::<ProcessEntry>() == 128);
+    assert!(offset_of!(ProcessEntry, state) == 0);
+    assert!(offset_of!(ProcessEntry, pid) == 4);
+    assert!(offset_of!(ProcessEntry, incarnation) == 8);
+    assert!(offset_of!(ProcessEntry, lease_dev) == 16);
+    assert!(offset_of!(ProcessEntry, lease_ino) == 24);
+    assert!(offset_of!(ProcessEntry, started_at_ms) == 32);
+    assert!(offset_of!(ProcessEntry, _reserved) == 40);
+    assert!(offset_of!(ProcessEntry, producing) == 64);
+    assert!(offset_of!(ProcessEntry, consuming) == 96);
+
+    assert!(size_of::<ClaimCell>() == 128);
+    assert!(offset_of!(ClaimCell, version) == 0);
+    assert!(offset_of!(ClaimCell, owner) == 8);
+    assert!(offset_of!(ClaimCell, operation) == 16);
+    assert!(offset_of!(ClaimCell, kind) == 24);
+    assert!(offset_of!(ClaimCell, channel) == 28);
+    assert!(offset_of!(ClaimCell, position) == 32);
+    assert!(offset_of!(ClaimCell, count) == 40);
+    assert!(offset_of!(ClaimCell, _reserved) == 48);
+
+    assert!(PROCESS_TABLE_OFFSET == 98_432);
+    assert!(CLAIM_TABLE_OFFSET == 114_816);
+    assert!(RESERVED_OFFSET == 245_888);
+    assert!(DATA_OFFSET == 246_912);
+    assert!(DATA_OFFSET % 128 == 0);
+};

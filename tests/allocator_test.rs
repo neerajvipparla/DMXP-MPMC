@@ -1,7 +1,7 @@
 // tests/allocator_test.rs
 
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::Buffer::layout::GlobalHeader;
+use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
 use std::fs;
 use std::io;
@@ -58,7 +58,7 @@ fn test_concurrent_access() -> io::Result<()> {
     let slot_stride = RingBuffer::slot_stride();
     let channel_slots = 256;
     let channel_size = channel_slots * slot_stride;
-    let header_size = std::mem::size_of::<GlobalHeader>();
+    let header_size = DATA_OFFSET;
 
     // Add plenty of padding/alignment buffer
     let total_size = (header_size + (total_channels * channel_size) + 1024 * 1024) & !127;
