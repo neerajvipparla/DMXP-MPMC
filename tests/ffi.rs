@@ -529,3 +529,72 @@ fn c_program_built_against_the_header_runs() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+// ---------------------------------------------------------------------------
+// Python wrapper (tests_py/dmxp.py)
+// ---------------------------------------------------------------------------
+
+/// Rust sends, a Python process echoes each message back, Rust compares.
+#[test]
+#[serial]
+fn messages_round_trip_between_rust_and_python() {
+    use dmxp_mpmc::MPMC::ChannelBuilder;
+    let Some(python) = compiler("PYTHON", "python3") else {
+        eprintln!("skipped: no Python");
+        return;
+    };
+    fresh_region();
+    let open = |id| {
+        ChannelBuilder::new()
+            .with_channel_id(id)
+            .with_capacity(16)
+            .build_producer()
+            .unwrap()
+    };
+    let (to_python, _from_python) = (open(210), open(211));
+    let replies = ChannelBuilder::new()
+        .with_channel_id(211)
+        .build_consumer()
+        .unwrap();
+
+    let sizes = [0usize, 5, 900, 1500, 5000, 1 << 20];
+    let sent: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&n| (0..n).map(|i| (i % 251) as u8).collect())
+        .collect();
+    for message in &sent {
+        to_python.send(message).unwrap();
+    }
+
+    let lib_dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let library = lib_dir.join(if cfg!(target_os = "macos") {
+        "libdmxp_mpmc.dylib"
+    } else {
+        "libdmxp_mpmc.so"
+    });
+    let mut child = std::process::Command::new(python)
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests_py/echo.py"))
+        .args(["210", "211", &sent.len().to_string()])
+        .env("DMXP_LIB", library)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .spawn()
+        .unwrap();
+
+    let limit = std::time::Duration::from_secs(20);
+    for expected in &sent {
+        let got = replies.receive_timeout(limit).unwrap();
+        if got.as_ref() != Some(expected) {
+            child.kill().ok();
+            panic!(
+                "sent {} bytes, got back {:?}",
+                expected.len(),
+                got.map(|g| g.len())
+            );
+        }
+    }
+    assert!(child.wait().unwrap().success());
+}
