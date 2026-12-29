@@ -215,17 +215,9 @@ impl Consumer {
     /// Peeks at a message without consuming it.
     /// Returns a copy of the message and metadata, but leaves the message in the queue.
     /// If no message is available, returns None.
+    /// An unreadable message is an error, and stays there until it is received.
     pub fn peek(&self) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
-        let buffer = self.channel.buffer();
-        
-        match buffer.peek() {
-            Some((meta, data)) => {
-                // Create a copy of the data for the caller
-                let data_copy = data.to_vec();
-                Ok(Some((meta, data_copy)))
-            }
-            None => Ok(None),
-        }
+        self.channel.buffer().peek()
     }
 
     /// Peeks at a message with timeout without consuming it.

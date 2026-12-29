@@ -1,5 +1,7 @@
-use std::mem::size_of;
+use std::io;
+use std::mem::{size_of, MaybeUninit};
 use std::ptr;
+use std::sync::atomic::fence;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::Arc;
 
@@ -7,7 +9,18 @@ use sfb::PinnedBlobStore;
 
 use super::layout::ChannelEntry;
 use super::Buffer::{RingBuffer, Slot, MSG_INLINE};
+use crate::error::DmxpError;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
+
+/// Metadata and payload of one message.
+type Message = (MessageMeta, Vec<u8>);
+
+/// How far a slot's sequence is ahead of (positive) or behind (negative) `expected`.
+/// Wrapping, so that damaged cursors can't cause an overflow panic.
+#[inline]
+fn distance(sequence: u64, expected: u64) -> i64 {
+    sequence.wrapping_sub(expected) as i64
+}
 
 impl RingBuffer {
     /// Create a ring buffer view over an existing memory region.
@@ -316,68 +329,86 @@ impl RingBuffer {
         }
     }
 
-    /// Peeks at the next available message without consuming it.
-    /// Returns a copy of the message data, but leaves the message in the ring buffer.
-    pub fn peek(&self) -> Option<(MessageMeta, Vec<u8>)> {
-        let head_atomic = unsafe { &(*self.metadata).head };
-        let tail_atomic = unsafe { &(*self.metadata).tail };
-
+    /// Copy the next message without consuming it. `None` if nothing is ready.
+    ///
+    /// A bad message is reported but stays in place: only `dequeue` may release a slot.
+    pub fn peek(&self) -> io::Result<Option<Message>> {
         loop {
+            // SAFETY: `metadata` points at a live channel entry for the life of this view.
+            let head_atomic = unsafe { &(*self.metadata).head };
+            // Acquire: see the release (and slot reuse) that came before this head value.
             let head = head_atomic.load(Acquire);
-            let tail = tail_atomic.load(Acquire);
-            let dif = (tail as i64) - (head as i64);
+            let slot = self.slot(head);
+            // SAFETY: `slot` is in bounds. Atomics are always valid to read.
+            let sequence = unsafe { &(*slot).sequence };
+            // Acquire: pairs with the producer's publishing store.
+            match distance(sequence.load(Acquire), head.wrapping_add(1)) {
+                0 => {}
+                // The slot moved on, so `head` was stale.
+                1.. => continue,
+                // Nothing published at the head yet.
+                _ => return Ok(None),
+            }
 
-            if dif < 0 {
-                // empty
-                return None;
-            } else if dif >= 0 && dif < self.capacity as i64 {
-                // data available
-                let idx = (head as usize) & self.mask;
-                let slot_ptr = unsafe { self.slot_mut(idx) };
+            // A consumer may take this message, and a producer may refill the slot,
+            // while we copy. So copy first, then check that neither happened.
+            let mut meta = MaybeUninit::<MessageMeta>::uninit();
+            let mut payload = [0u8; MSG_INLINE];
+            // SAFETY: source and destinations are valid for these sizes and don't overlap.
+            // Every bit pattern is a valid integer, and a torn copy is thrown away below.
+            let meta = unsafe {
+                ptr::copy_nonoverlapping(ptr::addr_of!((*slot).meta), meta.as_mut_ptr(), 1);
+                ptr::copy_nonoverlapping(
+                    ptr::addr_of!((*slot).payload) as *const u8,
+                    payload.as_mut_ptr(),
+                    MSG_INLINE,
+                );
+                meta.assume_init()
+            };
+            let unchanged = || {
+                // Keeps the copy above from being reordered after these loads.
+                fence(Acquire);
+                sequence.load(Relaxed) == head.wrapping_add(1) && head_atomic.load(Relaxed) == head
+            };
+            if !unchanged() {
+                continue;
+            }
 
-                // Check if producer is finished
-                let seq = unsafe { (&(*slot_ptr).sequence).load(Acquire) };
-                if seq != head {
-                    // producer not finished; retry
-                    std::hint::spin_loop();
-                    continue;
-                }
-
-                unsafe {
-                    let meta = (*slot_ptr).meta;
-                    let len = meta.payload_len as usize;
-                    let mut stored_payload = vec![0u8; len];
-
-                    // Copy payload data
-                    ptr::copy_nonoverlapping(
-                        (*slot_ptr).payload.as_ptr(),
-                        stored_payload.as_mut_ptr(),
-                        len,
-                    );
-
-                    // Handle SFU overflow case
-                    if meta.is_overflow() && len == std::mem::size_of::<sfb::OverflowHandle>() {
-                        let handle = sfb::OverflowHandle::from_bytes(&stored_payload[..len])
-                            .expect("Invalid OverflowHandle in slot");
-                        match self.sfu.resolve(&handle) {
-                            Some(data) => {
-                                let mut final_meta = meta;
-                                final_meta.payload_len = data.len() as u32;
-                                return Some((final_meta, data.to_vec()));
-                            }
-                            None => {
-                                eprintln!("Failed to get from SFU during peek: handle expired or invalid");
-                                return None;
-                            }
-                        }
-                    } else {
-                        return Some((meta, stored_payload));
-                    }
-                }
-            } else {
-                // full
-                return None;
+            match self.decode(&meta, &payload) {
+                Ok((message, _)) => return Ok(Some(message)),
+                // A large message may have been received, and its data freed, since the
+                // check above. Then this isn't an error: look at the new head instead.
+                Err(_) if !unchanged() => continue,
+                Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// The slot for a cursor position. The mask keeps the pointer inside the buffer.
+    #[inline]
+    fn slot(&self, position: u64) -> *mut Slot {
+        // SAFETY: the index is below `capacity`, and `new` requires that many slots.
+        unsafe { self.slot_mut(position as usize & self.mask) }
+    }
+
+    /// Turn a slot's contents into a message, trusting nothing in them. For a large
+    /// message, also returns the handle, which the receiver must acknowledge.
+    fn decode(
+        &self,
+        meta: &MessageMeta,
+        payload: &[u8; MSG_INLINE],
+    ) -> Result<(Message, Option<sfb::OverflowHandle>), DmxpError> {
+        let bytes = payload
+            .get(..meta.payload_len as usize)
+            .ok_or(DmxpError::CorruptMessage("length is larger than a slot"))?;
+        if !meta.is_overflow() {
+            return Ok(((*meta, bytes.to_vec()), None));
+        }
+        let handle = sfb::OverflowHandle::from_bytes(bytes)
+            .ok_or(DmxpError::CorruptMessage("bad large-message handle"))?;
+        let data = self.sfu.resolve(&handle).ok_or(DmxpError::PayloadMissing)?;
+        let mut meta = *meta;
+        meta.payload_len = data.len() as u32;
+        Ok(((meta, data), Some(handle)))
     }
 }
