@@ -34,13 +34,29 @@ struct Load {
 const SIZES: [(&str, Load, Load); 2] = [
     (
         "64B",
-        Load { size: 64, count: 1_000_000, interval_ns: None },
-        Load { size: 64, count: 50_000, interval_ns: Some(20_000) },
+        Load {
+            size: 64,
+            count: 1_000_000,
+            interval_ns: None,
+        },
+        Load {
+            size: 64,
+            count: 50_000,
+            interval_ns: Some(20_000),
+        },
     ),
     (
         "4KB",
-        Load { size: 4096, count: 50_000, interval_ns: None },
-        Load { size: 4096, count: 10_000, interval_ns: Some(100_000) },
+        Load {
+            size: 4096,
+            count: 50_000,
+            interval_ns: None,
+        },
+        Load {
+            size: 4096,
+            count: 10_000,
+            interval_ns: Some(100_000),
+        },
     ),
 ];
 
@@ -52,7 +68,10 @@ struct Stats {
 
 /// Raw monotonic time: nanosecond steps, and comparable across processes.
 fn now_ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
     // SAFETY: `ts` is a valid place for the result.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut ts) };
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
@@ -182,10 +201,7 @@ fn run_processes(channel: u32, load: Load) -> Stats {
     let producer = builder(channel).build_producer().expect("producer");
     let mut child = Command::new(std::env::current_exe().expect("current_exe"))
         .arg("--bench")
-        .env(
-            CHILD_ENV,
-            format!("{channel}:{}:{}", load.size, load.count),
-        )
+        .env(CHILD_ENV, format!("{channel}:{}:{}", load.size, load.count))
         .stdout(Stdio::piped())
         .spawn()
         .expect("spawn consumer process");
@@ -214,7 +230,11 @@ fn child_main(spec: &str) {
     println!("ready");
     std::io::stdout().flush().expect("flush");
 
-    let load = Load { size, count, interval_ns: None };
+    let load = Load {
+        size,
+        count,
+        interval_ns: None,
+    };
     let stats = summarise(vec![consume(&consumer, load, &AtomicUsize::new(0))]);
     let [p50, p99, p999] = stats.latency_us;
     println!("{} {p50} {p99} {p999}", stats.mmsg_per_s);
