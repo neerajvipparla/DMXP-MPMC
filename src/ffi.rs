@@ -1,3 +1,8 @@
+//! The C interface, declared in `include/dmxp.h`.
+//!
+//! Every function catches panics, so none unwinds into the caller. Handles may
+//! be shared between threads, but must not be used during or after `free`.
+
 use crate::error::DmxpError;
 use crate::Core::alloc::SharedMemoryAllocator;
 use crate::MPMC::ChannelBuilder;
@@ -5,16 +10,20 @@ use crate::MPMC::Consumer;
 use crate::MPMC::Producer;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 use parking_lot::Mutex;
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_char;
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-// Error codes
+const SHM_SIZE: usize = 128 * 1024 * 1024;
+
+// Error codes. Keep in step with include/dmxp.h; never renumber.
 const DMXP_SUCCESS: i32 = 0;
 const DMXP_ERROR_NULL_POINTER: i32 = -1;
 const DMXP_ERROR_INVALID_ARG: i32 = -2;
@@ -27,82 +36,6 @@ const DMXP_ERROR_CORRUPT: i32 = -9;
 const DMXP_ERROR_DISCONNECTED: i32 = -10;
 const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
 const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
-
-thread_local! {
-    static LAST_ERROR: RefCell<Cow<'static, str>> = const { RefCell::new(Cow::Borrowed("")) };
-}
-
-fn set_last_error(text: impl Into<Cow<'static, str>>) {
-    // try_with: may run while the thread is exiting.
-    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = text.into());
-}
-
-/// Record why a call failed and return its code.
-fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
-    set_last_error(text);
-    code
-}
-
-fn fail_io(err: &io::Error) -> i32 {
-    fail(error_code(err), err.to_string())
-}
-
-fn null_argument() -> i32 {
-    fail(DMXP_ERROR_NULL_POINTER, "a required argument is null")
-}
-
-fn buffer_too_small(needed: usize) -> i32 {
-    fail(
-        DMXP_ERROR_INVALID_ARG,
-        format!("the buffer is too small; the message is {needed} bytes"),
-    )
-}
-
-/// Copy the text of this thread's last failure into `buf`, truncated to fit and
-/// null-terminated. Returns the length of the whole text, without the
-/// terminator (as `snprintf` does); 0 if nothing has failed on this thread.
-///
-/// # Safety
-/// `buf` must be null or valid for writes of `len` bytes.
-#[no_mangle]
-pub unsafe extern "C" fn dmxp_last_error(buf: *mut c_char, len: usize) -> usize {
-    LAST_ERROR
-        .try_with(|last| {
-            let text = last.borrow();
-            if !buf.is_null() && len > 0 {
-                let mut n = text.len().min(len - 1);
-                while !text.is_char_boundary(n) {
-                    n -= 1;
-                }
-                // SAFETY: n + 1 <= len bytes, which the caller says are writable.
-                unsafe {
-                    ptr::copy_nonoverlapping(text.as_ptr(), buf.cast::<u8>(), n);
-                    *buf.add(n) = 0;
-                }
-            }
-            text.len()
-        })
-        .unwrap_or(0)
-}
-
-/// The one mapping from a library error to a C code.
-fn error_code(err: &io::Error) -> i32 {
-    use DmxpError as E;
-    match DmxpError::from_io(err) {
-        Some(E::MessageTooLarge { .. }) => DMXP_ERROR_MESSAGE_TOO_LARGE,
-        Some(E::CorruptMessage(_) | E::PayloadMissing) => DMXP_ERROR_CORRUPT,
-        Some(E::Disconnected) => DMXP_ERROR_DISCONNECTED,
-        Some(E::IncompatibleVersion { .. }) => DMXP_ERROR_INCOMPATIBLE_VERSION,
-        Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
-        Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
-        Some(E::Busy(_) | E::UsedAfterFork | E::StaleDelivery) => DMXP_ERROR_INTERNAL,
-        None => match err.kind() {
-            io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
-            io::ErrorKind::OutOfMemory => DMXP_ERROR_OUT_OF_MEMORY,
-            _ => DMXP_ERROR_INTERNAL,
-        },
-    }
-}
 
 /// Handle to a producer instance (opaque pointer)
 pub struct ProducerHandle {
@@ -120,85 +53,6 @@ pub struct ConsumerHandle {
 }
 
 type Message = (MessageMeta, Vec<u8>);
-
-/// The caller's output parameters, already checked: `len` is not null.
-struct Out {
-    buf: *mut u8,
-    len: *mut usize,
-    meta: *mut FFIMessageMeta,
-}
-
-impl Out {
-    /// Copy a message out. Returns false, having written only the needed size,
-    /// if it doesn't fit. A null `buf` holds nothing but an empty message.
-    ///
-    /// # Safety
-    /// `len` must be valid; `buf` must be null or hold `*len` bytes; `meta` must be
-    /// null or valid for writes.
-    unsafe fn write(&self, (meta, data): &Message) -> bool {
-        // SAFETY: guaranteed by the caller of this function.
-        unsafe {
-            let fits = if self.buf.is_null() {
-                data.is_empty()
-            } else {
-                data.len() <= *self.len
-            };
-            *self.len = data.len();
-            if !fits {
-                return false;
-            }
-            if !data.is_empty() {
-                ptr::copy_nonoverlapping(data.as_ptr(), self.buf, data.len());
-            }
-            if !self.meta.is_null() {
-                ptr::write(self.meta, FFIMessageMeta::from(meta));
-            }
-        }
-        true
-    }
-}
-
-impl ConsumerHandle {
-    /// Deliver the oldest pending message, if there is one. It stays pending
-    /// when it doesn't fit, or when `keep` is set (peek).
-    ///
-    /// # Safety
-    /// As [`Out::write`].
-    unsafe fn take_pending(&self, out: &Out, keep: bool) -> Option<i32> {
-        // Acquire pairs with the Release in `stash`.
-        if self.pending_len.load(Ordering::Acquire) == 0 {
-            return None;
-        }
-        let mut pending = self.pending.lock();
-        let message = pending.front()?;
-        // SAFETY: guaranteed by the caller of this function.
-        if !unsafe { out.write(message) } {
-            return Some(buffer_too_small(message.1.len()));
-        }
-        if !keep {
-            pending.pop_front();
-            self.pending_len.store(pending.len(), Ordering::Release);
-        }
-        Some(DMXP_SUCCESS)
-    }
-
-    /// Deliver a message just taken off the queue, keeping it if it doesn't fit.
-    ///
-    /// # Safety
-    /// As [`Out::write`].
-    unsafe fn deliver(&self, out: &Out, message: Message) -> i32 {
-        // SAFETY: guaranteed by the caller of this function.
-        if unsafe { out.write(&message) } {
-            return DMXP_SUCCESS;
-        }
-        let needed = message.1.len();
-        let mut pending = self.pending.lock();
-        pending.push_back(message);
-        self.pending_len.store(pending.len(), Ordering::Release);
-        drop(pending);
-        buffer_too_small(needed)
-    }
-}
 
 /// Structure to return metadata to FFI caller
 /// Must match simple layout for C
@@ -230,323 +84,534 @@ impl From<&MessageMeta> for FFIMessageMeta {
 }
 
 // -----------------------------------------------------------------------------
+// Errors and panics
+// -----------------------------------------------------------------------------
+
+thread_local! {
+    static LAST_ERROR: RefCell<Cow<'static, str>> = const { RefCell::new(Cow::Borrowed("")) };
+}
+
+fn set_last_error(text: impl Into<Cow<'static, str>>) {
+    // try_with: may run while the thread is exiting.
+    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = text.into());
+}
+
+/// Record why a call failed and return its code.
+fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
+    set_last_error(text);
+    code
+}
+
+fn fail_io(err: &io::Error) -> i32 {
+    fail(error_code(err), err.to_string())
+}
+
+fn null_argument() -> i32 {
+    fail(DMXP_ERROR_NULL_POINTER, "a required argument is null")
+}
+
+fn buffer_too_small(needed: usize) -> i32 {
+    fail(
+        DMXP_ERROR_INVALID_ARG,
+        format!("the buffer is too small; the message is {needed} bytes"),
+    )
+}
+
+/// The one mapping from a library error to a C code.
+fn error_code(err: &io::Error) -> i32 {
+    use DmxpError as E;
+    match DmxpError::from_io(err) {
+        Some(E::MessageTooLarge { .. }) => DMXP_ERROR_MESSAGE_TOO_LARGE,
+        Some(E::CorruptMessage(_) | E::PayloadMissing) => DMXP_ERROR_CORRUPT,
+        Some(E::Disconnected) => DMXP_ERROR_DISCONNECTED,
+        Some(E::IncompatibleVersion { .. }) => DMXP_ERROR_INCOMPATIBLE_VERSION,
+        Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
+        Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
+        Some(E::Busy(_) | E::UsedAfterFork | E::StaleDelivery) => DMXP_ERROR_INTERNAL,
+        None => match err.kind() {
+            io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
+            io::ErrorKind::OutOfMemory => DMXP_ERROR_OUT_OF_MEMORY,
+            _ => DMXP_ERROR_INTERNAL,
+        },
+    }
+}
+
+/// Run the body of an exported function. A panic records its message and
+/// yields `on_panic` instead of unwinding into C.
+fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload: Box<dyn Any + Send>| {
+        let text = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown cause");
+        set_last_error(format!("internal panic: {text}"));
+        on_panic
+    })
+}
+
+/// Copy the text of this thread's last failure into `buf`, truncated to fit and
+/// null-terminated. Returns the length of the whole text, without the
+/// terminator (as `snprintf` does); 0 if nothing has failed on this thread.
+/// Successful calls, `EMPTY` and `TIMEOUT` leave the text unchanged.
+///
+/// # Safety
+/// `buf` must be null or valid for writes of `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_last_error(buf: *mut c_char, len: usize) -> usize {
+    guard(0, || {
+        LAST_ERROR
+            .try_with(|last| {
+                let text = last.borrow();
+                if !buf.is_null() && len > 0 {
+                    let mut n = text.len().min(len - 1);
+                    while !text.is_char_boundary(n) {
+                        n -= 1;
+                    }
+                    // SAFETY: n + 1 <= len bytes, which the caller says are writable.
+                    unsafe {
+                        ptr::copy_nonoverlapping(text.as_ptr(), buf.cast::<u8>(), n);
+                        *buf.add(n) = 0;
+                    }
+                }
+                text.len()
+            })
+            .unwrap_or(0)
+    })
+}
+
+// -----------------------------------------------------------------------------
 // Allocator / Utils
 // -----------------------------------------------------------------------------
 
-/// Get the number of active channels.
+/// Get the number of active channels, or a negative error code.
 #[no_mangle]
 pub extern "C" fn dmxp_channel_count() -> i32 {
-    const SHM_SIZE: usize = 128 * 1024 * 1024;
-    match SharedMemoryAllocator::attach(SHM_SIZE) {
-        Ok(allocator) => allocator.channel_count() as i32,
-        // -1 predates the error codes; keep it unless the cause is specific.
-        Err(e) => {
-            let code = fail_io(&e);
-            DmxpError::from_io(&e).map_or(-1, |_| code)
+    guard(DMXP_ERROR_INTERNAL, || {
+        match SharedMemoryAllocator::attach(SHM_SIZE) {
+            Ok(allocator) => allocator.channel_count() as i32,
+            // -1 predates the error codes; keep it unless the cause is specific.
+            Err(e) => {
+                let code = fail_io(&e);
+                DmxpError::from_io(&e).map_or(-1, |_| code)
+            }
         }
-    }
+    })
 }
 
 /// Get a list of active channel IDs.
 ///
-/// # Arguments
-/// * `out_buf` - Buffer to write u32 channel IDs into.
-/// * `max_count` - Maximum number of IDs to write.
-/// * `out_count` - Output: Actual number of IDs written.
+/// Writes the number of IDs (at most `max_count`) to `*out_count` and, unless
+/// `out_buf` is null, the IDs to `out_buf`.
 ///
-/// # Returns
-/// * 0 on success.
+/// # Safety
+/// `out_count` must be null or valid for writes; `out_buf` must be null or
+/// valid for writes of `max_count` values.
 #[no_mangle]
-pub extern "C" fn dmxp_list_channels(
+pub unsafe extern "C" fn dmxp_list_channels(
     out_buf: *mut u32,
     max_count: usize,
     out_count: *mut usize,
 ) -> i32 {
-    const SHM_SIZE: usize = 128 * 1024 * 1024;
-
-    if out_count.is_null() {
-        return null_argument();
-    }
-
-    match SharedMemoryAllocator::attach(SHM_SIZE) {
-        Ok(allocator) => {
-            let channels = allocator.get_channels();
-            let count = std::cmp::min(channels.len(), max_count);
-
-            unsafe { *out_count = count };
-
+    guard(DMXP_ERROR_INTERNAL, || {
+        if out_count.is_null() {
+            return null_argument();
+        }
+        let allocator = match SharedMemoryAllocator::attach(SHM_SIZE) {
+            Ok(allocator) => allocator,
+            Err(e) => return fail_io(&e),
+        };
+        let channels = allocator.get_channels();
+        let count = channels.len().min(max_count);
+        // SAFETY: out_count is not null, and count <= max_count.
+        unsafe {
+            *out_count = count;
             if !out_buf.is_null() {
-                for i in 0..count {
-                    unsafe { *out_buf.add(i) = channels[i].id() };
+                for (i, channel) in channels.iter().take(count).enumerate() {
+                    *out_buf.add(i) = channel.id();
                 }
             }
-            DMXP_SUCCESS
         }
-        Err(e) => fail_io(&e),
-    }
+        DMXP_SUCCESS
+    })
 }
 
 // -----------------------------------------------------------------------------
 // Producer API
 // -----------------------------------------------------------------------------
 
-#[no_mangle]
-pub extern "C" fn dmxp_producer_new(channel_id: u32, capacity: u32) -> *mut ProducerHandle {
-    const SHM_SIZE: usize = 128 * 1024 * 1024;
-
-    // Ensure allocator exists (attach or create)
-    let _ =
-        SharedMemoryAllocator::attach(SHM_SIZE).or_else(|_| SharedMemoryAllocator::new(SHM_SIZE));
-
-    match ChannelBuilder::new()
-        .with_channel_id(channel_id)
-        .with_capacity(capacity as usize)
-        .build_producer()
-    {
-        Ok(producer) => {
-            let handle = Box::new(ProducerHandle { inner: producer });
-            Box::into_raw(handle)
-        }
-        Err(e) => {
-            set_last_error(format!("failed to build producer: {e}"));
-            ptr::null_mut()
-        }
+/// Borrow a caller's message. An empty one may be a null pointer.
+///
+/// # Safety
+/// Unless `len` is 0 or `data` is null, `data` must be valid for reads of `len`
+/// bytes for `'a`.
+unsafe fn message<'a>(data: *const u8, len: usize) -> Result<&'a [u8], i32> {
+    if len == 0 {
+        return Ok(&[]);
     }
+    if data.is_null() {
+        return Err(null_argument());
+    }
+    // The wire format holds a u32, and a slice can't exceed isize::MAX.
+    if len > (u32::MAX as usize).min(isize::MAX as usize) {
+        return Err(fail(
+            DMXP_ERROR_MESSAGE_TOO_LARGE,
+            format!("message is {len} bytes, which is too large"),
+        ));
+    }
+    // SAFETY: not null, and readable for len bytes per the caller.
+    Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
+/// Open a producer on `channel_id`, creating the region and the channel if
+/// needed. `capacity` is in messages, a power of two. Returns null on failure.
 #[no_mangle]
-pub extern "C" fn dmxp_producer_send_batch(
+pub extern "C" fn dmxp_producer_new(channel_id: u32, capacity: u32) -> *mut ProducerHandle {
+    guard(ptr::null_mut(), || {
+        match ChannelBuilder::new()
+            .with_channel_id(channel_id)
+            .with_capacity(capacity as usize)
+            .build_producer()
+        {
+            Ok(inner) => Box::into_raw(Box::new(ProducerHandle { inner })),
+            Err(e) => {
+                set_last_error(format!("failed to build producer: {e}"));
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
+/// Send one message.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_producer_new`; `data` must be valid for
+/// reads of `len` bytes, or anything if `len` is 0.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_producer_send(
+    handle: *mut ProducerHandle,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or a live handle, per this function's contract.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return null_argument();
+        };
+        // SAFETY: per this function's contract.
+        let data = match unsafe { message(data, len) } {
+            Ok(data) => data,
+            Err(code) => return code,
+        };
+        match handle.inner.send(data) {
+            Ok(()) => DMXP_SUCCESS,
+            Err(e) => fail_io(&e),
+        }
+    })
+}
+
+/// Send `count` messages, all or none.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_producer_new`. Unless `count` is 0,
+/// `data_ptrs` and `data_lens` must hold `count` entries, and each pair must be
+/// as in `dmxp_producer_send`.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_producer_send_batch(
     handle: *mut ProducerHandle,
     data_ptrs: *const *const u8,
     data_lens: *const usize,
     count: usize,
 ) -> i32 {
-    if handle.is_null() || data_ptrs.is_null() || data_lens.is_null() {
-        return null_argument();
-    }
-
-    let producer = unsafe { &(*handle).inner };
-
-    // Convert arrays of pointers to Vec<&[u8]>
-    // This involves a loop and slice creation, but it's much faster than individual FFI calls.
-    // We assume all pointers and lengths are valid for 'count'.
-
-    let mut messages: Vec<&[u8]> = Vec::with_capacity(count);
-
-    unsafe {
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or a live handle, per this function's contract.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return null_argument();
+        };
+        if count == 0 {
+            return DMXP_SUCCESS;
+        }
+        if data_ptrs.is_null() || data_lens.is_null() {
+            return null_argument();
+        }
+        let mut messages: Vec<&[u8]> = Vec::new();
+        // An absurd count must be an error, not an abort in the allocator.
+        if messages.try_reserve_exact(count).is_err() {
+            return fail(DMXP_ERROR_INVALID_ARG, "the batch count is too large");
+        }
         for i in 0..count {
-            let ptr = *data_ptrs.add(i);
-            let len = *data_lens.add(i);
-            if ptr.is_null() {
-                return null_argument();
+            // SAFETY: both arrays hold `count` entries, per this function's contract.
+            match unsafe { message(*data_ptrs.add(i), *data_lens.add(i)) } {
+                Ok(data) => messages.push(data),
+                Err(code) => return code,
             }
-            let slice = std::slice::from_raw_parts(ptr, len);
-            messages.push(slice);
         }
-    }
-
-    match producer.send_batch(&messages) {
-        Ok(_) => DMXP_SUCCESS,
-        Err(e) => fail_io(&e),
-    }
+        match handle.inner.send_batch(&messages) {
+            Ok(()) => DMXP_SUCCESS,
+            Err(e) => fail_io(&e),
+        }
+    })
 }
 
+/// Close a producer.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_producer_new`, and not used again.
 #[no_mangle]
-pub extern "C" fn dmxp_producer_send(
-    handle: *mut ProducerHandle,
-    data: *const u8,
-    len: usize,
-) -> i32 {
-    if handle.is_null() || data.is_null() {
-        return null_argument();
-    }
-
-    let producer = unsafe { &(*handle).inner };
-    let slice = unsafe { std::slice::from_raw_parts(data, len) };
-
-    match producer.send(slice) {
-        Ok(_) => DMXP_SUCCESS,
-        Err(e) => fail_io(&e),
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn dmxp_producer_free(handle: *mut ProducerHandle) {
-    if !handle.is_null() {
-        unsafe {
-            let _ = Box::from_raw(handle);
+pub unsafe extern "C" fn dmxp_producer_free(handle: *mut ProducerHandle) {
+    guard((), || {
+        if !handle.is_null() {
+            // SAFETY: made by Box::into_raw and owned by the caller until now.
+            drop(unsafe { Box::from_raw(handle) });
         }
-    }
+    })
 }
 
 // -----------------------------------------------------------------------------
 // Consumer API
 // -----------------------------------------------------------------------------
 
+/// The caller's output parameters.
+struct Out {
+    buf: *mut u8,
+    len: *mut usize,
+    meta: *mut FFIMessageMeta,
+}
+
+impl Out {
+    /// Null if `len` is null.
+    ///
+    /// # Safety
+    /// While the value lives: `len` must be null or valid; `buf` null or
+    /// writable for `*len` bytes; `meta` null or writable.
+    unsafe fn new(buf: *mut u8, len: *mut usize, meta: *mut FFIMessageMeta) -> Option<Self> {
+        (!len.is_null()).then_some(Self { buf, len, meta })
+    }
+
+    /// Copy a message out. If it doesn't fit, only its size is written and the
+    /// code is `DMXP_ERROR_INVALID_ARG`. A null `buf` holds only an empty message.
+    fn write(&self, (meta, data): &Message) -> i32 {
+        // SAFETY: the pointers are valid per the contract of `new`.
+        unsafe {
+            let fits = if self.buf.is_null() {
+                data.is_empty()
+            } else {
+                data.len() <= *self.len
+            };
+            *self.len = data.len();
+            if !fits {
+                return buffer_too_small(data.len());
+            }
+            if !data.is_empty() {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.buf, data.len());
+            }
+            if !self.meta.is_null() {
+                ptr::write(self.meta, FFIMessageMeta::from(meta));
+            }
+        }
+        DMXP_SUCCESS
+    }
+}
+
+impl ConsumerHandle {
+    /// Deliver the oldest pending message, if there is one. It stays pending
+    /// when it doesn't fit, or when `keep` is set (peek).
+    fn take_pending(&self, out: &Out, keep: bool) -> Option<i32> {
+        // Acquire pairs with the Release in `deliver`.
+        if self.pending_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut pending = self.pending.lock();
+        let code = out.write(pending.front()?);
+        if code == DMXP_SUCCESS && !keep {
+            pending.pop_front();
+            self.pending_len.store(pending.len(), Ordering::Release);
+        }
+        Some(code)
+    }
+
+    /// Deliver a message just taken off the queue, keeping it if it doesn't fit.
+    fn deliver(&self, out: &Out, message: Message) -> i32 {
+        let code = out.write(&message);
+        if code != DMXP_SUCCESS {
+            let mut pending = self.pending.lock();
+            pending.push_back(message);
+            self.pending_len.store(pending.len(), Ordering::Release);
+        }
+        code
+    }
+}
+
+/// Open a consumer on an existing channel. Returns null on failure.
 #[no_mangle]
 pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
-    match ChannelBuilder::new()
-        .with_channel_id(channel_id)
-        .build_consumer()
-    {
-        Ok(consumer) => {
-            let handle = Box::new(ConsumerHandle {
-                inner: consumer,
+    guard(ptr::null_mut(), || {
+        match ChannelBuilder::new()
+            .with_channel_id(channel_id)
+            .build_consumer()
+        {
+            Ok(inner) => Box::into_raw(Box::new(ConsumerHandle {
+                inner,
                 pending: Mutex::new(VecDeque::new()),
                 pending_len: AtomicUsize::new(0),
-            });
-            Box::into_raw(handle)
+            })),
+            Err(e) => {
+                set_last_error(format!("failed to build consumer: {e}"));
+                ptr::null_mut()
+            }
         }
-        Err(e) => {
-            set_last_error(format!("failed to build consumer: {e}"));
-            ptr::null_mut()
-        }
-    }
+    })
 }
 
 /// Receive a message with full metadata.
 ///
 /// # Arguments
 /// * `timeout_ms` -
-///     - -1: Blocking (wait forever)
+///     - negative: Blocking (wait forever)
 ///     -  0: Non-blocking (return immediately)
 ///     - >0: Wait for X milliseconds
-/// * `out_meta` - Pointer to `FFIMessageMeta` struct to fill.
+/// * `out_len` - In: the size of `out_buf`. Out: the size of the message.
+/// * `out_meta` - Filled in on success; may be null.
 ///
 /// If the message doesn't fit, returns `DMXP_ERROR_INVALID_ARG` with its size in
-/// `*out_len`; the next receive on this handle gets it.
+/// `*out_len`; a later receive on this handle gets it. A null `out_buf` asks for
+/// the size in this way (an empty message is simply delivered).
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_consumer_new`; `out_len` null or valid;
+/// `out_buf` null or writable for `*out_len` bytes; `out_meta` null or writable.
 #[no_mangle]
-pub extern "C" fn dmxp_consumer_receive_ext(
+pub unsafe extern "C" fn dmxp_consumer_receive_ext(
     handle: *mut ConsumerHandle,
     timeout_ms: i32,
     out_buf: *mut u8,
     out_len: *mut usize,
     out_meta: *mut FFIMessageMeta,
 ) -> i32 {
-    if handle.is_null() || out_len.is_null() {
-        return null_argument();
-    }
-
-    let handle = unsafe { &*handle };
-    let out = Out {
-        buf: out_buf,
-        len: out_len,
-        meta: out_meta,
-    };
-    if let Some(code) = unsafe { handle.take_pending(&out, false) } {
-        return code;
-    }
-    let consumer = &handle.inner;
-
-    let message = if timeout_ms < 0 {
-        // Blocking
-        match consumer.receive_blocking_with_meta() {
-            Ok(res) => res,
-            Err(e) => return fail_io(&e),
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or valid, per this function's contract.
+        let (Some(handle), Some(out)) =
+            (unsafe { (handle.as_ref(), Out::new(out_buf, out_len, out_meta)) })
+        else {
+            return null_argument();
+        };
+        if let Some(code) = handle.take_pending(&out, false) {
+            return code;
         }
-    } else if timeout_ms == 0 {
-        // Non-blocking
-        match consumer.receive_with_meta() {
-            Ok(Some(res)) => res,
-            Ok(None) => return DMXP_ERROR_EMPTY,
-            Err(e) => return fail_io(&e),
+        let consumer = &handle.inner;
+        let received = match u64::try_from(timeout_ms) {
+            Err(_) => consumer.receive_blocking_with_meta().map(Some),
+            Ok(0) => consumer.receive_with_meta(),
+            Ok(ms) => consumer.receive_timeout_with_meta(Duration::from_millis(ms)),
+        };
+        match received {
+            Ok(Some(message)) => handle.deliver(&out, message),
+            Ok(None) if timeout_ms == 0 => DMXP_ERROR_EMPTY,
+            Ok(None) => DMXP_ERROR_TIMEOUT,
+            Err(e) => fail_io(&e),
         }
-    } else {
-        // Timeout
-        match consumer
-            .receive_timeout_with_meta(Duration::from_millis(timeout_ms as u64))
-        {
-            Ok(Some(res)) => res,
-            Ok(None) => return DMXP_ERROR_TIMEOUT,
-            Err(e) => return fail_io(&e),
-        }
-    };
-
-    unsafe { handle.deliver(&out, message) }
+    })
 }
 
-/// Same as above but strictly for backwards compatibility/simplicity
+/// `dmxp_consumer_receive_ext` without metadata, blocking or not.
+///
+/// # Safety
+/// As `dmxp_consumer_receive_ext`.
 #[no_mangle]
-pub extern "C" fn dmxp_consumer_receive(
+pub unsafe extern "C" fn dmxp_consumer_receive(
     handle: *mut ConsumerHandle,
     blocking: bool,
     out_buf: *mut u8,
     out_len: *mut usize,
 ) -> i32 {
     let timeout = if blocking { -1 } else { 0 };
-    dmxp_consumer_receive_ext(handle, timeout, out_buf, out_len, ptr::null_mut())
+    // SAFETY: the same contract.
+    unsafe { dmxp_consumer_receive_ext(handle, timeout, out_buf, out_len, ptr::null_mut()) }
 }
 
-/// Peek at a message without consuming it.
-/// Returns a copy of the message data, but leaves the message in the queue.
+/// Peek at a message without consuming it: `dmxp_consumer_peek_timeout` with a
+/// timeout of 0.
+///
+/// # Safety
+/// As `dmxp_consumer_receive_ext`.
 #[no_mangle]
-pub extern "C" fn dmxp_consumer_peek(
+pub unsafe extern "C" fn dmxp_consumer_peek(
     handle: *mut ConsumerHandle,
     out_buf: *mut u8,
     out_len: *mut usize,
     out_meta: *mut FFIMessageMeta,
 ) -> i32 {
-    dmxp_consumer_peek_timeout(handle, 0, out_buf, out_len, out_meta)
+    // SAFETY: the same contract.
+    unsafe { dmxp_consumer_peek_timeout(handle, 0, out_buf, out_len, out_meta) }
 }
 
-/// Peek at a message with timeout without consuming it.
-/// Returns a copy of the message data, but leaves the message in the queue.
-/// A negative timeout blocks.
+/// Copy the next message without consuming it. A negative `timeout_ms` blocks.
+///
+/// # Safety
+/// As `dmxp_consumer_receive_ext`.
 #[no_mangle]
-pub extern "C" fn dmxp_consumer_peek_timeout(
+pub unsafe extern "C" fn dmxp_consumer_peek_timeout(
     handle: *mut ConsumerHandle,
     timeout_ms: i32,
     out_buf: *mut u8,
     out_len: *mut usize,
     out_meta: *mut FFIMessageMeta,
 ) -> i32 {
-    if handle.is_null() || out_len.is_null() {
-        return null_argument();
-    }
-
-    let handle = unsafe { &*handle };
-    let out = Out {
-        buf: out_buf,
-        len: out_len,
-        meta: out_meta,
-    };
-    if let Some(code) = unsafe { handle.take_pending(&out, true) } {
-        return code;
-    }
-    let consumer = &handle.inner;
-
-    let result = match timeout_ms {
-        0 => consumer.peek(),
-        // negative: no deadline
-        ms => consumer.peek_timeout(u64::try_from(ms).map_or(Duration::MAX, Duration::from_millis)),
-    };
-
-    match result {
-        Ok(Some(message)) => {
-            if unsafe { out.write(&message) } {
-                DMXP_SUCCESS
-            } else {
-                buffer_too_small(message.1.len())
-            }
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or valid, per this function's contract.
+        let (Some(handle), Some(out)) =
+            (unsafe { (handle.as_ref(), Out::new(out_buf, out_len, out_meta)) })
+        else {
+            return null_argument();
+        };
+        if let Some(code) = handle.take_pending(&out, true) {
+            return code;
         }
-        Ok(None) if timeout_ms > 0 => DMXP_ERROR_TIMEOUT,
-        Ok(None) => DMXP_ERROR_EMPTY,
-        Err(e) => fail_io(&e),
-    }
+        let consumer = &handle.inner;
+        let peeked = match u64::try_from(timeout_ms) {
+            // negative: no deadline
+            Err(_) => consumer.peek_timeout(Duration::MAX),
+            Ok(0) => consumer.peek(),
+            Ok(ms) => consumer.peek_timeout(Duration::from_millis(ms)),
+        };
+        match peeked {
+            Ok(Some(message)) => out.write(&message),
+            Ok(None) if timeout_ms > 0 => DMXP_ERROR_TIMEOUT,
+            Ok(None) => DMXP_ERROR_EMPTY,
+            Err(e) => fail_io(&e),
+        }
+    })
 }
 
+/// Close a consumer. A message still pending because no buffer was large enough
+/// is discarded, and reported through `dmxp_last_error`.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_consumer_new`, and not used again.
 #[no_mangle]
-pub extern "C" fn dmxp_consumer_free(handle: *mut ConsumerHandle) {
-    if !handle.is_null() {
-        unsafe {
-            let _ = Box::from_raw(handle);
+pub unsafe extern "C" fn dmxp_consumer_free(handle: *mut ConsumerHandle) {
+    guard((), || {
+        if !handle.is_null() {
+            // SAFETY: made by Box::into_raw and owned by the caller until now.
+            let handle = unsafe { Box::from_raw(handle) };
+            let lost = handle.pending_len.load(Ordering::Acquire);
+            if lost > 0 {
+                set_last_error(format!("discarded {lost} undelivered message(s)"));
+            }
         }
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_becomes_an_error_instead_of_unwinding() {
+        let code = guard(DMXP_ERROR_INTERNAL, || -> i32 { panic!("boom {}", 7) });
+        assert_eq!(code, DMXP_ERROR_INTERNAL);
+        LAST_ERROR.with(|e| assert_eq!(*e.borrow(), "internal panic: boom 7"));
+    }
 
     #[test]
     fn every_error_has_its_code() {
@@ -556,7 +621,13 @@ mod tests {
             (E::CorruptMessage("x"), -9),
             (E::PayloadMissing, -9),
             (E::Disconnected, -10),
-            (E::IncompatibleVersion { found: 1, expected: 2 }, -11),
+            (
+                E::IncompatibleVersion {
+                    found: 1,
+                    expected: 2,
+                },
+                -11,
+            ),
             (E::OutOfSharedMemory, -12),
             (E::TableFull("threads"), -12),
             (E::DeliveryModeMismatch, -2),

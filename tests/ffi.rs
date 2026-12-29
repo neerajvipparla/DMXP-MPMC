@@ -43,6 +43,9 @@ fn close(producer: *mut ProducerHandle, consumer: *mut ConsumerHandle) {
     }
 }
 
+// The helpers below take handles from `channel`, which stay live until `close`,
+// and pass pointers to local buffers of the stated size.
+
 fn send(producer: *mut ProducerHandle, data: &[u8]) -> i32 {
     unsafe { dmxp_producer_send(producer, data.as_ptr(), data.len()) }
 }
@@ -57,7 +60,8 @@ fn receive(consumer: *mut ConsumerHandle, cap: usize) -> (i32, usize, Vec<u8>, F
     let mut buf = vec![0u8; cap];
     let mut len = cap;
     let mut m = meta();
-    let code = unsafe { dmxp_consumer_receive_ext(consumer, 0, buf.as_mut_ptr(), &mut len, &mut m) };
+    let code =
+        unsafe { dmxp_consumer_receive_ext(consumer, 0, buf.as_mut_ptr(), &mut len, &mut m) };
     buf.truncate(if code == OK { len } else { 0 });
     (code, len, buf, m)
 }
@@ -106,9 +110,8 @@ fn null_out_buf_is_a_size_query() {
     assert_eq!(send(p, b"keep me"), OK);
     for given in [0usize, 1000] {
         let mut len = given;
-        let code = unsafe {
-            dmxp_consumer_receive_ext(c, 0, ptr::null_mut(), &mut len, ptr::null_mut())
-        };
+        let code =
+            unsafe { dmxp_consumer_receive_ext(c, 0, ptr::null_mut(), &mut len, ptr::null_mut()) };
         assert_eq!((code, len), (INVALID_ARG, 7));
     }
     assert_eq!(receive(c, 7).2, b"keep me");
@@ -126,9 +129,7 @@ fn pending_message_is_returned_by_blocking_and_timed_receive_and_by_peek() {
     let mut buf = [0u8; 16];
     for _ in 0..2 {
         let mut len = buf.len();
-        let code = unsafe {
-            dmxp_consumer_peek(c, buf.as_mut_ptr(), &mut len, ptr::null_mut())
-        };
+        let code = unsafe { dmxp_consumer_peek(c, buf.as_mut_ptr(), &mut len, ptr::null_mut()) };
         assert_eq!((code, &buf[..len]), (OK, &b"abcdef"[..]));
     }
     for timeout in [-1, 0, 20] {
@@ -136,16 +137,19 @@ fn pending_message_is_returned_by_blocking_and_timed_receive_and_by_peek() {
         let code = unsafe {
             dmxp_consumer_peek_timeout(c, timeout, buf.as_mut_ptr(), &mut len, ptr::null_mut())
         };
-        assert_eq!((code, &buf[..len]), (OK, &b"abcdef"[..]), "timeout {timeout}");
+        assert_eq!(
+            (code, &buf[..len]),
+            (OK, &b"abcdef"[..]),
+            "timeout {timeout}"
+        );
     }
     let mut len = 2;
     let code = unsafe { dmxp_consumer_peek(c, buf.as_mut_ptr(), &mut len, ptr::null_mut()) };
     assert_eq!((code, len), (INVALID_ARG, 6));
 
     let mut len = buf.len();
-    let code = unsafe {
-        dmxp_consumer_receive_ext(c, -1, buf.as_mut_ptr(), &mut len, ptr::null_mut())
-    };
+    let code =
+        unsafe { dmxp_consumer_receive_ext(c, -1, buf.as_mut_ptr(), &mut len, ptr::null_mut()) };
     assert_eq!((code, &buf[..len]), (OK, &b"abcdef"[..]));
     close(p, c);
 }
@@ -195,7 +199,10 @@ fn threads_sharing_a_handle_lose_and_duplicate_nothing() {
                 })
             })
             .collect();
-        readers.into_iter().flat_map(|r| r.join().unwrap()).collect()
+        readers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect()
     });
 
     seen.sort_unstable();
@@ -296,7 +303,11 @@ fn peek_within(consumer: *mut ConsumerHandle, timeout_ms: i32) -> (i32, Vec<u8>)
                 ptr::null_mut(),
             )
         };
-        let data = if code == OK { buf[..len].to_vec() } else { Vec::new() };
+        let data = if code == OK {
+            buf[..len].to_vec()
+        } else {
+            Vec::new()
+        };
         tx.send((code, data)).ok();
     });
     rx.recv_timeout(std::time::Duration::from_secs(5))
@@ -340,5 +351,93 @@ fn peek_with_a_negative_timeout_waits_for_a_message() {
     assert_eq!(peek_within(c, -1), (OK, b"late".to_vec()));
     assert!(start.elapsed() >= std::time::Duration::from_millis(150));
     sender.join().unwrap();
+    close(p, c);
+}
+
+// ---------------------------------------------------------------------------
+// Null and zero-length arguments
+// ---------------------------------------------------------------------------
+
+const NULL_POINTER: i32 = -1;
+const TOO_LARGE: i32 = -8;
+
+#[test]
+#[serial]
+fn an_empty_message_may_be_a_null_pointer() {
+    let (_, p, c) = channel();
+    assert_eq!(unsafe { dmxp_producer_send(p, ptr::null(), 0) }, OK);
+    let ptrs = [b"ab".as_ptr(), ptr::null()];
+    let lens = [2usize, 0];
+    assert_eq!(
+        unsafe { dmxp_producer_send_batch(p, ptrs.as_ptr(), lens.as_ptr(), 2) },
+        OK
+    );
+
+    // nothing to copy, so a null buffer is big enough
+    let mut len = 99;
+    let code =
+        unsafe { dmxp_consumer_receive_ext(c, 0, ptr::null_mut(), &mut len, ptr::null_mut()) };
+    assert_eq!((code, len), (OK, 0));
+    assert_eq!(receive(c, 8).2, b"ab");
+    let (code, len, _, m) = receive(c, 0);
+    assert_eq!((code, len, m.payload_len), (OK, 0, 0));
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn bad_arguments_are_errors() {
+    let (_, p, c) = channel();
+    unsafe {
+        assert_eq!(dmxp_producer_send(p, ptr::null(), 1), NULL_POINTER);
+        assert_eq!(dmxp_producer_send(p, b"a".as_ptr(), usize::MAX), TOO_LARGE);
+
+        let ptrs = [ptr::null::<u8>()];
+        let lens = [1usize];
+        assert_eq!(
+            dmxp_producer_send_batch(p, ptrs.as_ptr(), lens.as_ptr(), 1),
+            NULL_POINTER
+        );
+        // an empty batch reads nothing
+        assert_eq!(dmxp_producer_send_batch(p, ptr::null(), ptr::null(), 0), OK);
+        assert_eq!(
+            dmxp_producer_send_batch(p, ptrs.as_ptr(), lens.as_ptr(), usize::MAX / 2),
+            INVALID_ARG
+        );
+
+        assert_eq!(
+            dmxp_list_channels(ptr::null_mut(), 0, ptr::null_mut()),
+            NULL_POINTER
+        );
+        let mut len = 0;
+        assert_eq!(
+            dmxp_consumer_receive_ext(
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut len,
+                ptr::null_mut()
+            ),
+            NULL_POINTER
+        );
+        assert_eq!(
+            dmxp_consumer_peek(c, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+            NULL_POINTER
+        );
+        dmxp_producer_free(ptr::null_mut());
+        dmxp_consumer_free(ptr::null_mut());
+    }
+    assert_eq!(receive(c, 8).0, EMPTY, "no bad call may have sent anything");
+    close(p, c);
+}
+
+#[test]
+#[serial]
+#[ignore = "needs the message size check from fix/ring-buffer"]
+fn a_message_too_large_for_the_store_is_refused() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, &vec![0u8; 40 << 20]), TOO_LARGE);
+    assert_eq!(send(p, b"next"), OK);
+    assert_eq!(receive(c, 8).2, b"next");
     close(p, c);
 }
