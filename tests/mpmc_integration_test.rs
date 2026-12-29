@@ -18,6 +18,13 @@ fn test_mpmc_integration() -> io::Result<()> {
     // Number of messages to send
     const NUM_MESSAGES: usize = 1000;
 
+    // Otherwise `cargo run` may compile them first, and the consumer could start as early as
+    // the producer. It gives up if the region doesn't exist yet.
+    let built = Command::new("cargo")
+        .args(["build", "--example", "producer", "--example", "consumer"])
+        .status()?;
+    assert!(built.success());
+
     // Start producer process FIRST (it creates the shared memory)
     let producer = Command::new("cargo")
         .env("DMXP_REGION", &region.0)
@@ -73,7 +80,8 @@ fn test_mpmc_integration() -> io::Result<()> {
     let consumer_stdout = String::from_utf8_lossy(&consumer_output.stdout);
     assert!(
         consumer_stdout.contains("All messages received successfully"),
-        "Consumer did not receive all messages"
+        "Consumer did not receive all messages: {}",
+        String::from_utf8_lossy(&consumer_output.stderr)
     );
 
     Ok(())
