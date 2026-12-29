@@ -62,7 +62,9 @@ impl Producer {
     }
 
     /// Send a batch of messages.
-    /// Returns Ok(()) on success, or WouldBlock if the channel is full.
+    ///
+    /// Either every message is sent or none is. Errors are as for [`send`](Self::send),
+    /// plus `InvalidInput` if the batch has more messages than the channel has slots.
     pub fn send_batch(&self, messages: &[&[u8]]) -> std::io::Result<()> {
         if messages.is_empty() {
             return Ok(());
@@ -103,16 +105,9 @@ impl Producer {
             .map(|(i, msg)| (&meta_storage[i], *msg))
             .collect();
 
-        // Attempt enqueue
-        if self.channel.buffer().enqueue_batch(&batch_args).is_some() {
-            self.channel.buffer().signal_consumer();
-            Ok(())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "Channel full or contended",
-            ))
-        }
+        self.channel.buffer().enqueue_batch(&batch_args)?;
+        self.channel.buffer().signal_consumers(batch_size);
+        Ok(())
     }
 
     /// Sends a message through the channel.
@@ -125,7 +120,9 @@ impl Producer {
     ///
     /// # Returns
     /// * `Ok(())` if the message was sent successfully
-    /// * `Err(io::Error)` if the buffer is full
+    /// * `WouldBlock` if the channel is full; try again later
+    /// * [`DmxpError::MessageTooLarge`](crate::DmxpError) if it can never be sent
+    /// * [`DmxpError::OutOfSharedMemory`](crate::DmxpError) if the large-message store is full
     pub fn send<T: AsRef<[u8]>>(&self, message: T) -> std::io::Result<()> {
         let message = message.as_ref();
 
@@ -151,25 +148,9 @@ impl Producer {
             payload_len: message.len() as u32,
         };
 
-        match buffer.enqueue(meta, message) {
-            Some(_) => {
-                buffer.signal_consumer();
-                Ok(())
-            }
-            None => {
-                if !self.keep_alive.load(Ordering::Acquire) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "Consumer has terminated",
-                    ));
-                }
-
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "Failed to enqueue message - buffer full",
-                ))
-            }
-        }
+        buffer.enqueue(meta, message)?;
+        buffer.signal_consumers(1);
+        Ok(())
     }
 
     /// Returns the overflow flag as u8: 1 if the message should be overflowed to SFB, 0 otherwise.
@@ -202,6 +183,6 @@ impl Drop for Producer {
         // Signal that this producer is terminating
         self.keep_alive.store(false, Ordering::Release);
         // Wake any blocked consumers so they can detect producer death
-        self.channel.buffer().signal_consumer();
+        self.channel.buffer().signal_consumers(usize::MAX);
     }
 }
