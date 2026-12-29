@@ -1,0 +1,600 @@
+//! Tests for the C interface. They use machine-wide shared memory, so run them
+//! with `--test-threads=1` and with no other DMXP process running.
+
+use dmxp_mpmc::ffi::*;
+use serial_test::serial;
+use std::ptr;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+const OK: i32 = 0;
+const INVALID_ARG: i32 = -2;
+const EMPTY: i32 = -5;
+
+/// Remove a region left by earlier runs, once per test binary.
+fn fresh_region() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[cfg(target_os = "macos")]
+        // SAFETY: the name is a valid C string.
+        unsafe {
+            libc::shm_unlink(c"/dmxp_dmxp_alloc".as_ptr());
+        }
+        #[cfg(target_os = "linux")]
+        let _ = std::fs::remove_file("/dev/shm/dmxp_alloc");
+    });
+}
+
+/// A producer and consumer on a channel no other test uses.
+fn channel() -> (u32, *mut ProducerHandle, *mut ConsumerHandle) {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    fresh_region();
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let producer = dmxp_producer_new(id, 64);
+    assert!(!producer.is_null(), "producer");
+    let consumer = dmxp_consumer_new(id);
+    assert!(!consumer.is_null(), "consumer");
+    (id, producer, consumer)
+}
+
+fn close(producer: *mut ProducerHandle, consumer: *mut ConsumerHandle) {
+    unsafe {
+        dmxp_producer_free(producer);
+        dmxp_consumer_free(consumer);
+    }
+}
+
+// The helpers below take handles from `channel`, which stay live until `close`,
+// and pass pointers to local buffers of the stated size.
+
+fn send(producer: *mut ProducerHandle, data: &[u8]) -> i32 {
+    unsafe { dmxp_producer_send(producer, data.as_ptr(), data.len()) }
+}
+
+fn meta() -> FFIMessageMeta {
+    // SAFETY: the struct is plain integers, so all zeroes is valid.
+    unsafe { std::mem::zeroed() }
+}
+
+/// Non-blocking receive into a buffer of `cap` bytes: (code, out_len, bytes, meta).
+fn receive(consumer: *mut ConsumerHandle, cap: usize) -> (i32, usize, Vec<u8>, FFIMessageMeta) {
+    let mut buf = vec![0u8; cap];
+    let mut len = cap;
+    let mut m = meta();
+    let code =
+        unsafe { dmxp_consumer_receive_ext(consumer, 0, buf.as_mut_ptr(), &mut len, &mut m) };
+    buf.truncate(if code == OK { len } else { 0 });
+    (code, len, buf, m)
+}
+
+// ---------------------------------------------------------------------------
+// Buffer too small
+// ---------------------------------------------------------------------------
+
+#[test]
+#[serial]
+fn small_buffer_keeps_the_message_and_its_metadata() {
+    let (id, p, c) = channel();
+    assert_eq!(send(p, b"first message"), OK);
+    assert_eq!(send(p, b"second"), OK);
+
+    for _ in 0..2 {
+        let (code, len, ..) = receive(c, 4);
+        assert_eq!((code, len), (INVALID_ARG, 13));
+    }
+    let (code, _, data, m) = receive(c, 64);
+    assert_eq!((code, data.as_slice()), (OK, &b"first message"[..]));
+    assert_eq!((m.channel_id, m.payload_len), (id, 13));
+    assert_eq!(m.sender_pid, std::process::id());
+    assert!(m.timestamp_ns > 0);
+
+    assert_eq!(receive(c, 64).2, b"second");
+    assert_eq!(receive(c, 64).0, EMPTY);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn small_buffer_keeps_a_large_message() {
+    let (_, p, c) = channel();
+    let big: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+    assert_eq!(send(p, &big), OK);
+    assert_eq!(receive(c, 100).1, 5000);
+    assert_eq!(receive(c, 5000).2, big);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn null_out_buf_is_a_size_query() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, b"keep me"), OK);
+    for given in [0usize, 1000] {
+        let mut len = given;
+        let code =
+            unsafe { dmxp_consumer_receive_ext(c, 0, ptr::null_mut(), &mut len, ptr::null_mut()) };
+        assert_eq!((code, len), (INVALID_ARG, 7));
+    }
+    assert_eq!(receive(c, 7).2, b"keep me");
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn pending_message_is_returned_by_blocking_and_timed_receive_and_by_peek() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, b"abcdef"), OK);
+    assert_eq!(receive(c, 1).0, INVALID_ARG);
+
+    // peek returns the pending message and leaves it pending
+    let mut buf = [0u8; 16];
+    for _ in 0..2 {
+        let mut len = buf.len();
+        let code = unsafe { dmxp_consumer_peek(c, buf.as_mut_ptr(), &mut len, ptr::null_mut()) };
+        assert_eq!((code, &buf[..len]), (OK, &b"abcdef"[..]));
+    }
+    for timeout in [-1, 0, 20] {
+        let mut len = buf.len();
+        let code = unsafe {
+            dmxp_consumer_peek_timeout(c, timeout, buf.as_mut_ptr(), &mut len, ptr::null_mut())
+        };
+        assert_eq!(
+            (code, &buf[..len]),
+            (OK, &b"abcdef"[..]),
+            "timeout {timeout}"
+        );
+    }
+    let mut len = 2;
+    let code = unsafe { dmxp_consumer_peek(c, buf.as_mut_ptr(), &mut len, ptr::null_mut()) };
+    assert_eq!((code, len), (INVALID_ARG, 6));
+
+    let mut len = buf.len();
+    let code =
+        unsafe { dmxp_consumer_receive_ext(c, -1, buf.as_mut_ptr(), &mut len, ptr::null_mut()) };
+    assert_eq!((code, &buf[..len]), (OK, &b"abcdef"[..]));
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn threads_sharing_a_handle_lose_and_duplicate_nothing() {
+    const COUNT: u32 = 2000;
+    let (_, p, c) = channel();
+    let shared = c as usize;
+    let producer = p as usize;
+    let got = AtomicU32::new(0);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+
+    let mut seen: Vec<u32> = std::thread::scope(|s| {
+        s.spawn(move || {
+            for i in 0..COUNT {
+                while send(producer as *mut ProducerHandle, &i.to_le_bytes()) != OK {
+                    assert!(std::time::Instant::now() < deadline, "send stuck");
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let readers: Vec<_> = (0..4)
+            .map(|t| {
+                let got = &got;
+                s.spawn(move || {
+                    let mut seen = Vec::new();
+                    let mut turn = t;
+                    while got.load(Ordering::Relaxed) < COUNT {
+                        assert!(std::time::Instant::now() < deadline, "messages lost");
+                        // every other attempt uses a buffer that is too small
+                        turn += 1;
+                        let cap = if turn % 2 == 0 { 1 } else { 4 };
+                        let (code, len, data, _) = receive(shared as *mut ConsumerHandle, cap);
+                        match code {
+                            OK => {
+                                seen.push(u32::from_le_bytes(data.try_into().unwrap()));
+                                got.fetch_add(1, Ordering::Relaxed);
+                            }
+                            INVALID_ARG => assert_eq!(len, 4),
+                            EMPTY => std::thread::yield_now(),
+                            other => panic!("unexpected code {other}"),
+                        }
+                    }
+                    seen
+                })
+            })
+            .collect();
+        readers
+            .into_iter()
+            .flat_map(|r| r.join().unwrap())
+            .collect()
+    });
+
+    seen.sort_unstable();
+    assert_eq!(seen, (0..COUNT).collect::<Vec<_>>());
+    close(p, c);
+}
+
+// ---------------------------------------------------------------------------
+// Last error text
+// ---------------------------------------------------------------------------
+
+/// (full length, text) using a buffer of `cap` bytes.
+fn last_error(cap: usize) -> (usize, String) {
+    let mut buf = vec![0x7f as std::ffi::c_char; cap.max(1)];
+    let need = unsafe { dmxp_last_error(buf.as_mut_ptr(), cap) };
+    if cap == 0 {
+        return (need, String::new());
+    }
+    // SAFETY: the call above null-terminates when cap > 0.
+    let text = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) };
+    (need, text.to_str().expect("utf-8").to_owned())
+}
+
+#[test]
+#[serial]
+fn failed_constructors_set_the_last_error() {
+    let (_, p, c) = channel();
+
+    assert!(dmxp_consumer_new(250).is_null());
+    let (need, text) = last_error(256);
+    assert!(text.contains("Channel 250 not found"), "{text}");
+    assert_eq!(need, text.len());
+
+    assert!(dmxp_producer_new(251, 3).is_null());
+    assert!(last_error(256).1.contains("power of two"));
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn last_error_is_truncated_safely_and_is_per_thread() {
+    fresh_region();
+    let (_, p, c) = channel();
+    assert!(dmxp_consumer_new(250).is_null());
+    let (need, full) = last_error(256);
+
+    assert_eq!(last_error(6), (need, full[..5].to_owned()));
+    assert_eq!(last_error(1), (need, String::new()));
+    assert_eq!(last_error(0), (need, String::new()));
+    assert_eq!(unsafe { dmxp_last_error(ptr::null_mut(), 100) }, need);
+
+    std::thread::spawn(|| assert_eq!(last_error(16), (0, String::new())))
+        .join()
+        .unwrap();
+
+    // success leaves it alone
+    assert_eq!(send(p, b"x"), OK);
+    assert_eq!(last_error(256).1, full);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn failed_calls_describe_themselves() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, b"12345"), OK);
+    assert_eq!(receive(c, 2).0, INVALID_ARG);
+    let text = last_error(256).1;
+    assert!(text.contains('5') && text.contains("buffer"), "{text}");
+
+    assert_eq!(
+        unsafe { dmxp_producer_send(ptr::null_mut(), b"a".as_ptr(), 1) },
+        -1
+    );
+    assert!(last_error(256).1.contains("null"));
+    close(p, c);
+}
+
+// ---------------------------------------------------------------------------
+// Peek. These need the ring buffer's peek fix.
+// ---------------------------------------------------------------------------
+
+const TIMEOUT: i32 = -7;
+
+/// Peek on another thread and fail, instead of hanging, if it doesn't return.
+fn peek_within(consumer: *mut ConsumerHandle, timeout_ms: i32) -> (i32, Vec<u8>) {
+    let c = consumer as usize;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let code = unsafe {
+            dmxp_consumer_peek_timeout(
+                c as *mut ConsumerHandle,
+                timeout_ms,
+                buf.as_mut_ptr(),
+                &mut len,
+                ptr::null_mut(),
+            )
+        };
+        let data = if code == OK {
+            buf[..len].to_vec()
+        } else {
+            Vec::new()
+        };
+        tx.send((code, data)).ok();
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("peek did not return")
+}
+
+#[test]
+#[serial]
+#[ignore = "needs peek fix from fix/ring-buffer"]
+fn peek_on_an_empty_channel_reports_no_message() {
+    let (_, p, c) = channel();
+    assert_eq!(peek_within(c, 0).0, EMPTY);
+    assert_eq!(peek_within(c, 30).0, TIMEOUT);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+#[ignore = "needs peek fix from fix/ring-buffer"]
+fn peek_returns_a_ready_message_without_consuming_it() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, b"ready"), OK);
+    for timeout in [0, 100, -1] {
+        assert_eq!(peek_within(c, timeout), (OK, b"ready".to_vec()));
+    }
+    assert_eq!(receive(c, 16).2, b"ready");
+    close(p, c);
+}
+
+#[test]
+#[serial]
+#[ignore = "needs peek fix from fix/ring-buffer"]
+fn peek_with_a_negative_timeout_waits_for_a_message() {
+    let (_, p, c) = channel();
+    let producer = p as usize;
+    let sender = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(send(producer as *mut ProducerHandle, b"late"), OK);
+    });
+    let start = std::time::Instant::now();
+    assert_eq!(peek_within(c, -1), (OK, b"late".to_vec()));
+    assert!(start.elapsed() >= std::time::Duration::from_millis(150));
+    sender.join().unwrap();
+    close(p, c);
+}
+
+// ---------------------------------------------------------------------------
+// Null and zero-length arguments
+// ---------------------------------------------------------------------------
+
+const NULL_POINTER: i32 = -1;
+const TOO_LARGE: i32 = -8;
+
+#[test]
+#[serial]
+fn an_empty_message_may_be_a_null_pointer() {
+    let (_, p, c) = channel();
+    assert_eq!(unsafe { dmxp_producer_send(p, ptr::null(), 0) }, OK);
+    let ptrs = [b"ab".as_ptr(), ptr::null()];
+    let lens = [2usize, 0];
+    assert_eq!(
+        unsafe { dmxp_producer_send_batch(p, ptrs.as_ptr(), lens.as_ptr(), 2) },
+        OK
+    );
+
+    // nothing to copy, so a null buffer is big enough
+    let mut len = 99;
+    let code =
+        unsafe { dmxp_consumer_receive_ext(c, 0, ptr::null_mut(), &mut len, ptr::null_mut()) };
+    assert_eq!((code, len), (OK, 0));
+    assert_eq!(receive(c, 8).2, b"ab");
+    let (code, len, _, m) = receive(c, 0);
+    assert_eq!((code, len, m.payload_len), (OK, 0, 0));
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn bad_arguments_are_errors() {
+    let (_, p, c) = channel();
+    unsafe {
+        assert_eq!(dmxp_producer_send(p, ptr::null(), 1), NULL_POINTER);
+        assert_eq!(dmxp_producer_send(p, b"a".as_ptr(), usize::MAX), TOO_LARGE);
+
+        let ptrs = [ptr::null::<u8>()];
+        let lens = [1usize];
+        assert_eq!(
+            dmxp_producer_send_batch(p, ptrs.as_ptr(), lens.as_ptr(), 1),
+            NULL_POINTER
+        );
+        // an empty batch reads nothing
+        assert_eq!(dmxp_producer_send_batch(p, ptr::null(), ptr::null(), 0), OK);
+        assert_eq!(
+            dmxp_producer_send_batch(p, ptrs.as_ptr(), lens.as_ptr(), usize::MAX / 2),
+            INVALID_ARG
+        );
+
+        assert_eq!(
+            dmxp_list_channels(ptr::null_mut(), 0, ptr::null_mut()),
+            NULL_POINTER
+        );
+        let mut len = 0;
+        assert_eq!(
+            dmxp_consumer_receive_ext(
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                &mut len,
+                ptr::null_mut()
+            ),
+            NULL_POINTER
+        );
+        assert_eq!(
+            dmxp_consumer_peek(c, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+            NULL_POINTER
+        );
+        dmxp_producer_free(ptr::null_mut());
+        dmxp_consumer_free(ptr::null_mut());
+    }
+    assert_eq!(receive(c, 8).0, EMPTY, "no bad call may have sent anything");
+    close(p, c);
+}
+
+#[test]
+#[serial]
+#[ignore = "needs the message size check from fix/ring-buffer"]
+fn a_message_too_large_for_the_store_is_refused() {
+    let (_, p, c) = channel();
+    assert_eq!(send(p, &vec![0u8; 40 << 20]), TOO_LARGE);
+    assert_eq!(send(p, b"next"), OK);
+    assert_eq!(receive(c, 8).2, b"next");
+    close(p, c);
+}
+
+// ---------------------------------------------------------------------------
+// include/dmxp.h
+// ---------------------------------------------------------------------------
+
+#[test]
+fn header_declares_every_exported_function() {
+    let header = include_str!("../include/dmxp.h");
+    let exported: Vec<&str> = include_str!("../src/ffi.rs")
+        .split("extern \"C\" fn ")
+        .skip(1)
+        .map(|rest| rest.split('(').next().unwrap())
+        .collect();
+    assert!(exported.len() >= 13, "{exported:?}");
+    for name in exported {
+        assert!(
+            header.contains(&format!("{name}(")),
+            "{name} is missing from dmxp.h"
+        );
+    }
+}
+
+/// Whether a compiler answers. `var` overrides the default program.
+fn compiler(var: &str, default: &str) -> Option<String> {
+    let cc = std::env::var(var).unwrap_or_else(|_| default.to_owned());
+    let found = std::process::Command::new(&cc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    found.then_some(cc)
+}
+
+#[test]
+#[serial]
+fn c_program_built_against_the_header_runs() {
+    use std::process::Command;
+    let Some(cc) = compiler("CC", "cc") else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // cargo puts the cdylib next to the test binary
+    let lib_dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let program = lib_dir.join("dmxp_c_smoke");
+
+    let status = Command::new(&cc)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg("-I")
+        .arg(root.join("include"))
+        .arg(root.join("tests/c/smoke.c"))
+        .arg("-o")
+        .arg(&program)
+        .arg("-L")
+        .arg(&lib_dir)
+        .arg("-ldmxp_mpmc")
+        .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+        .status()
+        .unwrap();
+    assert!(status.success(), "the C program did not compile");
+
+    if let Some(cxx) = compiler("CXX", "c++") {
+        let status = Command::new(cxx)
+            .args(["-fsyntax-only", "-Wall", "-Werror", "-x", "c++"])
+            .arg(root.join("include/dmxp.h"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "the header is not valid C++");
+    }
+
+    fresh_region();
+    let mut child = Command::new(&program).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "the C program failed: {status}");
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().ok();
+            panic!("the C program hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Python wrapper (tests_py/dmxp.py)
+// ---------------------------------------------------------------------------
+
+/// Rust sends, a Python process echoes each message back, Rust compares.
+#[test]
+#[serial]
+fn messages_round_trip_between_rust_and_python() {
+    use dmxp_mpmc::MPMC::ChannelBuilder;
+    let Some(python) = compiler("PYTHON", "python3") else {
+        eprintln!("skipped: no Python");
+        return;
+    };
+    fresh_region();
+    let open = |id| {
+        ChannelBuilder::new()
+            .with_channel_id(id)
+            .with_capacity(16)
+            .build_producer()
+            .unwrap()
+    };
+    let (to_python, _from_python) = (open(210), open(211));
+    let replies = ChannelBuilder::new()
+        .with_channel_id(211)
+        .build_consumer()
+        .unwrap();
+
+    let sizes = [0usize, 5, 900, 1500, 5000, 1 << 20];
+    let sent: Vec<Vec<u8>> = sizes
+        .iter()
+        .map(|&n| (0..n).map(|i| (i % 251) as u8).collect())
+        .collect();
+    for message in &sent {
+        to_python.send(message).unwrap();
+    }
+
+    let lib_dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let library = lib_dir.join(if cfg!(target_os = "macos") {
+        "libdmxp_mpmc.dylib"
+    } else {
+        "libdmxp_mpmc.so"
+    });
+    let mut child = std::process::Command::new(python)
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests_py/echo.py"))
+        .args(["210", "211", &sent.len().to_string()])
+        .env("DMXP_LIB", library)
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .spawn()
+        .unwrap();
+
+    let limit = std::time::Duration::from_secs(20);
+    for expected in &sent {
+        let got = replies.receive_timeout(limit).unwrap();
+        if got.as_ref() != Some(expected) {
+            child.kill().ok();
+            panic!(
+                "sent {} bytes, got back {:?}",
+                expected.len(),
+                got.map(|g| g.len())
+            );
+        }
+    }
+    assert!(child.wait().unwrap().success());
+}
