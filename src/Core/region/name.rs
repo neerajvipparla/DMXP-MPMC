@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use crate::MPMC::Buffer::layout::MAX_REGION_NAME;
 
-/// Name of the region used when none is given. It keeps the file names of version 1.
+/// Name of the region used when none is given. Its objects are isolated from v1 binaries.
 pub const DEFAULT_REGION: &str = "default";
 
 /// Environment variable that names the region to use when the code doesn't.
@@ -55,7 +55,7 @@ impl RegionName {
     /// macOS limits names to 31 and the library adds `/dmxp_`.
     pub fn shm_name(&self) -> String {
         if self.0 == DEFAULT_REGION {
-            "dmxp_alloc".to_string()
+            "dmxp_alloc_v2".to_string()
         } else {
             format!("dmxp_r_{}", self.hash())
         }
@@ -65,7 +65,7 @@ impl RegionName {
     /// to 31 and the store builds names like `/{namespace}_data_4294967295`.
     pub fn store_namespace(&self) -> String {
         if self.0 == DEFAULT_REGION {
-            "dmxp_ovf".to_string()
+            "dmxp_ovf_v2".to_string()
         } else {
             format!("dmxp{}", self.hash())
         }
@@ -125,10 +125,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_region_keeps_its_old_names() {
+    fn default_region_uses_stable_v2_names_isolated_from_v1() {
         let name = RegionName::new(DEFAULT_REGION).unwrap();
-        assert_eq!(name.shm_name(), "dmxp_alloc");
-        assert_eq!(name.store_namespace(), "dmxp_ovf");
+        assert_eq!(name.shm_name(), "dmxp_alloc_v2");
+        assert_eq!(name.store_namespace(), "dmxp_ovf_v2");
+        // v1 attaches without checking the version and can unlink both objects.
+        assert_ne!(name.shm_name(), "dmxp_alloc");
+        assert_ne!(name.store_namespace(), "dmxp_ovf");
     }
 
     #[test]
