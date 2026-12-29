@@ -441,3 +441,91 @@ fn a_message_too_large_for_the_store_is_refused() {
     assert_eq!(receive(c, 8).2, b"next");
     close(p, c);
 }
+
+// ---------------------------------------------------------------------------
+// include/dmxp.h
+// ---------------------------------------------------------------------------
+
+#[test]
+fn header_declares_every_exported_function() {
+    let header = include_str!("../include/dmxp.h");
+    let exported: Vec<&str> = include_str!("../src/ffi.rs")
+        .split("extern \"C\" fn ")
+        .skip(1)
+        .map(|rest| rest.split('(').next().unwrap())
+        .collect();
+    assert!(exported.len() >= 13, "{exported:?}");
+    for name in exported {
+        assert!(
+            header.contains(&format!("{name}(")),
+            "{name} is missing from dmxp.h"
+        );
+    }
+}
+
+/// Whether a compiler answers. `var` overrides the default program.
+fn compiler(var: &str, default: &str) -> Option<String> {
+    let cc = std::env::var(var).unwrap_or_else(|_| default.to_owned());
+    let found = std::process::Command::new(&cc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    found.then_some(cc)
+}
+
+#[test]
+#[serial]
+fn c_program_built_against_the_header_runs() {
+    use std::process::Command;
+    let Some(cc) = compiler("CC", "cc") else {
+        eprintln!("skipped: no C compiler");
+        return;
+    };
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    // cargo puts the cdylib next to the test binary
+    let lib_dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let program = lib_dir.join("dmxp_c_smoke");
+
+    let status = Command::new(&cc)
+        .args(["-std=c11", "-Wall", "-Wextra", "-Werror"])
+        .arg("-I")
+        .arg(root.join("include"))
+        .arg(root.join("tests/c/smoke.c"))
+        .arg("-o")
+        .arg(&program)
+        .arg("-L")
+        .arg(&lib_dir)
+        .arg("-ldmxp_mpmc")
+        .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
+        .status()
+        .unwrap();
+    assert!(status.success(), "the C program did not compile");
+
+    if let Some(cxx) = compiler("CXX", "c++") {
+        let status = Command::new(cxx)
+            .args(["-fsyntax-only", "-Wall", "-Werror", "-x", "c++"])
+            .arg(root.join("include/dmxp.h"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "the header is not valid C++");
+    }
+
+    fresh_region();
+    let mut child = Command::new(&program).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "the C program failed: {status}");
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().ok();
+            panic!("the C program hung");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}

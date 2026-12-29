@@ -614,6 +614,28 @@ mod tests {
     }
 
     #[test]
+    fn header_has_the_same_codes() {
+        let header = include_str!("../include/dmxp.h");
+        let source = include_str!("ffi.rs");
+        let mut checked = 0;
+        for line in source.lines().filter(|l| l.starts_with("const DMXP_")) {
+            let (name, value) = line["const ".len()..].split_once(": i32 = ").unwrap();
+            let value: i32 = value.trim_end_matches(';').parse().unwrap();
+            let defined = header.lines().find_map(|l| {
+                let mut words = l.strip_prefix("#define ")?.split_whitespace();
+                (words.next() == Some(name)).then(|| words.next())?
+            });
+            assert_eq!(
+                defined.and_then(|v| v.trim_matches(['(', ')']).parse().ok()),
+                Some(value),
+                "{name}"
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 12);
+    }
+
+    #[test]
     fn every_error_has_its_code() {
         use DmxpError as E;
         let cases = [
