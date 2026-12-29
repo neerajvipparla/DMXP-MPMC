@@ -6,6 +6,7 @@
 //! - `mapping`: checked access to the shared tables
 //! - `process`: which processes are attached
 //! - `recovery`: cleaning up after dead ones
+//! - `leftovers`: freeing the large messages that they left behind
 //! - `channels`: creating, opening and removing channels
 //! - `claims`: what each thread is claiming
 //! - `maintenance`: the background thread
@@ -16,6 +17,7 @@ mod channels;
 pub mod claims;
 pub(crate) mod failpoint;
 mod fork;
+mod leftovers;
 mod locks;
 pub mod maintenance;
 mod mapping;
@@ -43,6 +45,7 @@ use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET, MAX_C
 
 pub use channels::{ChannelHandle, ChannelInfo};
 pub use fork::ForkGeneration;
+pub use leftovers::StoreCounters;
 pub use locks::{AdminGuard, Liveness, ADMIN_LOCK_TIMEOUT};
 pub use name::{RegionName, DEFAULT_REGION, REGION_ENV};
 pub use process::{OwnerId, ProcessInfo, Role};
@@ -186,6 +189,8 @@ impl Region {
         });
         let maintenance = Maintenance::start(Arc::downgrade(&core))?;
         maintenance.add(Box::new(RegionCore::sweep));
+        let mut search = None;
+        maintenance.add(Box::new(move |core| core.sweep_leftovers(&mut search)));
         let region = Arc::new(Self { core, maintenance });
         *slot = Arc::downgrade(&region);
         Ok(region)

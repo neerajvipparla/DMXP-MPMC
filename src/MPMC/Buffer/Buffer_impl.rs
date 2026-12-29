@@ -61,6 +61,15 @@ impl Claims<'_> {
         }
     }
 
+    /// Call before putting anything in the store.
+    fn announce_storing(&mut self) {
+        self.announce(ClaimKind::Storing, 0, 0);
+        // Whoever sees that a chunk is sealed, after we reserved space in it, must also see the
+        // announcement. The store reserves with a relaxed compare-and-swap, so it needs this.
+        // See `Core::region::leftovers`.
+        fence(Release);
+    }
+
     /// See `Operation::wait_step`.
     fn wait_step(&mut self) {
         if let Some(operation) = &mut self.operation {
@@ -160,7 +169,19 @@ impl RingBuffer {
     /// Fails with `WouldBlock` if the ring is full. Other errors carry a [`DmxpError`].
     /// A failed call leaves nothing behind.
     pub fn enqueue(&self, meta: MessageMeta, payload: &[u8]) -> io::Result<usize> {
-        self.try_enqueue(meta, payload).map_err(|refused| self.explain(refused))
+        self.with_room(|| self.try_enqueue(meta, payload))
+    }
+
+    /// Try to send. If the store is full, free what dead processes left there and try once more.
+    fn with_room(&self, send: impl Fn() -> Result<usize, Refused>) -> io::Result<usize> {
+        let mut result = send();
+        if let (Err(Refused::Failed(err)), Some(handle)) = (&result, &self.handle) {
+            if DmxpError::from_io(err) == Some(&DmxpError::OutOfSharedMemory) {
+                handle.region().make_room();
+                result = send();
+            }
+        }
+        result.map_err(|refused| self.explain(refused))
     }
 
     fn try_enqueue(&self, meta: MessageMeta, payload: &[u8]) -> Result<usize, Refused> {
@@ -168,7 +189,7 @@ impl RingBuffer {
         if needs_store(&meta, payload) {
             self.check_size(payload).map_err(io::Error::from)?;
             self.check_room(1)?;
-            claims.announce(ClaimKind::Storing, 0, 0);
+            claims.announce_storing();
             failpoint!("send.storing");
         }
         let body = self.store_body(&meta, payload)?;
@@ -181,7 +202,7 @@ impl RingBuffer {
     ///
     /// Only a crash can split a batch: the messages published by then are delivered.
     pub fn enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> io::Result<usize> {
-        self.try_enqueue_batch(messages).map_err(|refused| self.explain(refused))
+        self.with_room(|| self.try_enqueue_batch(messages))
     }
 
     fn try_enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> Result<usize, Refused> {
@@ -204,7 +225,7 @@ impl RingBuffer {
         }
         if any_stored {
             self.check_room(messages.len())?;
-            claims.announce(ClaimKind::Storing, 0, 0);
+            claims.announce_storing();
         }
         let mut items = Vec::with_capacity(messages.len());
         for &(meta, payload) in messages {

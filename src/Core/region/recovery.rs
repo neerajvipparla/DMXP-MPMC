@@ -8,7 +8,7 @@
 //! The large-message store needs every message acknowledged exactly once: one too many can free
 //! a chunk that is still in use. So recovery never acknowledges anything. A dead receiver may
 //! have done it already, and what a dead sender left in its slot can be the handle of an
-//! earlier message. Payloads that nobody acknowledged stay until leftovers are collected.
+//! earlier message. Payloads that nobody acknowledged stay until [`super::leftovers`] frees them.
 //!
 //! The rules for telling an abandoned slot from a busy one are in [`super::claims`].
 //!
@@ -39,19 +39,19 @@ mod action {
 
 /// Remembers which owners are alive, because asking means opening a file. An owner that dies
 /// after we asked still counts as alive, which only delays its recovery.
-struct Survey<'a> {
+pub(super) struct Survey<'a> {
     map: &'a Mapping,
     dir: &'a LockDir,
     known: Vec<(OwnerId, bool)>,
 }
 
 impl<'a> Survey<'a> {
-    fn new(map: &'a Mapping, dir: &'a LockDir) -> Self {
+    pub(super) fn new(map: &'a Mapping, dir: &'a LockDir) -> Self {
         Self { map, dir, known: Vec::new() }
     }
 
     /// False if we can't tell.
-    fn is_dead(&mut self, owner: OwnerId) -> bool {
+    pub(super) fn is_dead(&mut self, owner: OwnerId) -> bool {
         if let Some(&(_, dead)) = self.known.iter().find(|(known, _)| *known == owner) {
             return dead;
         }
