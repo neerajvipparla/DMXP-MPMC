@@ -209,6 +209,28 @@ fn other_versions_are_refused_and_left_alone() {
 
 #[test]
 #[serial]
+fn truncated_store_control_is_refused_before_attachment() {
+    let region = TestRegion::new("shortctrl");
+    let id = Region::open(&region.0, MB).unwrap().id();
+    let namespace = region.names().store_namespace();
+    dmxp_mpmc::Core::sfu::remove_store(&namespace).unwrap();
+    let control = std::ffi::CString::new(format!("/{namespace}_ctrl")).unwrap();
+    create_empty_object(&control, 0o600);
+
+    // Probe in a child first so a regression that raises SIGBUS fails this test alone.
+    let mut child = TestChild::spawn();
+    child.answer();
+    let response = child.ask(&format!("open {} {MB}", region.0));
+    assert!(response.starts_with("error InvalidData"), "{response}");
+    child.exit();
+    assert_eq!(Region::attach(&region.0).err().unwrap().kind(), io::ErrorKind::InvalidData);
+    let shm = attach_shared_memory(&region.names().shm_name(), 0).unwrap();
+    // SAFETY: the complete region header is still mapped.
+    assert_eq!(unsafe { (*shm.as_ptr().cast::<GlobalHeader>()).region_id }, id);
+}
+
+#[test]
+#[serial]
 fn damaged_ready_magic_preserves_the_region_and_store() {
     let region = TestRegion::new("badmagic");
     let payload = vec![42; 5000];

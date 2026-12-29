@@ -10,6 +10,9 @@ use crate::DmxpError;
 /// Size of one data chunk, and so roughly the largest message.
 const CHUNK_SIZE: usize = 32 * 1024 * 1024;
 
+/// Smallest valid control file of this sfb version.
+const CONTROL_SIZE: usize = 128;
+
 /// Whether `open_store` makes a new store or uses the existing one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreMode {
@@ -44,6 +47,15 @@ pub fn open_store(
         // mapped until this process exits.
         std::mem::forget(creator);
     }
+    // sfb maps the whole header without checking the object length. Reading
+    // a short mapping can raise SIGBUS. The region's admin.lock excludes reset.
+    match raw_size(&control_name(namespace))? {
+        Some(size) if size >= CONTROL_SIZE => {}
+        _ => return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("large-message store {namespace:?} has a missing or truncated control file"),
+        )),
+    }
     builder()
         .with_shared_attach(namespace, CHUNK_SIZE)
         .build()
@@ -69,8 +81,6 @@ fn store_error(namespace: &str, err: sfb::BlobError) -> io::Error {
 
 /// Delete a region's store, if there is one. Processes that have it mapped keep their mapping.
 pub fn remove_store(namespace: &str) -> io::Result<()> {
-    /// Smallest valid control file of this sfb version.
-    const CONTROL_SIZE: usize = 128;
     let control = control_name(namespace);
     match raw_size(&control)? {
         None => Ok(()),
