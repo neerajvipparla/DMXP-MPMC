@@ -124,6 +124,15 @@ fn check_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Turns an errno into an error, naming a full filesystem as `OutOfSharedMemory`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn os_error(code: i32) -> io::Error {
+    match code {
+        libc::ENOSPC => crate::DmxpError::OutOfSharedMemory.into(),
+        code => io::Error::from_raw_os_error(code),
+    }
+}
+
 /// A read/write shared mapping of a whole object, plus the descriptor behind it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
@@ -233,7 +242,11 @@ mod linux {
                     format!("Failed to create shared memory file at {}: {}", path, e),
                 )
             })?;
-        size_and_map(file, size)
+        // The file is already truncated, so on failure remove it rather than leave a
+        // sparse region that others could attach to.
+        size_and_map(file, size).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })
     }
 
     pub(super) fn create_exclusive(size: usize, name: &str) -> io::Result<Mapping> {
@@ -254,8 +267,25 @@ mod linux {
         std::fs::remove_file(format!("/dev/shm/{}", name))
     }
 
+    /// Allocate the pages now: on a full tmpfs, a sparse file would raise SIGBUS at the
+    /// first write instead.
+    fn reserve(file: &File, size: usize) -> io::Result<()> {
+        if size == 0 {
+            return Ok(()); // fallocate rejects this; mmap reports it.
+        }
+        loop {
+            // SAFETY: the descriptor is open. The error is returned, not put in errno.
+            match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) } {
+                0 => return Ok(()),
+                libc::EINTR => continue,
+                code => return Err(os_error(code)),
+            }
+        }
+    }
+
     fn size_and_map(file: File, size: usize) -> io::Result<Mapping> {
         file.set_len(size as u64)?;
+        reserve(&file, size)?;
         Mapping::new(file.into(), size)
     }
 
@@ -392,5 +422,25 @@ mod macos {
             ));
         }
         Mapping::new(file.into(), size)
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::DmxpError;
+
+    #[test]
+    fn a_full_filesystem_is_reported_as_out_of_shared_memory() {
+        let err = os_error(libc::ENOSPC);
+        assert_eq!(err.kind(), io::ErrorKind::OutOfMemory);
+        assert_eq!(
+            DmxpError::from_io(&err),
+            Some(&DmxpError::OutOfSharedMemory)
+        );
+        assert_eq!(
+            os_error(libc::EACCES).kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

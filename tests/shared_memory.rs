@@ -283,3 +283,29 @@ mod exclusive_and_unlink {
         }
     }
 }
+
+/// Needs a `/dev/shm` smaller than 1 GiB, so CI runs it in a container:
+/// `cargo test --test shared_memory -- --ignored`
+#[cfg(target_os = "linux")]
+mod full_dev_shm {
+    use dmxp_mpmc::Core::SharedMemory::{create_shared_memory, create_shared_memory_exclusive};
+    use dmxp_mpmc::DmxpError;
+
+    #[test]
+    #[ignore = "needs a small /dev/shm"]
+    fn create_fails_instead_of_raising_sigbus_later() {
+        let name = format!("full_{}", std::process::id());
+        let path = format!("/dev/shm/{name}");
+        for create in [
+            create_shared_memory_exclusive as fn(usize, &str) -> _,
+            |size, name| create_shared_memory(size, Some(name)),
+        ] {
+            let err = create(1 << 30, &name).unwrap_err();
+            assert_eq!(
+                DmxpError::from_io(&err),
+                Some(&DmxpError::OutOfSharedMemory)
+            );
+            assert!(!std::path::Path::new(&path).exists(), "nothing left behind");
+        }
+    }
+}
