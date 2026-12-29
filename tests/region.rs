@@ -627,6 +627,36 @@ fn processes_creating_the_same_channel_share_it() {
 
 #[test]
 #[serial]
+fn geometry_snapshots_wait_for_channel_reuse() {
+    use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
+    use dmxp_mpmc::MPMC::Buffer::Slot;
+
+    let region = TestRegion::new("geometry");
+    let allocator = open(&region);
+    allocator.create_channel(16, Some(0)).unwrap();
+    let core = allocator.region();
+    let mut guard = core.lock_admin().unwrap();
+    core.remove_channel(&mut guard, 0).unwrap();
+    std::thread::scope(|scope| {
+        let (started, ready) = std::sync::mpsc::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = &allocator;
+        scope.spawn(move || {
+            started.send(()).unwrap();
+            tx.send(reader.used_memory()).unwrap();
+        });
+        ready.recv().unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+        core.create_channel(&mut guard, 64, Some(0)).unwrap();
+        drop(guard);
+        assert_eq!(rx.recv().unwrap(), DATA_OFFSET + 64 * std::mem::size_of::<Slot>());
+    });
+    let channels = allocator.get_channels();
+    assert_eq!(channels[0].buffer.capacity(), 64);
+}
+
+#[test]
+#[serial]
 fn impossible_channel_metadata_is_an_error_not_a_crash() {
     let region = TestRegion::new("badch");
     let allocator = open(&region);

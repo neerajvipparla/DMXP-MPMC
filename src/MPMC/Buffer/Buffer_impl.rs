@@ -45,13 +45,24 @@ impl RingBuffer {
     /// RingBuffer instances for overflow to work correctly.
     pub unsafe fn new(metadata: *const ChannelEntry, buffer_base: *mut u8, sfu: Arc<PinnedBlobStore>) -> Self {
         let capacity = (*metadata).capacity as usize;
+        Self::from_parts(metadata, buffer_base, capacity, sfu, None)
+    }
+
+    /// As for `new`, with capacity taken from the same checked snapshot as the band.
+    pub(crate) unsafe fn from_parts(
+        metadata: *const ChannelEntry,
+        buffer_base: *mut u8,
+        capacity: usize,
+        sfu: Arc<PinnedBlobStore>,
+        handle: Option<Arc<crate::Core::region::ChannelHandle>>,
+    ) -> Self {
         Self {
             metadata,
             buffer_base,
             capacity,
             mask: capacity - 1,
             sfu,
-            handle: None,
+            handle,
         }
     }
 

@@ -3,7 +3,7 @@
 use std::io;
 use std::mem::size_of;
 use std::ptr::addr_of_mut;
-use std::sync::atomic::{fence, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use super::failpoint::failpoint;
@@ -120,23 +120,23 @@ impl Mapping {
 
     /// Offset of the first byte after every channel band. Fails if a channel is corrupt,
     /// because then we can't tell which memory is free.
-    pub(super) fn used(&self) -> io::Result<usize> {
+    pub(super) fn used(&self, guard: &AdminGuard) -> io::Result<usize> {
         let mut used = DATA_OFFSET;
         for channel in 0..MAX_CHANNELS {
-            if let Some(geometry) = self.geometry(channel)? {
+            if let Some(geometry) = self.geometry(guard, channel)? {
                 used = used.max(geometry.end);
             }
         }
         Ok(used)
     }
 
-    fn create_channel(&self, channel: usize, capacity: usize) -> io::Result<()> {
+    fn create_channel(&self, guard: &AdminGuard, channel: usize, capacity: usize) -> io::Result<()> {
         if !capacity_is_valid(capacity) {
             return Err(invalid(format!(
                 "channel capacity must be a power of two and at least 2, not {capacity}"
             )));
         }
-        let offset = self.used()?;
+        let offset = self.used(guard)?;
         let fits = band_size(capacity)
             .and_then(|size| offset.checked_add(size))
             .is_some_and(|end| end <= self.size());
@@ -147,8 +147,6 @@ impl Mapping {
         let entry = self.channel_ptr(channel);
         let ext = self.channel_ext(channel);
         ext.state.store(channel_state::INITIALISING, Ordering::Relaxed);
-        // `Mapping::geometry` must see INITIALISING if it sees any of the new values.
-        fence(Ordering::Release);
         failpoint!("channel.initialising");
 
         // SAFETY: we hold admin.lock and the channel isn't ACTIVE, so nobody else uses the
@@ -241,7 +239,7 @@ impl RegionCore {
                 .next_free_channel()
                 .ok_or(DmxpError::TableFull("channels"))?,
         };
-        self.map.create_channel(channel, capacity)?;
+        self.map.create_channel(guard, channel, capacity)?;
         Ok(channel as u32)
     }
 
@@ -269,7 +267,6 @@ impl RegionCore {
             }
             recovery::recover_process(&self.map, guard, owner);
         }
-        // Capacity and offset stay as they are: a monitor may be reading them.
         self.map
             .channel_ext(index)
             .state
@@ -293,15 +290,16 @@ impl Region {
         role: Role,
     ) -> io::Result<Option<RingBuffer>> {
         self.check_guard(guard)?;
-        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(channel as usize)? else {
+        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(guard, channel as usize)?
+        else {
             return Ok(None);
         };
         let handle = self.open_channel(guard, channel, role)?;
         // SAFETY: geometry checked the entire band under admin.lock. The handle keeps
         // the region mapped and prevents reuse of the band after we release that lock.
-        let mut ring = unsafe { RingBuffer::new(entry, band, Arc::clone(self.store())) };
-        debug_assert_eq!(ring.capacity(), capacity);
-        ring.handle = Some(Arc::new(handle));
+        let ring = unsafe {
+            RingBuffer::from_parts(entry, band, capacity, Arc::clone(self.store()), Some(Arc::new(handle)))
+        };
         Ok(Some(ring))
     }
 

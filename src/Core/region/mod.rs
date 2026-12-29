@@ -344,7 +344,8 @@ impl RegionCore {
 
     /// Bytes in use, counting any gaps left by removed channels.
     pub(crate) fn used(&self) -> io::Result<usize> {
-        self.map.used()
+        let guard = self.lock_admin()?;
+        self.map.used(&guard)
     }
 
     pub(crate) fn header_ptr(&self) -> *const GlobalHeader {

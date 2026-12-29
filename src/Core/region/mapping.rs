@@ -3,9 +3,9 @@
 use std::io;
 use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut};
-use std::sync::atomic::{fence, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::locks::FileId;
+use super::locks::{AdminGuard, FileId};
 use super::name::RegionName;
 use crate::Core::SharedMemory::{
     attach_shared_memory, shared_memory_size, SharedMemoryBackend,
@@ -255,8 +255,12 @@ impl Mapping {
     }
 
     /// Where an `ACTIVE` channel lives, after checking that it fits in the region.
-    /// `None` if there is no such channel, or if it is being removed or created right now.
-    pub(super) fn geometry(&self, channel: usize) -> io::Result<Option<Geometry>> {
+    /// The caller holds this mapping's admin.lock across the entire snapshot.
+    pub(super) fn geometry(
+        &self,
+        _guard: &AdminGuard,
+        channel: usize,
+    ) -> io::Result<Option<Geometry>> {
         if channel >= MAX_CHANNELS {
             return Ok(None);
         }
@@ -266,22 +270,9 @@ impl Mapping {
         if ext.state.load(Ordering::Acquire) != channel_state::ACTIVE {
             return Ok(None);
         }
-        let generation = ext.generation.load(Ordering::Relaxed);
-        // SAFETY: `entry` is valid. A concurrent removal and re-creation can change these
-        // fields, so they are read once, and thrown away if the check below fails.
-        let (capacity, offset) = unsafe {
-            (
-                addr_of!((*entry).capacity).read_volatile(),
-                addr_of!((*entry).band_offset).read_volatile(),
-            )
-        };
-        // Keeps the re-check after the reads above.
-        fence(Ordering::Acquire);
-        if ext.state.load(Ordering::Relaxed) != channel_state::ACTIVE
-            || ext.generation.load(Ordering::Relaxed) != generation
-        {
-            return Ok(None);
-        }
+        // SAFETY: the table is mapped, and admin.lock excludes every writer
+        // of these non-atomic fields, including during removal and reuse.
+        let (capacity, offset) = unsafe { ((*entry).capacity, (*entry).band_offset) };
 
         let checked = || {
             let capacity = usize::try_from(capacity).ok()?;
