@@ -455,6 +455,28 @@ fn header_declares_every_exported_function() {
     }
 }
 
+const LIBRARY: &str = if cfg!(target_os = "macos") {
+    "libdmxp_mpmc.dylib"
+} else {
+    "libdmxp_mpmc.so"
+};
+
+/// Where the built cdylib is. Cargo versions differ: it may be next to the test
+/// binary or one level up, so take the newest.
+fn library_dir() -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap();
+    exe.ancestors()
+        .skip(1)
+        .take(2)
+        .filter_map(|dir| {
+            let modified = dir.join(LIBRARY).metadata().ok()?.modified().ok()?;
+            Some((modified, dir.to_owned()))
+        })
+        .max()
+        .unwrap_or_else(|| panic!("{LIBRARY} not found: run `cargo build` first"))
+        .1
+}
+
 /// Whether a compiler answers. `var` overrides the default program.
 fn compiler(var: &str, default: &str) -> Option<String> {
     let cc = std::env::var(var).unwrap_or_else(|_| default.to_owned());
@@ -474,12 +496,7 @@ fn c_program_built_against_the_header_runs() {
         return;
     };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    // cargo puts the cdylib next to the test binary
-    let lib_dir = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned();
+    let lib_dir = library_dir();
     let program = lib_dir.join("dmxp_c_smoke");
 
     let status = Command::new(&cc)
@@ -558,20 +575,10 @@ fn messages_round_trip_between_rust_and_python() {
         to_python.send(message).unwrap();
     }
 
-    let lib_dir = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_owned();
-    let library = lib_dir.join(if cfg!(target_os = "macos") {
-        "libdmxp_mpmc.dylib"
-    } else {
-        "libdmxp_mpmc.so"
-    });
     let mut child = std::process::Command::new(python)
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests_py/echo.py"))
         .args(["210", "211", &sent.len().to_string()])
-        .env("DMXP_LIB", library)
+        .env("DMXP_LIB", library_dir().join(LIBRARY))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .spawn()
         .unwrap();

@@ -65,7 +65,7 @@ jobs:
       # Cargo runs the test binaries one after another; the tests share
       # machine-wide shared-memory names, so each binary is single-threaded too.
       - name: Test
-        run: cargo test -- --test-threads=1
+        run: cargo test --no-fail-fast -- --test-threads=1
 
       # Not blocking yet: the existing code has warnings.
       - name: Clippy
