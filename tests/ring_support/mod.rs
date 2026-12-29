@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
+use dmxp_mpmc::Core::region::{Region, RegionName};
 use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
 use dmxp_mpmc::MPMC::Buffer::{RingBuffer, Slot};
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
@@ -34,6 +35,9 @@ pub struct Channel {
 
 impl Channel {
     pub fn new(capacity: usize) -> Self {
+        // Opening keeps what is there, so clear the previous test's messages first.
+        let name = RegionName::from_env().expect("region name");
+        Region::reset_named(&name, true).expect("reset region");
         let region = SharedMemoryAllocator::new(REGION_SIZE).expect("region");
         region.create_channel(capacity, Some(0)).expect("channel");
         Self { region, id: 0 }
