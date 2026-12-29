@@ -1,13 +1,15 @@
 //! Queue throughput and delivery latency through the public API.
 //!
 //! Run with `cargo bench --bench queue`, or `scripts/bench.sh` to save results.
-//! **Deletes the default DMXP shared memory**, so don't run it beside a live DMXP app.
+//! **Deletes the default DMXP region**, or the one named by `DMXP_REGION`. It refuses to
+//! start while another process has that region open.
 //!
 //! Each `row` line is: case, million messages/s, then p50, p99 and p99.9 latency in µs.
 //! Throughput is measured flat out. Latency is measured separately at a fixed send
 //! rate, because flat out it would only show how full the ring is. Consumers poll.
 
 use criterion::Criterion;
+use dmxp_mpmc::Core::region::{Region, RegionName};
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
@@ -241,15 +243,10 @@ fn child_main(spec: &str) {
 }
 
 /// Remove the region and large-message store so every run starts from nothing.
+/// Fails if another process is using them.
 fn remove_shared_memory() {
-    #[cfg(target_os = "linux")]
-    let _ = std::fs::remove_file("/dev/shm/dmxp_alloc");
-    #[cfg(target_os = "macos")]
-    // SAFETY: the name is a NUL-terminated literal.
-    unsafe {
-        libc::shm_unlink(c"/dmxp_dmxp_alloc".as_ptr())
-    };
-    let _ = sfb::backend::shared::SharedBackend::cleanup_namespace("dmxp_ovf");
+    let name = RegionName::from_env().expect("region name");
+    Region::reset_named(&name, false).expect("stop other DMXP processes first");
 }
 
 fn main() {

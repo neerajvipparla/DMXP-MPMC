@@ -1,3 +1,6 @@
+mod common;
+
+use common::reset_default_region;
 use std::io;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -11,7 +14,7 @@ fn test_mpmc_integration() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
 
     // Clean up any existing shared memory
-    cleanup_shared_memory();
+    reset_default_region();
 
     // Number of messages to send
     const NUM_MESSAGES: usize = 1000;
@@ -73,37 +76,4 @@ fn test_mpmc_integration() -> io::Result<()> {
     );
 
     Ok(())
-}
-
-// Clean up shared memory
-fn cleanup_shared_memory() {
-    // Implementation depends on your platform
-    #[cfg(target_os = "linux")]
-    {
-        use std::fs;
-        use std::path::Path;
-
-        let shm_dir = Path::new("/dev/shm");
-        if let Ok(entries) = fs::read_dir(shm_dir) {
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("dmxp") {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cleanup_shared_memory() {
-        // Just verify the cleanup function doesn't panic
-        cleanup_shared_memory();
-    }
 }

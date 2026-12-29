@@ -1,11 +1,12 @@
 // tests/allocator_test.rs
 
+mod common;
+
+use common::reset_default_region;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
-use std::fs;
 use std::io;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -19,7 +20,7 @@ fn test_shared_memory_allocator() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
 
     // Clean up any existing shared memory
-    cleanup_shared_memory();
+    reset_default_region();
 
     // Test 1: Create a new allocator
     // We need enough space for header + channels + alignment
@@ -51,7 +52,7 @@ fn test_shared_memory_allocator() -> io::Result<()> {
 #[test]
 fn test_concurrent_access() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    reset_default_region();
 
     // Create shared memory in parent process with enough space for all channels
     let total_channels = 4;
@@ -162,77 +163,10 @@ fn test_concurrent_access() -> io::Result<()> {
     Ok(())
 }
 
-fn cleanup_shared_memory() {
-    // Clean up any existing shared memory files
-    #[cfg(target_os = "linux")]
-    {
-        use std::process::{Command, Stdio};
-
-        // Clean up any shared memory files in /dev/shm
-        let shm_paths = [
-            "/dev/shm/dmxp_alloc",
-            "/dev/shm/dmxp_shm",
-            "/tmp/dmxp_alloc",
-            "/tmp/dmxp_shm",
-        ];
-
-        for path in &shm_paths {
-            if Path::new(path).exists() {
-                let _ = fs::remove_file(path);
-            }
-        }
-
-        // Clean up System V shared memory segments
-        let _ = Command::new("ipcrm")
-            .args(&["-M", "0x444D5850"]) // DMXP in hex
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        // Also try to clean up any orphaned shared memory segments using ipcs/ipcrm
-        if let Ok(output) = Command::new("ipcs")
-            .args(&["-m"]) // Shared memory segments
-            .output()
-        {
-            // Parse ipcs output to find our segments
-            if let Ok(output_str) = String::from_utf8(output.stdout) {
-                for line in output_str.lines() {
-                    if line.contains("DMXP") || line.contains("dmxp") {
-                        if let Some(id) = line.split_whitespace().nth(1) {
-                            if let Ok(_) = id.parse::<i32>() {
-                                let _ = Command::new("ipcrm")
-                                    .args(&["-m", id])
-                                    .stdout(Stdio::null())
-                                    .stderr(Stdio::null())
-                                    .status();
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Clean up any remaining file descriptors in /dev/shm
-        if let Ok(entries) = fs::read_dir("/dev/shm") {
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("dmxp") || name.contains("DMXP") {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-            }
-        }
-
-        // Give the OS a moment to clean up
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-}
-
 #[test]
 fn test_get_channels_and_count() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    reset_default_region();
 
     // Create allocator with enough space
     let allocator = SharedMemoryAllocator::new(10 * 1024 * 1024)?; // 10MB
@@ -282,7 +216,7 @@ fn test_get_channels_and_count() -> io::Result<()> {
 #[test]
 fn test_memory_tracking() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    reset_default_region();
 
     let total_size = 20 * 1024 * 1024; // 20MB
     let allocator = SharedMemoryAllocator::new(total_size)?;

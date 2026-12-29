@@ -1,10 +1,13 @@
-/// Test that verifies cross-process overflow messages work correctly
-/// with the new shared backend implementation.
-///
-/// This test creates a producer in one process that sends large messages
-/// (which overflow to the SFU), and a consumer in another process that
-/// can successfully read those messages.
+//! Test that verifies cross-process overflow messages work correctly
+//! with the new shared backend implementation.
+//!
+//! This test creates a producer in one process that sends large messages
+//! (which overflow to the SFU), and a consumer in another process that
+//! can successfully read those messages.
 
+mod common;
+
+use common::reset_default_region;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::thread;
@@ -16,10 +19,11 @@ const TEST_CAPACITY: usize = 16;
 const NUM_MESSAGES: usize = 5;
 
 #[test]
+#[serial_test::serial]
 #[cfg(unix)]
 fn test_cross_process_overflow() {
     // Clean up any previous test artifacts
-    cleanup_test_artifacts();
+    reset_default_region();
 
     // Start producer process
     let producer_handle = thread::spawn(|| {
@@ -39,7 +43,7 @@ fn test_cross_process_overflow() {
     assert!(consumer_result, "Consumer failed to receive overflow messages");
 
     // Clean up
-    cleanup_test_artifacts();
+    reset_default_region();
 }
 
 fn run_producer_process() {
@@ -129,30 +133,12 @@ fn run_consumer_process() -> bool {
     received_count == NUM_MESSAGES
 }
 
-fn cleanup_test_artifacts() {
-    // Clean up shared memory files
-    #[cfg(unix)]
-    {
-        use std::fs;
-
-        // Remove DMXP main shared memory
-        let _ = fs::remove_file("/dev/shm/dmxp_alloc");
-
-        // Remove SFU shared memory files
-        // The cleanup_namespace is called by the allocator on creation,
-        // but we do it here too for safety
-        let _ = fs::remove_file("/dev/shm/dmxp_ovf_ctrl");
-        for i in 0..10 {
-            let _ = fs::remove_file(format!("/dev/shm/dmxp_ovf_data_{}", i));
-        }
-    }
-}
-
 /// Test that verifies same-process overflow still works
 #[test]
+#[serial_test::serial]
 fn test_same_process_overflow() {
     // Clean up any previous test artifacts
-    cleanup_test_artifacts();
+    reset_default_region();
 
     let allocator = SharedMemoryAllocator::new(16 * 1024 * 1024)  // 16MB instead of 128MB
         .expect("Failed to create allocator");
@@ -187,5 +173,5 @@ fn test_same_process_overflow() {
     println!("Same-process overflow test passed!");
 
     // Clean up
-    cleanup_test_artifacts();
+    reset_default_region();
 }
