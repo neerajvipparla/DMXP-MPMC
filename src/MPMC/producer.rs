@@ -12,6 +12,9 @@ pub struct Producer {
     _allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
     channel: crate::Core::alloc::ChannelPartition,
     channel_id: u32,
+    /// Asking the system each time can cost a system call. It can't change: after a fork the
+    /// child may not use this producer.
+    pid: u32,
     sequence_counter: Arc<AtomicU64>,
 }
 
@@ -21,6 +24,7 @@ impl Clone for Producer {
             _allocator: self._allocator.clone(),
             channel: self.channel.clone(),
             channel_id: self.channel_id,
+            pid: self.pid,
             sequence_counter: self.sequence_counter.clone(),
         }
     }
@@ -36,6 +40,7 @@ impl Producer {
             _allocator: allocator,
             channel,
             channel_id,
+            pid: std::process::id(),
             sequence_counter: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -70,7 +75,7 @@ impl Producer {
                 timestamp_ns: now,
                 channel_id: self.channel_id,
                 message_type: 1,
-                sender_pid: std::process::id(),
+                sender_pid: self.pid,
                 sender_runtime: 1,
                 overflow: self.overflow_flag(msg),
                 flags: 0,
@@ -121,7 +126,7 @@ impl Producer {
             timestamp_ns: now,
             channel_id: self.channel_id,
             message_type: 1,
-            sender_pid: std::process::id(),
+            sender_pid: self.pid,
             sender_runtime: 1,
             overflow,
             flags: 0,

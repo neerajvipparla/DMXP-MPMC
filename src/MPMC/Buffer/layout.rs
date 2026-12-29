@@ -278,7 +278,7 @@ pub struct ProcessEntry {
 /// What one thread is claiming. See `Core::region::claims` for the protocol.
 #[repr(C, align(128))]
 pub struct ClaimCell {
-    /// Odd while the fields below are being changed.
+    /// Odd while the fields below are being changed. Setting only `kind` to idle leaves it.
     pub version: AtomicU64,
     /// `OwnerId` of the process the cell belongs to; 0 = free.
     pub owner: AtomicU64,

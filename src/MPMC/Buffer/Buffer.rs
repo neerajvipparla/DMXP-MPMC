@@ -67,8 +67,7 @@ pub struct RingBuffer {
     /// Without one, claims aren't announced and nothing is recovered.
     pub(crate) handle: Option<Arc<crate::Core::region::ChannelHandle>>,
 
-    /// When to suspect that whoever claimed the next slot is dead. Behind a pointer, so that
-    /// threads waiting on it don't slow down those reading the fields above.
+    /// When to suspect that whoever claimed the next slot is dead.
     pub(crate) receive_stall: Arc<Stall>,
     pub(crate) send_stall: Arc<Stall>,
 }

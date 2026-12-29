@@ -13,14 +13,18 @@ const RETRY: Duration = Duration::from_millis(100);
 /// Used only when a ring has nothing to receive, or no room. Private to this process. Several
 /// threads can share it: they may confuse each other's timing, but a check too many or too
 /// late does no harm.
+///
+/// A receiver that keeps up with its sender writes here for every message. On a cache line of
+/// its own, that costs the sender nothing.
 #[derive(Debug)]
+#[repr(align(128))]
 pub(crate) struct Stall {
     start: Instant,
     /// The position that nobody could get past.
     position: AtomicU64,
     /// It was already claimed by someone when we last looked.
     seen: AtomicBool,
-    /// When to look again, in ns after `start`.
+    /// When to look again, in ns after `start`. 0 until we see the same position twice.
     next_look: AtomicU64,
 }
 
@@ -42,15 +46,21 @@ impl Stall {
     /// `is_claimed` reads cache lines that other threads are writing, so it is called at most
     /// once per `STALL_LIMIT`, however often we are called.
     pub(crate) fn is_stuck(&self, position: u64, is_claimed: impl FnOnce() -> bool) -> bool {
+        if self.position.load(Relaxed) != position {
+            // The usual case for a receiver that keeps up, so don't even read the clock.
+            self.position.store(position, Relaxed);
+            self.next_look.store(0, Relaxed);
+            return false;
+        }
         let now = self.start.elapsed().as_nanos() as u64;
         let look_again_in = |time: Duration| self.next_look.store(now + time.as_nanos() as u64, Relaxed);
-        if self.position.load(Relaxed) != position {
-            self.position.store(position, Relaxed);
+        let next_look = self.next_look.load(Relaxed);
+        if next_look == 0 {
             self.seen.store(false, Relaxed);
             look_again_in(STALL_LIMIT);
             return false;
         }
-        if now < self.next_look.load(Relaxed) {
+        if now < next_look {
             return false;
         }
         let claimed = is_claimed();
