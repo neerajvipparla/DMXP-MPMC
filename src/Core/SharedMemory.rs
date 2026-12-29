@@ -147,7 +147,7 @@ fn check_name(name: &str) -> io::Result<()> {
 }
 
 /// Turns an errno into an error, naming a full filesystem as `OutOfSharedMemory`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
 fn os_error(code: i32) -> io::Error {
     match code {
         libc::ENOSPC => crate::DmxpError::OutOfSharedMemory.into(),
