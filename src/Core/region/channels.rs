@@ -1,0 +1,288 @@
+//! Creating, opening and removing channels. All of it happens under `admin.lock`.
+
+use std::io;
+use std::mem::size_of;
+use std::ptr::addr_of_mut;
+use std::sync::atomic::{fence, Ordering};
+use std::sync::Arc;
+
+use super::failpoint::failpoint;
+use super::locks::{AdminGuard, Liveness};
+use super::mapping::{band_size, capacity_is_valid, Geometry, Mapping};
+use super::process::Role;
+use super::recovery;
+use super::registry::lock;
+use super::{Region, RegionCore};
+use crate::DmxpError;
+use crate::MPMC::Buffer::layout::*;
+use crate::MPMC::Buffer::{RingBuffer, Slot};
+
+/// How many handles this process has open, per channel and role. The shared bitmap has one
+/// bit per process, so this decides when to set and clear it.
+pub(super) struct HandleCounts([[usize; MAX_CHANNELS]; 2]);
+
+impl Default for HandleCounts {
+    fn default() -> Self {
+        Self([[0; MAX_CHANNELS]; 2])
+    }
+}
+
+/// Marks a channel as open for as long as it exists, so nobody can remove the channel.
+pub struct ChannelHandle {
+    region: Arc<Region>,
+    channel: u32,
+    role: Role,
+}
+
+impl ChannelHandle {
+    pub fn role(&self) -> Role {
+        self.role
+    }
+}
+
+impl Drop for ChannelHandle {
+    fn drop(&mut self) {
+        let core: &RegionCore = &self.region;
+        // In a forked child the bitmap belongs to the parent.
+        if core.check_fork().is_err() {
+            return;
+        }
+        let mut counts = lock(&core.handles);
+        let count = &mut counts.0[self.role as usize][self.channel as usize];
+        *count -= 1;
+        if *count == 0 {
+            let entry = core.map.process(core.owner.index());
+            entry.set_open(self.channel as usize, self.role, false);
+        }
+    }
+}
+
+fn invalid(what: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, what.into())
+}
+
+fn is_active(map: &Mapping, channel: usize) -> bool {
+    map.channel_ext(channel).state.load(Ordering::Acquire) == channel_state::ACTIVE
+}
+
+impl Mapping {
+    /// Undo channel creations that a crash interrupted, and correct the channel count.
+    pub(super) fn repair_channels(&self, _guard: &AdminGuard) {
+        for channel in 0..MAX_CHANNELS {
+            let state = &self.channel_ext(channel).state;
+            if state.load(Ordering::Acquire) != channel_state::ACTIVE {
+                state.store(channel_state::FREE, Ordering::Release);
+            }
+        }
+        self.store_channel_count();
+    }
+
+    pub(super) fn channel_count(&self) -> usize {
+        (0..MAX_CHANNELS).filter(|&id| is_active(self, id)).count()
+    }
+
+    /// The header field is only for outside readers. We count the states instead.
+    fn store_channel_count(&self) {
+        let count = self.channel_count() as u32;
+        // SAFETY: valid pointer; only written under admin.lock, which our callers hold.
+        unsafe { addr_of_mut!((*self.header_ptr()).channel_count).write_volatile(count) };
+    }
+
+    /// The ID after the highest one in use, or else the lowest free one.
+    pub(super) fn next_free_channel(&self) -> Option<usize> {
+        let next = (0..MAX_CHANNELS)
+            .rev()
+            .find(|&id| is_active(self, id))
+            .map_or(0, |highest| highest + 1);
+        if next < MAX_CHANNELS {
+            return Some(next);
+        }
+        (0..MAX_CHANNELS).find(|&id| !is_active(self, id))
+    }
+
+    /// Offset of the first byte after every channel band. Fails if a channel is corrupt,
+    /// because then we can't tell which memory is free.
+    pub(super) fn used(&self) -> io::Result<usize> {
+        let mut used = DATA_OFFSET;
+        for channel in 0..MAX_CHANNELS {
+            if let Some(geometry) = self.geometry(channel)? {
+                used = used.max(geometry.end);
+            }
+        }
+        Ok(used)
+    }
+
+    fn create_channel(&self, channel: usize, capacity: usize) -> io::Result<()> {
+        if !capacity_is_valid(capacity) {
+            return Err(invalid(format!(
+                "channel capacity must be a power of two and at least 2, not {capacity}"
+            )));
+        }
+        let offset = self.used()?;
+        let fits = band_size(capacity)
+            .and_then(|size| offset.checked_add(size))
+            .is_some_and(|end| end <= self.size());
+        if !fits {
+            return Err(DmxpError::OutOfSharedMemory.into());
+        }
+
+        let entry = self.channel_ptr(channel);
+        let ext = self.channel_ext(channel);
+        ext.state.store(channel_state::INITIALISING, Ordering::Relaxed);
+        // `Mapping::geometry` must see INITIALISING if it sees any of the new values.
+        fence(Ordering::Release);
+        failpoint!("channel.initialising");
+
+        // SAFETY: we hold admin.lock and the channel isn't ACTIVE, so nobody else uses the
+        // entry or its band. The band was just checked to lie inside the region.
+        unsafe {
+            addr_of_mut!((*entry).channel_id).write_volatile(channel as u32);
+            addr_of_mut!((*entry).flags).write_volatile(0);
+            addr_of_mut!((*entry).capacity).write_volatile(capacity as u64);
+            addr_of_mut!((*entry).band_offset).write_volatile(offset as u64);
+            (*entry).signal.store(0, Ordering::Relaxed);
+            (*entry).waiters.store(0, Ordering::Relaxed);
+            (*entry).tail.store(0, Ordering::Relaxed);
+            (*entry).head.store(0, Ordering::Relaxed);
+
+            let band = self.shm().as_ptr().add(offset);
+            for index in 0..capacity {
+                let slot = band.add(index * size_of::<Slot>());
+                // The band may have belonged to a removed channel, so clear the old message
+                // header and the two delivery words. The payload doesn't matter.
+                slot.write_bytes(0, std::mem::offset_of!(Slot, payload));
+                slot.add(SLOT_OWNER_OFFSET)
+                    .write_bytes(0, size_of::<Slot>() - SLOT_OWNER_OFFSET);
+                (*(slot as *const Slot)).sequence.store(index as u64, Ordering::Relaxed);
+            }
+        }
+        let defaults = ChannelExt::default();
+        for (field, default) in [
+            (&ext.delivery_mode, defaults.delivery_mode),
+            (&ext.max_attempts, defaults.max_attempts),
+            (&ext.dead_letter_channel, defaults.dead_letter_channel),
+            (&ext.retry_pending, defaults.retry_pending),
+        ] {
+            field.store(default.into_inner(), Ordering::Relaxed);
+        }
+        for field in [
+            &ext.ack_timeout_ms,
+            &ext.lost_messages,
+            &ext.recovered_slots,
+            &ext.corrupt_messages,
+            &ext.dead_lettered,
+        ] {
+            field.store(0, Ordering::Relaxed);
+        }
+        ext.generation.fetch_add(1, Ordering::Relaxed);
+        failpoint!("channel.filled");
+
+        // Last, with release, so whoever sees ACTIVE also sees all of the above.
+        ext.state.store(channel_state::ACTIVE, Ordering::Release);
+        failpoint!("channel.active");
+        self.store_channel_count();
+        Ok(())
+    }
+}
+
+impl RegionCore {
+    /// Make sure that a channel exists, and return its ID.
+    ///
+    /// With `requested` set to a channel that exists, returns that one, whatever its capacity.
+    /// Without it, always creates a new channel.
+    pub fn create_channel(
+        &self,
+        _guard: &AdminGuard,
+        capacity: usize,
+        requested: Option<u32>,
+    ) -> io::Result<u32> {
+        let channel = match requested {
+            Some(id) if id as usize >= MAX_CHANNELS => {
+                return Err(invalid(format!(
+                    "channel ID {id} is too high; the maximum is {}",
+                    MAX_CHANNELS - 1
+                )));
+            }
+            Some(id) if is_active(&self.map, id as usize) => return Ok(id),
+            Some(id) => id as usize,
+            None => self
+                .map
+                .next_free_channel()
+                .ok_or(DmxpError::TableFull("channels"))?,
+        };
+        self.map.create_channel(channel, capacity)?;
+        Ok(channel as u32)
+    }
+
+    /// Remove a channel and whatever messages it still holds.
+    ///
+    /// Returns `DmxpError::Busy` if any handle in this process, or any other process that
+    /// may be alive, has it open.
+    pub fn remove_channel(&self, guard: &AdminGuard, channel: u32) -> io::Result<()> {
+        let index = channel as usize;
+        if index >= MAX_CHANNELS || !is_active(&self.map, index) {
+            return Err(invalid(format!("channel {channel} doesn't exist")));
+        }
+        for process in 0..MAX_PROCESSES {
+            let Some(owner) = self.map.owner_of(process) else {
+                continue;
+            };
+            let entry = self.map.process(process);
+            if !entry.has_open(index, Role::Producer) && !entry.has_open(index, Role::Consumer) {
+                continue;
+            }
+            // Our own lease reads as held, so our own handles count too.
+            if self.map.liveness(&self.dir, owner) != Liveness::Dead {
+                return Err(DmxpError::Busy("channel").into());
+            }
+            recovery::recover_process(&self.map, guard, owner);
+        }
+        // Capacity and offset stay as they are: a monitor may be reading them.
+        self.map
+            .channel_ext(index)
+            .state
+            .store(channel_state::FREE, Ordering::Release);
+        self.map.store_channel_count();
+        Ok(())
+    }
+
+    /// A view of a channel, without marking it as open. `None` if it doesn't exist.
+    pub fn view_channel(&self, channel: u32) -> io::Result<Option<RingBuffer>> {
+        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(channel as usize)? else {
+            return Ok(None);
+        };
+        // SAFETY: `geometry` checked that the entry and the whole band are in the mapping.
+        let ring = unsafe { RingBuffer::new(entry, band, Arc::clone(self.store())) };
+        // `new` reads the capacity again. If it differs, the channel is being replaced.
+        Ok((ring.capacity() == capacity).then_some(ring))
+    }
+}
+
+impl Region {
+    /// Mark an existing channel as open by this process.
+    pub fn open_channel(
+        self: &Arc<Self>,
+        _guard: &AdminGuard,
+        channel: u32,
+        role: Role,
+    ) -> io::Result<ChannelHandle> {
+        let index = channel as usize;
+        if index >= MAX_CHANNELS || !is_active(&self.map, index) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Channel {channel} not found"),
+            ));
+        }
+        let mut counts = lock(&self.handles);
+        let count = &mut counts.0[role as usize][index];
+        *count += 1;
+        if *count == 1 {
+            self.map.process(self.owner.index()).set_open(index, role, true);
+        }
+        Ok(ChannelHandle {
+            region: Arc::clone(self),
+            channel,
+            role,
+        })
+    }
+}

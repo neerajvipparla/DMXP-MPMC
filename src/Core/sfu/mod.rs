@@ -1,7 +1,91 @@
 use sfb::lifecycle::BlobStoreLifecycleExt;
 use sfb::{Config, PinnedBlobStore};
+use std::ffi::CString;
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
+
+use crate::Core::region::shm;
+use crate::DmxpError;
+
+/// Size of one data chunk, and so roughly the largest message.
+const CHUNK_SIZE: usize = 32 * 1024 * 1024;
+
+/// Whether `open_store` makes a new store or uses the existing one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreMode {
+    Create,
+    Attach,
+}
+
+/// Open the large-message store of a region. Every process goes through here, with the
+/// region's `admin.lock` held.
+///
+/// `Create` expects that `remove_store` ran first. The store stays when its handles are
+/// dropped, and its messages never expire.
+///
+/// TODO: move to `create_shared` / `open_shared` when sfb v4 lands. Until then `region_id`
+/// isn't stored, and only the lock and the order of creation keep region and store paired.
+pub fn open_store(
+    namespace: &str,
+    mode: StoreMode,
+    _region_id: u64,
+) -> io::Result<Arc<PinnedBlobStore>> {
+    let builder = || {
+        BlobStoreBuilder::new().with_ttl(u64::MAX) // never expire
+    };
+    if mode == StoreMode::Create {
+        let creator = builder()
+            .with_cleanup_interval(None)
+            .with_shared_mode(namespace, CHUNK_SIZE)
+            .build()
+            .map_err(|err| store_error(namespace, err))?;
+        // This sfb version deletes the store for everyone when its creator drops it. Leak the
+        // creator's handle instead, and attach like any other process. The cost is one chunk
+        // mapped until this process exits.
+        std::mem::forget(creator);
+    }
+    builder()
+        .with_shared_attach(namespace, CHUNK_SIZE)
+        .build()
+        .map_err(|err| store_error(namespace, err))
+}
+
+fn store_error(namespace: &str, err: sfb::BlobError) -> io::Error {
+    match err {
+        // sfb reports every failed system call as this, including a missing file.
+        sfb::BlobError::OutOfMemory => match shm::raw_size(&control_name(namespace)) {
+            Ok(None) => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the large-message store {namespace:?} is missing; reset the region"),
+            ),
+            _ => DmxpError::OutOfSharedMemory.into(),
+        },
+        err => io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("can't open the large-message store {namespace:?}: {err}"),
+        ),
+    }
+}
+
+/// Delete a region's store, if there is one. Processes that have it mapped keep their mapping.
+pub fn remove_store(namespace: &str) -> io::Result<()> {
+    /// Smallest valid control file of this sfb version.
+    const CONTROL_SIZE: usize = 128;
+    let control = control_name(namespace);
+    match shm::raw_size(&control)? {
+        None => Ok(()),
+        // Its creator died before sizing it. sfb would read past its end, which is fatal.
+        Some(size) if size < CONTROL_SIZE => shm::raw_unlink(&control),
+        Some(_) => sfb::backend::shared::SharedBackend::cleanup_namespace(namespace)
+            .map_err(|err| store_error(namespace, err)),
+    }
+}
+
+/// Region names never contain NUL, so neither do their namespaces.
+fn control_name(namespace: &str) -> CString {
+    CString::new(format!("/{namespace}_ctrl").replace('\0', "")).unwrap_or_default()
+}
 
 pub struct BlobStoreBuilder {
     config: Config,

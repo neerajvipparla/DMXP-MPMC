@@ -1,77 +1,22 @@
-use crate::Core::SharedMemory::SharedMemoryBackend;
-use crate::Core::sfu::BlobStoreBuilder;
-use crate::MPMC::Buffer::layout::{
-    GlobalHeader, DATA_OFFSET, LAYOUT_VERSION, MAGIC_NUMBER, MAX_CHANNELS,
-};
+//! Channels in a shared-memory region.
+//!
+//! [`SharedMemoryAllocator`] is a thin layer over [`Region`], which does the hard parts:
+//! safe startup, locking and tracking who uses what.
+
+use crate::Core::region::{ChannelHandle, Region, RegionName, Role};
+use crate::MPMC::Buffer::layout::MAX_CHANNELS;
 use crate::MPMC::Buffer::RingBuffer;
-use crossbeam_utils::CachePadded;
-use sfb::PinnedBlobStore;
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-
-/// Shared-memory namespace for the overflow arena.
-/// Maps to `/dev/shm/dmxp_ovf_ctrl` and `/dev/shm/dmxp_ovf_data_*`.
-const SFU_NAMESPACE: &str = "dmxp_ovf";
-/// Default chunk size: 32 MB (matches SharedBackend::DEFAULT_CHUNK_SIZE).
-const SFU_CHUNK_SIZE: usize = 32 * 1024 * 1024;
-
-/// Single SFU instance for the entire process.
-/// All `SharedMemoryAllocator` instances (and therefore all channels and ring
-/// buffers) in this process share the same `Arc<PinnedBlobStore>`, so that
-/// overflow `OverflowHandle`s written by a producer are resolvable by any
-/// consumer in **any** process that attaches to the same namespace.
-static PROCESS_SFU: OnceLock<Arc<PinnedBlobStore>> = OnceLock::new();
-
-/// Flag to ensure cleanup only happens once per process
-static CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
-
-/// Create (or reuse) the process-level SFU in **creator** mode.
-///
-/// The first call creates the `/dev/shm` files; subsequent calls from
-/// the same process return the same `Arc`.
-fn process_sfu_create() -> Arc<PinnedBlobStore> {
-    PROCESS_SFU
-        .get_or_init(|| {
-            // Clean up any orphaned files from previous crashes (only once per process)
-            if !CLEANUP_DONE.swap(true, Ordering::SeqCst) {
-                #[cfg(unix)]
-                if let Err(e) = sfb::backend::shared::SharedBackend::cleanup_namespace(SFU_NAMESPACE) {
-                    eprintln!("Warning: Failed to cleanup orphaned SFU files: {}", e);
-                }
-            }
-
-            BlobStoreBuilder::new()
-                .with_shared_mode(SFU_NAMESPACE, SFU_CHUNK_SIZE)
-                .build()
-                .expect("Failed to create process-level shared SFU")
-        })
-        .clone()
-}
-
-/// Create (or reuse) the process-level SFU in **attacher** mode.
-///
-/// Attaches to an existing shared region created by another process.
-/// If called first in a process (before `process_sfu_create`), the
-/// `OnceLock` ensures this initialization wins.
-fn process_sfu_attach() -> Arc<PinnedBlobStore> {
-    PROCESS_SFU
-        .get_or_init(|| {
-            BlobStoreBuilder::new()
-                .with_shared_attach(SFU_NAMESPACE, SFU_CHUNK_SIZE)
-                .build()
-                .expect("Failed to attach process-level shared SFU")
-        })
-        .clone()
-}
+use std::sync::Arc;
 
 mod debug;
 mod getters;
 
-// Use parking_lot's Mutex for better performance
-use parking_lot::Mutex;
-
-/// Represents a single channel's memory region
+/// A view of one channel.
+///
+/// A partition inside a `Producer` or `Consumer` also marks the channel as open, so that it
+/// can't be removed. One from `create_channel`, `get_channel` or `get_channels` doesn't: use
+/// those to set up and monitor channels, not to send or receive while others remove them.
 #[derive(Clone)]
 pub struct ChannelPartition {
     /// The underlying ring buffer for this channel
@@ -80,351 +25,130 @@ pub struct ChannelPartition {
     pub channel_id: u32,
     /// The capacity of the channel
     pub capacity: usize,
+    /// Keeps the channel open. Dropping the last clone closes it.
+    _handle: Option<Arc<ChannelHandle>>,
+    /// Keeps the memory behind `buffer` mapped.
+    region: Arc<Region>,
 }
 
-/// Global allocator for managing shared memory channels
+/// Access to the channels of one region.
+#[derive(Clone)]
 pub struct SharedMemoryAllocator {
-    shm: Box<dyn SharedMemoryBackend>,
-    header: *mut GlobalHeader,
-    next_channel_id: AtomicU64,
-    allocation_mutex: Mutex<()>, // For thread-safe channel creation
-    /// Shared SFB store for overflow data — ALL RingBuffer instances
-    /// created by this allocator share this same Arc.
-    sfu: Arc<PinnedBlobStore>,
+    region: Arc<Region>,
 }
 
 impl SharedMemoryAllocator {
-    // Create a new shared memory allocator with the specified total size
+    /// Open the region named by `DMXP_REGION`, or the default one, creating it if needed.
+    ///
+    /// An existing region keeps its contents and its size; `size` matters only when creating.
+    /// To start empty, call [`Region::reset`] first.
     pub fn new(size: usize) -> io::Result<Self> {
-        // Ensure the shared memory size is a multiple of the cache line size
-        let aligned_size = (size + 127) & !127; // Align to 128 bytes
-        let control_size = DATA_OFFSET;
-
-        // Ensure there's enough space after the header
-        if aligned_size < control_size {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("SharedMemoryAllocator::new(): size too small to fit header. Requested: {}, Needed: {}", aligned_size, control_size),
-            ));
-        }
-
-        // --- Create shared memory ---
-        let shm = crate::Core::SharedMemory::create_shared_memory(aligned_size, Some("dmxp_alloc"))
-            .map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!(
-                        "Failed to create shared memory:\n\
-                    ├─ Aligned size: {aligned_size}\n\
-                    ├─ Header size:  {control_size}\n\
-                    ╰─ Error: {e}"
-                    ),
-                )
-            })?;
-
-        // Get a properly aligned pointer to the header
-        let header_ptr = shm.as_ptr() as *mut GlobalHeader;
-        if (header_ptr as usize) % 128 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Shared memory not properly aligned",
-            ));
-        }
-
-        // Initialize global header
-        unsafe {
-            // The rest is zero already, because the object is new.
-            (*header_ptr).version = LAYOUT_VERSION;
-            (*header_ptr).max_channels = MAX_CHANNELS as u32;
-            (*header_ptr).data_offset = DATA_OFFSET as u64;
-            (*header_ptr).magic = MAGIC_NUMBER;
-        }
-
-        Ok(Self {
-            shm,
-            header: header_ptr,
-            next_channel_id: AtomicU64::new(0),
-            allocation_mutex: Mutex::new(()),
-            sfu: process_sfu_create(),
-        })
+        Region::open_named(&RegionName::from_env()?, Some(size)).map(Self::from_region)
     }
 
-    /// Attach to an existing shared memory allocator
-    pub fn attach(size: usize) -> io::Result<Self> {
-        // Align the size
-        let aligned_size = (size + 127) & !127;
-        let min_required_size = DATA_OFFSET;
-
-        // Attach to shared memory
-        let shm = crate::Core::SharedMemory::attach_shared_memory("dmxp_alloc", aligned_size)?;
-
-        // Get header pointer and verify alignment
-        let header = shm.as_ptr() as *mut GlobalHeader;
-        if (header as usize) % 128 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Shared memory not properly aligned",
-            ));
-        }
-
-        // Verify magic number and size
-        unsafe {
-            if (*header).magic != MAGIC_NUMBER {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Invalid magic number - shared memory not properly initialized",
-                ));
-            }
-
-            if shm.size() < min_required_size {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Shared memory too small for header",
-                ));
-            }
-        }
-
-        // Find the next available channel ID
-        let next_id = unsafe {
-            let header = &*header;
-            (0..MAX_CHANNELS)
-                .filter(|&i| header.channels[i].capacity > 0)
-                .max()
-                .map(|max| max + 1)
-                .unwrap_or(0) as u64
-        };
-
-        Ok(Self {
-            shm,
-            header,
-            next_channel_id: AtomicU64::new(next_id),
-            allocation_mutex: Mutex::new(()),
-            sfu: process_sfu_attach(),
-        })
+    /// Open the region named by `DMXP_REGION`, or the default one. Returns `NotFound` if it
+    /// doesn't exist. The size is ignored: the region's real size counts.
+    pub fn attach(_size: usize) -> io::Result<Self> {
+        Region::open_named(&RegionName::from_env()?, None).map(Self::from_region)
     }
 
-    // Create a new channel with the specified capacity
+    pub fn from_region(region: Arc<Region>) -> Self {
+        Self { region }
+    }
+
+    /// The region that these channels live in.
+    pub fn region(&self) -> &Arc<Region> {
+        &self.region
+    }
+
+    /// Create a channel. `capacity` is in slots and must be a power of two, at least 2.
+    ///
+    /// If `requested_id` is given and that channel exists, returns the existing one, whatever
+    /// its capacity.
     pub fn create_channel(
         &self,
         capacity: usize,
         requested_id: Option<u32>,
     ) -> io::Result<ChannelPartition> {
-        // Validate capacity is a power of two and non-zero
-        if capacity == 0 || (capacity & (capacity - 1)) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Capacity must be a power of two and greater than zero",
-            ));
-        }
-
-        let slot_size = RingBuffer::slot_stride();
-        let channel_size = (capacity * slot_size + 127) & !127; // Align to 128 bytes
-
-        // Get next available channel ID
-        let channel_id = if let Some(id) = requested_id {
-            if id >= MAX_CHANNELS as u32 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "Requested channel ID {} exceeds maximum {}",
-                        id, MAX_CHANNELS
-                    ),
-                ));
-            }
-            id
-        } else {
-            loop {
-                let current_id = self.next_channel_id.load(Ordering::Acquire);
-                if current_id >= MAX_CHANNELS as u64 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "Maximum number of channels reached",
-                    ));
-                }
-
-                // Try to claim this ID
-                if self
-                    .next_channel_id
-                    .compare_exchange_weak(
-                        current_id,
-                        current_id + 1,
-                        Ordering::SeqCst,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    break current_id as u32;
-                }
-            }
-        };
-
-        // Use a mutex to prevent multiple threads from allocating overlapping memory
-        let _guard = self.allocation_mutex.lock();
-
-        // Get channel entry
-        let channel = unsafe { &mut (*self.header).channels[channel_id as usize] };
-
-        // Check if channel is already in use
-        if channel.capacity != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "Channel ID already in use",
-            ));
-        }
-
-        // Calculate offset for this channel's data
-        let control_size = DATA_OFFSET;
-        let mut offset = control_size;
-
-        // Find the end of the last channel's data
-        unsafe {
-            for i in 0..MAX_CHANNELS {
-                let ch = &(*self.header).channels[i];
-                if ch.capacity != 0 {
-                    let ch_end = ch.band_offset as usize + ch.capacity as usize * slot_size;
-                    offset = offset.max(ch_end);
-                }
-            }
-        }
-
-        // Align the offset
-        offset = (offset + 127) & !127;
-
-        // Check if we have enough space
-        if offset + channel_size > self.shm.size() {
-            return Err(io::Error::new(
-                io::ErrorKind::OutOfMemory,
-                "Not enough space in shared memory",
-            ));
-        }
-
-        // Initialize channel metadata
-        channel.channel_id = channel_id;
-        channel.flags = 0;
-        channel.band_offset = offset as u64;
-        channel.capacity = capacity as u64;
-        channel.signal = std::sync::atomic::AtomicU32::new(0);
-        channel.waiters = std::sync::atomic::AtomicU32::new(0);
-        channel.tail = CachePadded::new(AtomicU64::new(0));
-        channel.head = CachePadded::new(AtomicU64::new(0));
-
-        // Initialize ring buffer view
-        let buffer_ptr = unsafe { self.shm.as_ptr().add(offset) };
-        let ring_buffer = unsafe { RingBuffer::new(channel, buffer_ptr, self.sfu.clone())};
-
-        // Initialize slots (only done by creator)
-        unsafe {
-            ring_buffer.init_slots();
-        }
-
-        // Update channel count
-        unsafe {
-            (*self.header).channel_count += 1;
-        }
-
-        Ok(ChannelPartition {
-            buffer: ring_buffer,
-            channel_id,
-            capacity,
-        })
+        let guard = self.region.lock_admin()?;
+        let channel_id = self.region.create_channel(&guard, capacity, requested_id)?;
+        self.partition(channel_id, None)?
+            .ok_or_else(|| channel_not_found(channel_id))
     }
 
-    /// Get a channel by ID
+    /// Open a channel for sending or receiving. With `create_capacity`, creates it if missing.
+    pub fn open_channel(
+        &self,
+        channel_id: u32,
+        create_capacity: Option<usize>,
+        role: Role,
+    ) -> io::Result<ChannelPartition> {
+        // One lock for both steps, so nobody can remove the channel in between.
+        let guard = self.region.lock_admin()?;
+        if let Some(capacity) = create_capacity {
+            self.region.create_channel(&guard, capacity, Some(channel_id))?;
+        }
+        let handle = self.region.open_channel(&guard, channel_id, role)?;
+        self.partition(channel_id, Some(Arc::new(handle)))?
+            .ok_or_else(|| channel_not_found(channel_id))
+    }
+
+    fn partition(
+        &self,
+        channel_id: u32,
+        handle: Option<Arc<ChannelHandle>>,
+    ) -> io::Result<Option<ChannelPartition>> {
+        let view = self.region.view_channel(channel_id)?;
+        Ok(view.map(|buffer| ChannelPartition {
+            capacity: buffer.capacity(),
+            buffer,
+            channel_id,
+            _handle: handle,
+            region: Arc::clone(&self.region),
+        }))
+    }
+
+    /// Get a channel by ID. `None` if it doesn't exist or its metadata is corrupt.
     pub fn get_channel(&self, channel_id: u32) -> Option<ChannelPartition> {
-        if channel_id >= MAX_CHANNELS as u32 {
-            return None;
-        }
-
-        let channel = unsafe { &(*self.header).channels[channel_id as usize] };
-        if channel.capacity == 0 {
-            return None; // Channel not initialized
-        }
-
-        let buffer_ptr = unsafe { self.shm.as_ptr().add(channel.band_offset as usize) };
-        let ring_buffer = unsafe { RingBuffer::new(channel, buffer_ptr, self.sfu.clone()) };
-
-        Some(ChannelPartition {
-            buffer: ring_buffer,
-            channel_id,
-            capacity: channel.capacity as usize,
-        })
+        self.partition(channel_id, None).ok().flatten()
     }
 
-    // Get the total used memory in bytes
-    pub fn used_memory(&self) -> usize {
-        let control_size = DATA_OFFSET;
-        let mut max_offset = control_size;
-
-        unsafe {
-            for i in 0..MAX_CHANNELS as usize {
-                let ch = &(*self.header).channels[i];
-                let ch_end =
-                    ch.band_offset as usize + ch.capacity as usize * RingBuffer::slot_stride();
-                max_offset = max_offset.max(ch_end);
-            }
-        }
-
-        max_offset
-    }
-
-    // Get the total available memory in bytes
-    pub fn available_memory(&self) -> usize {
-        self.shm.size().saturating_sub(self.used_memory())
-    }
-
-    // function to remove a channel
-    pub fn remove_channel(&self, channel_id: u32) -> io::Result<()> {
-        if channel_id >= MAX_CHANNELS as u32 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Channel ID out of bounds",
-            ));
-        }
-
-        let channel = unsafe { &mut (*self.header).channels[channel_id as usize] };
-        if channel.capacity == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Channel not initialized",
-            ));
-        }
-
-        // Set capacity to 0 to mark the channel as free
-        channel.capacity = 0;
-
-        // Decrement channel count to keep it accurate
-        unsafe {
-            if (*self.header).channel_count > 0 {
-                (*self.header).channel_count -= 1;
-            }
-        }
-
-        Ok(())
-    }
-
+    /// Every channel, in order of ID.
     pub fn get_channels(&self) -> Vec<ChannelPartition> {
-        let mut channels = Vec::new();
-        unsafe {
-            for i in 0..MAX_CHANNELS as usize {
-                let ch = &(*self.header).channels[i];
-                if ch.capacity != 0 {
-                    let buffer_ptr = self.shm.as_ptr().add(ch.band_offset as usize);
-                    let ring_buffer = RingBuffer::new(ch, buffer_ptr, self.sfu.clone());
-                    channels.push(ChannelPartition {
-                        buffer: ring_buffer,
-                        channel_id: ch.channel_id,
-                        capacity: ch.capacity as usize,
-                    });
-                }
-            }
-        }
-        channels
+        (0..MAX_CHANNELS as u32)
+            .filter_map(|channel_id| self.get_channel(channel_id))
+            .collect()
     }
 
-    // Get the number of active channels
-    pub fn channel_count(&self) -> u32 {
-        unsafe { (*self.header).channel_count }
+    /// Remove a channel and the messages in it. Returns `DmxpError::Busy` if a producer or
+    /// consumer in any process that may be alive has it open.
+    pub fn remove_channel(&self, channel_id: u32) -> io::Result<()> {
+        let guard = self.region.lock_admin()?;
+        self.region.remove_channel(&guard, channel_id)
     }
+
+    /// Bytes in use, including the tables and any gaps left by removed channels. If a
+    /// channel's metadata is corrupt, nothing more can be allocated, so it's the whole region.
+    pub fn used_memory(&self) -> usize {
+        self.region.used().unwrap_or(self.region.size())
+    }
+
+    /// Bytes left for new channels.
+    pub fn available_memory(&self) -> usize {
+        self.region.size().saturating_sub(self.used_memory())
+    }
+
+    /// Number of channels that exist.
+    pub fn channel_count(&self) -> u32 {
+        self.region.channel_count() as u32
+    }
+}
+
+fn channel_not_found(channel_id: u32) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("Channel {channel_id} not found"),
+    )
 }
 
 impl ChannelPartition {
@@ -437,8 +161,9 @@ impl ChannelPartition {
     pub fn buffer(&self) -> &RingBuffer {
         &self.buffer
     }
-}
 
-// Implement Send + Sync since we manage synchronization internally
-unsafe impl Send for SharedMemoryAllocator {}
-unsafe impl Sync for SharedMemoryAllocator {}
+    /// The region that the channel lives in.
+    pub fn region(&self) -> &Arc<Region> {
+        &self.region
+    }
+}
