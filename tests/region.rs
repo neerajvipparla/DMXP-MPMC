@@ -460,6 +460,26 @@ fn remove_channel_is_busy_while_this_process_has_it_open() {
 
 #[test]
 #[serial]
+fn channel_mutations_reject_another_regions_guard() {
+    let a = TestRegion::new("guarda");
+    let b = TestRegion::new("guardb");
+    let (a, b) = (open(&a), open(&b));
+    b.create_channel(16, Some(0)).unwrap();
+    let mut wrong = a.region().lock_admin().unwrap();
+    let target = b.region();
+    for error in [
+        target.create_channel(&mut wrong, 16, None).unwrap_err(),
+        target.open_channel(&mut wrong, 0, Role::Consumer).err().unwrap(),
+        target.remove_channel(&mut wrong, 0).unwrap_err(),
+    ] {
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
+    assert_eq!(b.channel_count(), 1);
+    b.remove_channel(0).unwrap();
+}
+
+#[test]
+#[serial]
 fn detached_rings_keep_the_mapping_and_channel_open() {
     let region = TestRegion::new("rings");
     open(&region).create_channel(16, Some(0)).unwrap();

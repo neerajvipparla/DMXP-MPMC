@@ -299,10 +299,11 @@ impl RegionCore {
 
     fn lock_admin_for(&self, timeout: Duration) -> io::Result<AdminGuard> {
         self.check_usable()?;
-        let guard = self.dir.lock_admin(timeout)?;
+        let mut guard = self.dir.lock_admin(timeout)?;
         self.check_usable()?; // It may have been reset while we waited.
         check_admin_lock(&self.map, &guard, &self.name)?;
         self.map.repair_channels(&guard);
+        guard.region = Some((self.fork, self.local_id));
         Ok(guard)
     }
 

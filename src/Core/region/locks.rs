@@ -152,7 +152,7 @@ impl LockDir {
         loop {
             // Reopening each time also picks up a file that was replaced while we waited.
             if let Some(file) = LockFile::acquire(&path).map_err(|e| with_path(e, "can't lock", &path))? {
-                let guard = AdminGuard { file };
+                let guard = AdminGuard { file, region: None };
                 guard.write_pid();
                 return Ok(guard);
             }
@@ -185,6 +185,9 @@ fn with_path(err: io::Error, what: &str, path: &Path) -> io::Error {
 #[derive(Debug)]
 pub struct AdminGuard {
     file: LockFile,
+    // Startup takes the filesystem lock before a RegionCore exists. Only a
+    // verified RegionCore can bind that lock to a public mutation capability.
+    pub(super) region: Option<(super::ForkGeneration, u64)>,
 }
 
 impl AdminGuard {

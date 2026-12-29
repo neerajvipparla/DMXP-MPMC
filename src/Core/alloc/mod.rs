@@ -66,9 +66,9 @@ impl SharedMemoryAllocator {
         capacity: usize,
         requested_id: Option<u32>,
     ) -> io::Result<ChannelPartition> {
-        let guard = self.region.lock_admin()?;
-        let channel_id = self.region.create_channel(&guard, capacity, requested_id)?;
-        self.partition(&guard, channel_id, Role::Consumer)?
+        let mut guard = self.region.lock_admin()?;
+        let channel_id = self.region.create_channel(&mut guard, capacity, requested_id)?;
+        self.partition(&mut guard, channel_id, Role::Consumer)?
             .ok_or_else(|| channel_not_found(channel_id))
     }
 
@@ -80,17 +80,17 @@ impl SharedMemoryAllocator {
         role: Role,
     ) -> io::Result<ChannelPartition> {
         // One lock for both steps, so nobody can remove the channel in between.
-        let guard = self.region.lock_admin()?;
+        let mut guard = self.region.lock_admin()?;
         if let Some(capacity) = create_capacity {
-            self.region.create_channel(&guard, capacity, Some(channel_id))?;
+            self.region.create_channel(&mut guard, capacity, Some(channel_id))?;
         }
-        self.partition(&guard, channel_id, role)?
+        self.partition(&mut guard, channel_id, role)?
             .ok_or_else(|| channel_not_found(channel_id))
     }
 
     fn partition(
         &self,
-        guard: &AdminGuard,
+        guard: &mut AdminGuard,
         channel_id: u32,
         role: Role,
     ) -> io::Result<Option<ChannelPartition>> {
@@ -105,25 +105,25 @@ impl SharedMemoryAllocator {
 
     /// Get a channel by ID. `None` if it doesn't exist or its metadata is corrupt.
     pub fn get_channel(&self, channel_id: u32) -> Option<ChannelPartition> {
-        let guard = self.region.lock_admin().ok()?;
-        self.partition(&guard, channel_id, Role::Consumer).ok().flatten()
+        let mut guard = self.region.lock_admin().ok()?;
+        self.partition(&mut guard, channel_id, Role::Consumer).ok().flatten()
     }
 
     /// Every channel, in order of ID.
     pub fn get_channels(&self) -> Vec<ChannelPartition> {
-        let Ok(guard) = self.region.lock_admin() else {
+        let Ok(mut guard) = self.region.lock_admin() else {
             return Vec::new();
         };
         (0..MAX_CHANNELS as u32)
-            .filter_map(|id| self.partition(&guard, id, Role::Consumer).ok().flatten())
+            .filter_map(|id| self.partition(&mut guard, id, Role::Consumer).ok().flatten())
             .collect()
     }
 
     /// Remove a channel and the messages in it. Returns `DmxpError::Busy` if a producer or
     /// consumer in any process that may be alive has it open.
     pub fn remove_channel(&self, channel_id: u32) -> io::Result<()> {
-        let guard = self.region.lock_admin()?;
-        self.region.remove_channel(&guard, channel_id)
+        let mut guard = self.region.lock_admin()?;
+        self.region.remove_channel(&mut guard, channel_id)
     }
 
     /// Bytes in use, including the tables and any gaps left by removed channels. If a

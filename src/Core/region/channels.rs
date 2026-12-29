@@ -186,16 +186,29 @@ impl Mapping {
 }
 
 impl RegionCore {
+    fn check_guard(&self, guard: &AdminGuard) -> io::Result<()> {
+        self.check_usable()?;
+        let Some((fork, id)) = guard.region else {
+            return Err(invalid("unbound admin guard"));
+        };
+        fork.check()?;
+        if id != self.local_id {
+            return Err(invalid("admin guard belongs to another region"));
+        }
+        Ok(())
+    }
+
     /// Make sure that a channel exists, and return its ID.
     ///
     /// With `requested` set to a channel that exists, returns that one, whatever its capacity.
     /// Without it, always creates a new channel.
     pub fn create_channel(
         &self,
-        _guard: &AdminGuard,
+        guard: &mut AdminGuard,
         capacity: usize,
         requested: Option<u32>,
     ) -> io::Result<u32> {
+        self.check_guard(guard)?;
         let channel = match requested {
             Some(id) if id as usize >= MAX_CHANNELS => {
                 return Err(invalid(format!(
@@ -218,7 +231,8 @@ impl RegionCore {
     ///
     /// Returns `DmxpError::Busy` if any handle in this process, or any other process that
     /// may be alive, has it open.
-    pub fn remove_channel(&self, guard: &AdminGuard, channel: u32) -> io::Result<()> {
+    pub fn remove_channel(&self, guard: &mut AdminGuard, channel: u32) -> io::Result<()> {
+        self.check_guard(guard)?;
         let index = channel as usize;
         if index >= MAX_CHANNELS || !is_active(&self.map, index) {
             return Err(invalid(format!("channel {channel} doesn't exist")));
@@ -250,16 +264,17 @@ impl RegionCore {
 impl Region {
     /// Open a ring, keeping its channel registered as a consumer until the last clone drops.
     pub fn view_channel(self: &Arc<Self>, channel: u32) -> io::Result<Option<RingBuffer>> {
-        let guard = self.lock_admin()?;
-        self.ring(&guard, channel, Role::Consumer)
+        let mut guard = self.lock_admin()?;
+        self.ring(&mut guard, channel, Role::Consumer)
     }
 
     pub(crate) fn ring(
         self: &Arc<Self>,
-        guard: &AdminGuard,
+        guard: &mut AdminGuard,
         channel: u32,
         role: Role,
     ) -> io::Result<Option<RingBuffer>> {
+        self.check_guard(guard)?;
         let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(channel as usize)? else {
             return Ok(None);
         };
@@ -275,10 +290,11 @@ impl Region {
     /// Mark an existing channel as open by this process.
     pub fn open_channel(
         self: &Arc<Self>,
-        _guard: &AdminGuard,
+        guard: &mut AdminGuard,
         channel: u32,
         role: Role,
     ) -> io::Result<ChannelHandle> {
+        self.check_guard(guard)?;
         let index = channel as usize;
         if index >= MAX_CHANNELS || !is_active(&self.map, index) {
             return Err(io::Error::new(
