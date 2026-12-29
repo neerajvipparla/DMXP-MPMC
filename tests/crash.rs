@@ -12,7 +12,7 @@ use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// Not a test: the entry point of child processes.
@@ -118,6 +118,27 @@ fn until<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
         assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
         std::thread::sleep(Duration::from_micros(200));
     }
+}
+
+type Received = (io::Result<Vec<u8>>, Instant);
+
+/// Start a blocking receive. If it never ends, `finish` fails instead of hanging the test.
+fn receive_blocking(consumer: &Consumer) -> mpsc::Receiver<Received> {
+    let (consumer, (tx, rx)) = (consumer.clone(), mpsc::channel());
+    std::thread::spawn(move || {
+        let result = consumer.receive_blocking();
+        drop(consumer); // So that the region is closed when the test goes on.
+        let _ = tx.send((result, Instant::now()));
+    });
+    rx
+}
+
+fn finish(blocked: mpsc::Receiver<Received>) -> Received {
+    blocked.recv_timeout(PATIENCE).expect("the receiver is still blocked")
+}
+
+fn is_blocked(blocked: &mpsc::Receiver<Received>) -> bool {
+    blocked.try_recv().is_err()
 }
 
 fn is_disconnected<T: std::fmt::Debug>(result: io::Result<T>) -> bool {
@@ -242,21 +263,16 @@ fn a_blocked_receiver_gets_past_a_dead_senders_slot() {
     let mut child = setup.child("stop:send.claimed");
     child.send("send 7 10");
     until("the claim", || (setup.entry().tail.load(SeqCst) == 1).then_some(()));
-    std::thread::scope(|scope| {
-        let blocked = scope.spawn(|| {
-            let message = setup.consumer.receive_blocking().unwrap();
-            (message, Instant::now())
-        });
-        setup.send(2, 10);
-        std::thread::sleep(Duration::from_millis(150));
-        assert!(!blocked.is_finished(), "nobody may overtake a live sender");
-        child.kill();
-        let killed = Instant::now();
-        let (message, received) = blocked.join().unwrap();
-        assert_eq!(message, vec![2; 10]);
-        println!("unblocked {:?} after the kill", received - killed);
-        assert!(received - killed < Duration::from_secs(2));
-    });
+    let blocked = receive_blocking(&setup.consumer);
+    setup.send(2, 10);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(is_blocked(&blocked), "nobody may overtake a live sender");
+    child.kill();
+    let killed = Instant::now();
+    let (message, received) = finish(blocked);
+    assert_eq!(message.unwrap(), vec![2; 10]);
+    println!("unblocked {:?} after the kill", received - killed);
+    assert!(received - killed < Duration::from_secs(2));
     // A peek gets past it as well, and doesn't take the message.
     let mut child = setup.child("send.claimed");
     child.send("send 7 10");
@@ -653,6 +669,27 @@ fn a_consumer_killed_asleep_is_not_counted_for_ever() {
     setup.check_healthy("asleep");
 }
 
+/// Taking a live sleeper off the count would cost it its next wakeup.
+#[test]
+#[serial]
+fn live_sleepers_stay_counted() {
+    let setup = Setup::new("sleepers");
+    let mut sleeper = setup.child("");
+    sleeper.send("receive_blocking");
+    until("a sleeper", || (setup.entry().waiters.load(SeqCst) == 1).then_some(()));
+    let counted = (0..500)
+        .filter(|_| {
+            setup.mine.recover().unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+            setup.entry().waiters.load(SeqCst) == 1
+        })
+        .count();
+    // It looks around every 100 ms, and isn't counted while it does.
+    assert!(counted > 450, "counted only {counted} times out of 500");
+    setup.send(5, 10);
+    assert_eq!(sleeper.answer(), "5 10");
+}
+
 #[cfg(debug_assertions)]
 #[test]
 #[serial]
@@ -692,19 +729,16 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
     closed.ok("close");
     assert!(mine.has_producer(0), "a paused producer is alive");
 
-    std::thread::scope(|scope| {
-        let blocked = scope.spawn(|| {
-            // What a dead producer sent still arrives.
-            assert_eq!(consumer.receive_blocking().unwrap(), vec![1; 10]);
-            consumer.receive_blocking()
-        });
-        std::thread::sleep(grace * 3);
-        assert!(!blocked.is_finished(), "one producer is only paused");
-        paused.kill();
-        let start = Instant::now();
-        assert!(is_disconnected(blocked.join().unwrap()));
-        assert!(start.elapsed() >= grace, "not before the grace period is over");
-    });
+    // What a dead producer sent still arrives.
+    assert_eq!(finish(receive_blocking(&consumer)).0.unwrap(), vec![1; 10]);
+    let blocked = receive_blocking(&consumer);
+    std::thread::sleep(grace * 3);
+    assert!(is_blocked(&blocked), "one producer is only paused");
+    paused.kill();
+    let killed = Instant::now();
+    let (result, ended) = finish(blocked);
+    assert!(is_disconnected(result));
+    assert!(ended - killed >= grace, "not before the grace period is over");
     assert!(!mine.has_producer(0));
     assert!(is_disconnected(consumer.peek_blocking()));
 
@@ -713,15 +747,30 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
     assert_eq!(consumer.receive_timeout(grace * 2).unwrap(), None);
 
     // The handle works again as soon as there is a producer. `None` waits for it for ever.
-    std::thread::scope(|scope| {
-        let blocked = scope.spawn(|| patient.receive_blocking());
-        std::thread::sleep(grace * 2);
-        assert!(!blocked.is_finished());
-        builder(&region).build_producer().unwrap().send([5]).unwrap();
-        assert_eq!(blocked.join().unwrap().unwrap(), vec![5]);
-    });
+    let blocked = receive_blocking(&patient);
+    std::thread::sleep(grace * 2);
+    assert!(is_blocked(&blocked));
+    builder(&region).build_producer().unwrap().send([5]).unwrap();
+    assert_eq!(finish(blocked).0.unwrap(), vec![5]);
     builder(&region).build_producer().unwrap().send([6]).unwrap();
-    assert_eq!(consumer.receive_blocking().unwrap(), vec![6]);
+    assert_eq!(finish(receive_blocking(&consumer)).0.unwrap(), vec![6]);
+}
+
+/// The process table still lists the dead producer: nobody has recovered it yet.
+#[test]
+#[serial]
+fn a_dead_producer_counts_as_gone_before_it_is_recovered() {
+    let setup = Setup::new("goneearly");
+    let _no_sweeps = NoSweeps::new(&setup);
+    let mut child = TestChild::with_region(&setup.region, MB);
+    child.ok("producer 0 4");
+    let Setup { producer, mine, region, .. } = setup;
+    drop(producer);
+    let grace = Duration::from_millis(200);
+    let consumer = builder(&region).with_disconnect_after(Some(grace)).build_consumer().unwrap();
+    child.kill();
+    assert!(is_disconnected(finish(receive_blocking(&consumer)).0));
+    assert_eq!(mine.processes().len(), 2, "the test needs it to be still listed");
 }
 
 // ── Counting ─────────────────────────────────────────────────────────────────
