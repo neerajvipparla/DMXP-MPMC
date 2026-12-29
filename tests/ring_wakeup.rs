@@ -9,8 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Sleeps are capped at 100 ms, so a wait that only ends through the cap averages
-/// about 50 ms. A median below this can only come from real wakes.
-const PROMPT: Duration = Duration::from_millis(10);
+/// about 50 ms. A median below this can only come from real wakes. Shared CI Macs have
+/// needed 10 ms.
+const PROMPT: Duration = Duration::from_millis(20);
 
 fn now_ns() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64

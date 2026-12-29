@@ -461,13 +461,14 @@ const LIBRARY: &str = if cfg!(target_os = "macos") {
     "libdmxp_mpmc.so"
 };
 
-/// Where the built cdylib is. Cargo versions differ: it may be next to the test
-/// binary or one level up, so take the newest.
+/// Where the built cdylib is. Cargo versions differ: it may be next to the test binary
+/// (`debug/deps`) or up to four levels above it (`debug/build/<package>/<hash>/out`),
+/// so take the newest.
 fn library_dir() -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap();
     exe.ancestors()
         .skip(1)
-        .take(2)
+        .take(5)
         .filter_map(|dir| {
             let modified = dir.join(LIBRARY).metadata().ok()?.modified().ok()?;
             Some((modified, dir.to_owned()))
