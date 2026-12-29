@@ -2,7 +2,11 @@ use crate::Core::alloc::SharedMemoryAllocator;
 use crate::MPMC::ChannelBuilder;
 use crate::MPMC::Consumer;
 use crate::MPMC::Producer;
+use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Error codes
 const DMXP_SUCCESS: i32 = 0;
@@ -21,6 +25,90 @@ pub struct ProducerHandle {
 /// Handle to a consumer instance (opaque pointer)
 pub struct ConsumerHandle {
     inner: Consumer,
+    /// Messages taken off the queue that the caller has not received yet,
+    /// because their buffer was too small. Oldest first.
+    pending: Mutex<VecDeque<Message>>,
+    /// `pending.len()`, so the normal receive path takes no lock.
+    pending_len: AtomicUsize,
+}
+
+type Message = (MessageMeta, Vec<u8>);
+
+/// The caller's output parameters, already checked: `len` is not null.
+struct Out {
+    buf: *mut u8,
+    len: *mut usize,
+    meta: *mut FFIMessageMeta,
+}
+
+impl Out {
+    /// Copy a message out. Returns false, having written only the needed size,
+    /// if it doesn't fit. A null `buf` holds nothing but an empty message.
+    ///
+    /// # Safety
+    /// `len` must be valid; `buf` must be null or hold `*len` bytes; `meta` must be
+    /// null or valid for writes.
+    unsafe fn write(&self, (meta, data): &Message) -> bool {
+        // SAFETY: guaranteed by the caller of this function.
+        unsafe {
+            let fits = if self.buf.is_null() {
+                data.is_empty()
+            } else {
+                data.len() <= *self.len
+            };
+            *self.len = data.len();
+            if !fits {
+                return false;
+            }
+            if !data.is_empty() {
+                ptr::copy_nonoverlapping(data.as_ptr(), self.buf, data.len());
+            }
+            if !self.meta.is_null() {
+                ptr::write(self.meta, FFIMessageMeta::from(meta));
+            }
+        }
+        true
+    }
+}
+
+impl ConsumerHandle {
+    /// Deliver the oldest pending message, if there is one. It stays pending
+    /// when it doesn't fit, or when `keep` is set (peek).
+    ///
+    /// # Safety
+    /// As [`Out::write`].
+    unsafe fn take_pending(&self, out: &Out, keep: bool) -> Option<i32> {
+        // Acquire pairs with the Release in `stash`.
+        if self.pending_len.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let mut pending = self.pending.lock();
+        let message = pending.front()?;
+        // SAFETY: guaranteed by the caller of this function.
+        if !unsafe { out.write(message) } {
+            return Some(DMXP_ERROR_INVALID_ARG);
+        }
+        if !keep {
+            pending.pop_front();
+            self.pending_len.store(pending.len(), Ordering::Release);
+        }
+        Some(DMXP_SUCCESS)
+    }
+
+    /// Deliver a message just taken off the queue, keeping it if it doesn't fit.
+    ///
+    /// # Safety
+    /// As [`Out::write`].
+    unsafe fn deliver(&self, out: &Out, message: Message) -> i32 {
+        // SAFETY: guaranteed by the caller of this function.
+        if unsafe { out.write(&message) } {
+            return DMXP_SUCCESS;
+        }
+        let mut pending = self.pending.lock();
+        pending.push_back(message);
+        self.pending_len.store(pending.len(), Ordering::Release);
+        DMXP_ERROR_INVALID_ARG
+    }
 }
 
 /// Structure to return metadata to FFI caller
@@ -35,6 +123,21 @@ pub struct FFIMessageMeta {
     pub sender_runtime: u16,
     pub flags: u16,
     pub payload_len: u32,
+}
+
+impl From<&MessageMeta> for FFIMessageMeta {
+    fn from(meta: &MessageMeta) -> Self {
+        Self {
+            message_id: meta.message_id,
+            timestamp_ns: meta.timestamp_ns,
+            channel_id: meta.channel_id,
+            message_type: meta.message_type,
+            sender_pid: meta.sender_pid,
+            sender_runtime: meta.sender_runtime,
+            flags: meta.flags,
+            payload_len: meta.payload_len,
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -196,7 +299,11 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
         .build_consumer()
     {
         Ok(consumer) => {
-            let handle = Box::new(ConsumerHandle { inner: consumer });
+            let handle = Box::new(ConsumerHandle {
+                inner: consumer,
+                pending: Mutex::new(VecDeque::new()),
+                pending_len: AtomicUsize::new(0),
+            });
             Box::into_raw(handle)
         }
         Err(e) => {
@@ -214,6 +321,9 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
 ///     -  0: Non-blocking (return immediately)
 ///     - >0: Wait for X milliseconds
 /// * `out_meta` - Pointer to `FFIMessageMeta` struct to fill.
+///
+/// If the message doesn't fit, returns `DMXP_ERROR_INVALID_ARG` with its size in
+/// `*out_len`; the next receive on this handle gets it.
 #[no_mangle]
 pub extern "C" fn dmxp_consumer_receive_ext(
     handle: *mut ConsumerHandle,
@@ -226,19 +336,27 @@ pub extern "C" fn dmxp_consumer_receive_ext(
         return DMXP_ERROR_NULL_POINTER;
     }
 
-    let consumer = unsafe { &(*handle).inner };
-    let max_len = unsafe { *out_len };
+    let handle = unsafe { &*handle };
+    let out = Out {
+        buf: out_buf,
+        len: out_len,
+        meta: out_meta,
+    };
+    if let Some(code) = unsafe { handle.take_pending(&out, false) } {
+        return code;
+    }
+    let consumer = &handle.inner;
 
-    let result = if timeout_ms < 0 {
+    let message = if timeout_ms < 0 {
         // Blocking
         match consumer.receive_blocking_with_meta() {
-            Ok(res) => Some(res),
+            Ok(res) => res,
             Err(_) => return DMXP_ERROR_INTERNAL,
         }
     } else if timeout_ms == 0 {
         // Non-blocking
         match consumer.receive_with_meta() {
-            Ok(Some(res)) => Some(res),
+            Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_EMPTY,
             Err(_) => return DMXP_ERROR_INTERNAL,
         }
@@ -247,39 +365,13 @@ pub extern "C" fn dmxp_consumer_receive_ext(
         match consumer
             .receive_timeout_with_meta(std::time::Duration::from_millis(timeout_ms as u64))
         {
-            Ok(Some(res)) => Some(res),
+            Ok(Some(res)) => res,
             Ok(None) => return DMXP_ERROR_TIMEOUT,
             Err(_) => return DMXP_ERROR_INTERNAL,
         }
     };
 
-    if let Some((meta, data)) = result {
-        if data.len() > max_len {
-            unsafe { *out_len = data.len() };
-            return DMXP_ERROR_INVALID_ARG;
-        }
-
-        unsafe {
-            if !out_buf.is_null() {
-                ptr::copy_nonoverlapping(data.as_ptr(), out_buf, data.len());
-            }
-            *out_len = data.len();
-
-            if !out_meta.is_null() {
-                (*out_meta).message_id = meta.message_id;
-                (*out_meta).timestamp_ns = meta.timestamp_ns;
-                (*out_meta).channel_id = meta.channel_id;
-                (*out_meta).message_type = meta.message_type;
-                (*out_meta).sender_pid = meta.sender_pid;
-                (*out_meta).sender_runtime = meta.sender_runtime;
-                (*out_meta).flags = meta.flags;
-                (*out_meta).payload_len = meta.payload_len;
-            }
-        }
-        DMXP_SUCCESS
-    } else {
-        DMXP_ERROR_INTERNAL
-    }
+    unsafe { handle.deliver(&out, message) }
 }
 
 /// Same as above but strictly for backwards compatibility/simplicity
@@ -303,46 +395,12 @@ pub extern "C" fn dmxp_consumer_peek(
     out_len: *mut usize,
     out_meta: *mut FFIMessageMeta,
 ) -> i32 {
-    if handle.is_null() || out_len.is_null() {
-        return DMXP_ERROR_NULL_POINTER;
-    }
-
-    let consumer = unsafe { &(*handle).inner };
-    let max_len = unsafe { *out_len };
-
-    match consumer.peek() {
-        Ok(Some((meta, data))) => {
-            if data.len() > max_len {
-                unsafe { *out_len = data.len() };
-                return DMXP_ERROR_INVALID_ARG;
-            }
-
-            unsafe {
-                if !out_buf.is_null() {
-                    ptr::copy_nonoverlapping(data.as_ptr(), out_buf, data.len());
-                }
-                *out_len = data.len();
-
-                if !out_meta.is_null() {
-                    (*out_meta).message_id = meta.message_id;
-                    (*out_meta).timestamp_ns = meta.timestamp_ns;
-                    (*out_meta).channel_id = meta.channel_id;
-                    (*out_meta).message_type = meta.message_type;
-                    (*out_meta).sender_pid = meta.sender_pid;
-                    (*out_meta).sender_runtime = meta.sender_runtime;
-                    (*out_meta).flags = meta.flags;
-                    (*out_meta).payload_len = meta.payload_len;
-                }
-            }
-            DMXP_SUCCESS
-        }
-        Ok(None) => DMXP_ERROR_EMPTY,
-        Err(_) => DMXP_ERROR_INTERNAL,
-    }
+    dmxp_consumer_peek_timeout(handle, 0, out_buf, out_len, out_meta)
 }
 
 /// Peek at a message with timeout without consuming it.
 /// Returns a copy of the message data, but leaves the message in the queue.
+/// A negative timeout blocks.
 #[no_mangle]
 pub extern "C" fn dmxp_consumer_peek_timeout(
     handle: *mut ConsumerHandle,
@@ -355,60 +413,34 @@ pub extern "C" fn dmxp_consumer_peek_timeout(
         return DMXP_ERROR_NULL_POINTER;
     }
 
-    let consumer = unsafe { &(*handle).inner };
-    let max_len = unsafe { *out_len };
+    let handle = unsafe { &*handle };
+    let out = Out {
+        buf: out_buf,
+        len: out_len,
+        meta: out_meta,
+    };
+    if let Some(code) = unsafe { handle.take_pending(&out, true) } {
+        return code;
+    }
+    let consumer = &handle.inner;
 
-    let result = if timeout_ms < 0 {
-        // Blocking
-        match consumer.peek() {
-            Ok(Some(res)) => Some(res),
-            Ok(None) => return DMXP_ERROR_EMPTY,
-            Err(_) => return DMXP_ERROR_INTERNAL,
-        }
-    } else if timeout_ms == 0 {
-        // Non-blocking
-        match consumer.peek() {
-            Ok(Some(res)) => Some(res),
-            Ok(None) => return DMXP_ERROR_EMPTY,
-            Err(_) => return DMXP_ERROR_INTERNAL,
-        }
+    let result = if timeout_ms <= 0 {
+        consumer.peek()
     } else {
-        // Timeout
-        match consumer
-            .peek_timeout(std::time::Duration::from_millis(timeout_ms as u64))
-        {
-            Ok(Some(res)) => Some(res),
-            Ok(None) => return DMXP_ERROR_TIMEOUT,
-            Err(_) => return DMXP_ERROR_INTERNAL,
-        }
+        consumer.peek_timeout(std::time::Duration::from_millis(timeout_ms as u64))
     };
 
-    if let Some((meta, data)) = result {
-        if data.len() > max_len {
-            unsafe { *out_len = data.len() };
-            return DMXP_ERROR_INVALID_ARG;
-        }
-
-        unsafe {
-            if !out_buf.is_null() {
-                ptr::copy_nonoverlapping(data.as_ptr(), out_buf, data.len());
-            }
-            *out_len = data.len();
-
-            if !out_meta.is_null() {
-                (*out_meta).message_id = meta.message_id;
-                (*out_meta).timestamp_ns = meta.timestamp_ns;
-                (*out_meta).channel_id = meta.channel_id;
-                (*out_meta).message_type = meta.message_type;
-                (*out_meta).sender_pid = meta.sender_pid;
-                (*out_meta).sender_runtime = meta.sender_runtime;
-                (*out_meta).flags = meta.flags;
-                (*out_meta).payload_len = meta.payload_len;
+    match result {
+        Ok(Some(message)) => {
+            if unsafe { out.write(&message) } {
+                DMXP_SUCCESS
+            } else {
+                DMXP_ERROR_INVALID_ARG
             }
         }
-        DMXP_SUCCESS
-    } else {
-        DMXP_ERROR_INTERNAL
+        Ok(None) if timeout_ms > 0 => DMXP_ERROR_TIMEOUT,
+        Ok(None) => DMXP_ERROR_EMPTY,
+        Err(_) => DMXP_ERROR_INTERNAL,
     }
 }
 
