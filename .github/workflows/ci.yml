@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+
+      - name: Build
+        run: cargo build --workspace --all-targets
+
+      # Cargo runs the test binaries one after another; the tests share
+      # machine-wide shared-memory names, so each binary is single-threaded too.
+      - name: Test
+        run: cargo test -- --test-threads=1
+
+      # Not blocking yet: the existing code has warnings.
+      - name: Clippy
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets
+
+      # Docker gives a small /dev/shm: creating a larger region must return an
+      # error rather than crash with SIGBUS.
+      - name: Test with a small /dev/shm
+        if: runner.os == 'Linux'
+        run: >
+          docker run --rm --shm-size=16m
+          -v "$GITHUB_WORKSPACE:/work" -w /work/DMXP-MPMC
+          -e CARGO_TARGET_DIR=/tmp/target
+          rust:1
+          cargo test --test shared_memory full_dev_shm -- --ignored --test-threads=1
