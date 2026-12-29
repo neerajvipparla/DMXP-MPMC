@@ -81,6 +81,49 @@ pub fn attach_shared_memory(_name: &str, _size: usize) -> io::Result<Box<dyn Sha
     ))
 }
 
+/// Creates a named region only if none exists; never truncates one.
+///
+/// Fails with `AlreadyExists` if the name is taken, and with `InvalidInput` if
+/// `name` is empty or contains `/` or NUL.
+pub fn create_shared_memory_exclusive(
+    size: usize,
+    name: &str,
+) -> io::Result<Box<dyn SharedMemoryBackend>> {
+    check_name(name)?;
+    #[cfg(target_os = "linux")]
+    return Ok(Box::new(linux::create_exclusive(size, name)?));
+    #[cfg(target_os = "macos")]
+    return Ok(Box::new(macos::create_exclusive(size, name)?));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = size;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Removes a region's name. Processes that have it mapped keep their mapping.
+///
+/// Fails with `NotFound` if there is no such region.
+pub fn unlink_shared_memory(name: &str) -> io::Result<()> {
+    check_name(name)?;
+    #[cfg(target_os = "linux")]
+    return linux::unlink(name);
+    #[cfg(target_os = "macos")]
+    return macos::unlink_named(name);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+fn check_name(name: &str) -> io::Result<()> {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid shared memory name: {name:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// A read/write shared mapping of a whole object, plus the descriptor behind it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug)]
@@ -193,6 +236,24 @@ mod linux {
         size_and_map(file, size)
     }
 
+    pub(super) fn create_exclusive(size: usize, name: &str) -> io::Result<Mapping> {
+        let path = format!("/dev/shm/{}", name);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        // This call made the file, so it may remove it again.
+        size_and_map(file, size).inspect_err(|_| {
+            let _ = std::fs::remove_file(&path);
+        })
+    }
+
+    pub(super) fn unlink(name: &str) -> io::Result<()> {
+        std::fs::remove_file(format!("/dev/shm/{}", name))
+    }
+
     fn size_and_map(file: File, size: usize) -> io::Result<Mapping> {
         file.set_len(size as u64)?;
         Mapping::new(file.into(), size)
@@ -281,6 +342,15 @@ mod macos {
             other => other?,
         };
         size_and_map(file, &name, size)
+    }
+
+    pub(super) fn create_exclusive(size: usize, name: &str) -> io::Result<Mapping> {
+        let name = object_name(name)?;
+        size_and_map(open(&name, CREATE_NEW)?, &name, size)
+    }
+
+    pub(super) fn unlink_named(name: &str) -> io::Result<()> {
+        unlink(&object_name(name)?)
     }
 
     /// macOS has no memfd: create a uniquely named object and unlink it at once.

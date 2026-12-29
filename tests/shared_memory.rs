@@ -214,3 +214,72 @@ mod macos_tests {
         assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod exclusive_and_unlink {
+    use dmxp_mpmc::Core::SharedMemory::{
+        attach_shared_memory, create_shared_memory_exclusive, unlink_shared_memory,
+    };
+    use std::io::ErrorKind;
+
+    /// A per-test region name, unlinked on drop even if the test fails.
+    struct Name(String);
+
+    impl Name {
+        fn new(tag: &str) -> Self {
+            Name(format!("x{}_{}", std::process::id(), tag))
+        }
+    }
+
+    impl Drop for Name {
+        fn drop(&mut self) {
+            let _ = unlink_shared_memory(&self.0);
+        }
+    }
+
+    #[test]
+    fn exclusive_create_never_truncates_an_existing_region() {
+        let name = Name::new("excl");
+        let first = create_shared_memory_exclusive(4096, &name.0).unwrap();
+        // SAFETY: the mapping is 4096 bytes.
+        unsafe { first.as_ptr().write_volatile(0x5A) };
+
+        let err = create_shared_memory_exclusive(1, &name.0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+
+        let other = attach_shared_memory(&name.0, 4096).unwrap();
+        // SAFETY: both mappings are at least 4096 bytes.
+        unsafe {
+            assert_eq!(first.as_ptr().read_volatile(), 0x5A);
+            assert_eq!(other.as_ptr().read_volatile(), 0x5A);
+        }
+    }
+
+    #[test]
+    fn unlink_removes_the_name_but_keeps_existing_mappings() {
+        let name = Name::new("unlink");
+        let shm = create_shared_memory_exclusive(4096, &name.0).unwrap();
+        unlink_shared_memory(&name.0).unwrap();
+
+        let err = attach_shared_memory(&name.0, 4096).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        let err = unlink_shared_memory(&name.0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+        // SAFETY: unlinking removes the name only; the 4096-byte mapping stays valid.
+        unsafe {
+            shm.as_ptr().write_volatile(1);
+            assert_eq!(shm.as_ptr().read_volatile(), 1);
+        }
+        create_shared_memory_exclusive(4096, &name.0).unwrap();
+    }
+
+    #[test]
+    fn names_that_could_escape_the_namespace_are_rejected() {
+        for bad in ["", ".", "..", "a/b", "../x", "a\0b"] {
+            let err = create_shared_memory_exclusive(4096, bad).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "create {bad:?}");
+            let err = unlink_shared_memory(bad).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "unlink {bad:?}");
+        }
+    }
+}
