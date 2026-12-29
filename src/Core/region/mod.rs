@@ -474,4 +474,40 @@ mod tests {
         Region::reset_named(&name, false).unwrap();
         std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
     }
+    /// Somebody deletes the lock files, so the next process takes a different `admin.lock`
+    /// while we still believe that we hold it.
+    #[test]
+    fn a_creator_whose_lock_was_replaced_changes_nothing() {
+        let tag = format!("replaced_{}_{:x}", std::process::id(), fastrand::u64(..));
+        let name = RegionName::new(&tag).unwrap();
+        let size = 1024 * 1024;
+        let dir = LockDir::new(name.lock_dir().unwrap());
+        dir.prepare().unwrap();
+        let old = dir.lock_admin(ADMIN_LOCK_TIMEOUT).unwrap();
+        let namespace = name.store_namespace();
+        drop(sfu::open_store(&namespace, StoreMode::Create, 1).unwrap());
+        std::fs::remove_file(name.lock_dir().unwrap().join("admin.lock")).unwrap();
+        let new = dir.lock_admin(ADMIN_LOCK_TIMEOUT).unwrap();
+
+        // It may take an unused name, but then neither publish it nor delete the store.
+        let first = create(&name, size, &dir, &old, Found::Nothing).err();
+        let unfinished = |name| match mapping::inspect(name) {
+            Ok(Found::Unfinished(id)) => id,
+            _ => None,
+        };
+        let left = unfinished(&name);
+        let store = sfu::open_store(&namespace, StoreMode::Attach, 1).map(drop);
+        // Nor may it replace what a creator with the new lock is working on.
+        let second = create(&name, size, &dir, &old, Found::Unfinished(left)).err();
+        let left_after = unfinished(&name);
+
+        drop((old, new));
+        Region::reset_named(&name, true).unwrap();
+        std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
+        assert_eq!(first.map(|err| err.kind()), Some(io::ErrorKind::Other));
+        store.unwrap();
+        assert!(left.is_some());
+        assert_eq!(second.map(|err| err.kind()), Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(left_after, left);
+    }
 }

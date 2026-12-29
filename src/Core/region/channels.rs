@@ -323,6 +323,7 @@ impl RegionCore {
             if let Some(handle) = sfb::OverflowHandle::from_bytes(bytes) {
                 // The store checks the generation. No need to copy the discarded blob.
                 self.store().acknowledge_shared(&handle);
+                failpoint!("channel.acknowledged");
             }
         }
         self.map.store_channel_count();
