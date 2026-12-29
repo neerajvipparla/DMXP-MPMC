@@ -40,9 +40,14 @@ pub(crate) fn hit(name: &str) {
     });
     let Some(target) = target else { return };
     if target.name == name && target.passes_left.fetch_sub(1, Ordering::Relaxed) == 0 {
-        // SAFETY: no preconditions. Neither signal can be caught.
-        unsafe { libc::kill(libc::getpid(), target.signal) };
-        if target.signal == libc::SIGKILL {
+        if target.signal == libc::SIGSTOP {
+            // Not `kill`: Linux may give that signal to another thread, and this one would run
+            // on for a moment. `raise` returns only after this thread was stopped and continued.
+            // SAFETY: no preconditions.
+            unsafe { libc::raise(libc::SIGSTOP) };
+        } else {
+            // SAFETY: no preconditions.
+            unsafe { libc::kill(libc::getpid(), target.signal) };
             loop {
                 std::thread::park();
             }
