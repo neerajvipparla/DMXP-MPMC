@@ -1,4 +1,4 @@
-// Shared memory backend tests for Linux
+// Shared memory backend tests
 // Run with: cargo test --test shared_memory -- --nocapture
 
 #[cfg(target_os = "linux")]
@@ -118,27 +118,99 @@ mod linux_tests {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-mod non_linux_tests {
+#[cfg(target_os = "macos")]
+mod macos_tests {
     use dmxp_mpmc::Core::{attach_shared_memory, create_shared_memory};
+    use std::io::ErrorKind;
+
+    /// A per-test region name, unlinked on drop. macOS allows 31 characters
+    /// including the `/dmxp_` prefix the library adds.
+    struct Name(String);
+
+    impl Name {
+        fn new(tag: &str) -> Self {
+            Name(format!("t{}_{}", std::process::id(), tag))
+        }
+    }
+
+    impl Drop for Name {
+        fn drop(&mut self) {
+            let path = std::ffi::CString::new(format!("/dmxp_{}", self.0)).unwrap();
+            // SAFETY: `path` is a valid NUL-terminated string.
+            unsafe { libc::shm_unlink(path.as_ptr()) };
+        }
+    }
+
+    fn page_size() -> usize {
+        // SAFETY: sysconf has no memory-safety preconditions.
+        unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+    }
 
     #[test]
-    fn test_unsupported_platform() {
-        let result = create_shared_memory(4096, None);
-        assert!(result.is_err());
+    fn create_and_attach_see_the_same_bytes() {
+        let name = Name::new("same");
+        let creator = create_shared_memory(4096, Some(&name.0)).unwrap();
+        let other = attach_shared_memory(&name.0, 4096).unwrap();
+        assert!(other.size() >= 4096);
+        assert_ne!(creator.as_ptr(), other.as_ptr(), "two separate mappings");
 
-        if let Err(err) = result {
-            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+        // SAFETY: both mappings are at least 4096 bytes and outlive these accesses.
+        unsafe {
+            creator.as_ptr().add(4095).write_volatile(0xAB);
+            assert_eq!(other.as_ptr().add(4095).read_volatile(), 0xAB);
+            other.as_ptr().write_volatile(0xCD);
+            assert_eq!(creator.as_ptr().read_volatile(), 0xCD);
         }
     }
 
     #[test]
-    fn test_attach_unsupported_platform() {
-        let result = attach_shared_memory("test", 4096);
-        assert!(result.is_err());
+    fn new_memory_is_zeroed() {
+        let name = Name::new("zero");
+        let size = 2 * page_size() + 5;
+        let shm = create_shared_memory(size, Some(&name.0)).unwrap();
+        // SAFETY: the mapping is `size` bytes and nothing else writes to it.
+        let bytes = unsafe { std::slice::from_raw_parts(shm.as_ptr(), size) };
+        assert!(bytes.iter().all(|&b| b == 0));
+    }
 
-        if let Err(err) = result {
-            assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
+    #[test]
+    fn page_aligned_and_unaligned_sizes_work() {
+        let page = page_size();
+        for (i, size) in [1, 1000, page - 1, page, page + 1, 64 * page]
+            .into_iter()
+            .enumerate()
+        {
+            for (label, shm, _name) in [
+                {
+                    let name = Name::new(&format!("sz{i}"));
+                    let shm = create_shared_memory(size, Some(&name.0)).unwrap();
+                    ("named", shm, Some(name))
+                },
+                ("anonymous", create_shared_memory(size, None).unwrap(), None),
+            ] {
+                assert_eq!(shm.size(), size, "{label} {size}");
+                // SAFETY: the mapping is `size` bytes long.
+                unsafe {
+                    shm.as_ptr().add(size - 1).write_volatile(7);
+                    assert_eq!(shm.as_ptr().add(size - 1).read_volatile(), 7);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn attaching_a_missing_region_is_not_found() {
+        let name = Name::new("missing");
+        let err = attach_shared_memory(&name.0, 4096).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn attaching_a_too_small_region_fails() {
+        let name = Name::new("small");
+        let _creator = create_shared_memory(4096, Some(&name.0)).unwrap();
+        // macOS rounds objects up to whole pages, so ask for well beyond one page.
+        let err = attach_shared_memory(&name.0, 4 * page_size()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
     }
 }
