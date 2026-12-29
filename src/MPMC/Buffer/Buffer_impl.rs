@@ -107,8 +107,11 @@ impl RingBuffer {
     /// A failed call leaves nothing behind.
     pub fn enqueue(&self, meta: MessageMeta, payload: &[u8]) -> io::Result<usize> {
         self.check_usable()?;
-        if needs_store(&meta, payload) && !self.has_room(1) {
-            return Err(io::ErrorKind::WouldBlock.into());
+        if needs_store(&meta, payload) {
+            self.check_size(payload)?;
+            if !self.has_room(1) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
         }
         let body = self.store_body(&meta, payload)?;
         self.commit(&[(&meta, body)])
@@ -121,13 +124,20 @@ impl RingBuffer {
         if messages.is_empty() {
             return Ok(0);
         }
+        let mut any_stored = false;
+        for (meta, payload) in messages {
+            if needs_store(meta, payload) {
+                self.check_size(payload)?;
+                any_stored = true;
+            }
+        }
         if messages.len() > self.capacity {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "batch has more messages than the channel has slots",
             ));
         }
-        if messages.iter().any(|(m, p)| needs_store(m, p)) && !self.has_room(messages.len()) {
+        if any_stored && !self.has_room(messages.len()) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let mut items = Vec::with_capacity(messages.len());
@@ -141,6 +151,16 @@ impl RingBuffer {
             }
         }
         self.commit(&items)
+    }
+
+    /// Checked before looking for room: a message that can never fit must not be reported as
+    /// a full channel, or the caller would retry forever.
+    fn check_size(&self, payload: &[u8]) -> Result<(), DmxpError> {
+        let (size, max) = (payload.len(), self.sfu.max_payload());
+        if size > max {
+            return Err(DmxpError::MessageTooLarge { size, max });
+        }
+        Ok(())
     }
 
     /// Get a payload ready for its slot. Everything that can fail happens here,

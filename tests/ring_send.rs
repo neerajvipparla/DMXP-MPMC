@@ -59,6 +59,26 @@ fn batch_with_an_oversize_message_sends_nothing() {
     });
 }
 
+/// Waiting for room can't help, so "full" would make the caller retry forever.
+#[test]
+#[serial]
+fn oversize_messages_are_too_large_even_when_the_channel_is_full() {
+    within(30, || {
+        let ch = Channel::new(4);
+        let p = ch.producer();
+        (0..4u8).for_each(|i| p.send([i]).unwrap());
+        let big = vec![1; TOO_LARGE];
+        assert_too_large(p.send(&big).unwrap_err());
+        assert_too_large(p.send_batch(&[b"small", &big]).unwrap_err());
+        // Nor does it matter that the batch has too many messages.
+        assert_too_large(p.send_batch(&[b"a", b"b", b"c", b"d", &big]).unwrap_err());
+        for i in 0..4u8 {
+            assert_eq!(ch.consumer().receive().unwrap().unwrap(), [i]);
+        }
+        round_trip(&ch);
+    });
+}
+
 #[test]
 #[serial]
 fn full_channel_reports_would_block() {
@@ -132,18 +152,29 @@ fn manual_store(name: &str, chunk: usize) -> Arc<PinnedBlobStore> {
 #[test]
 fn a_failed_batch_releases_every_payload_it_stored() {
     let chunk = 64 * 1024;
-    let store = manual_store(&store_name(), chunk);
+    // Each payload fills most of a chunk, so the store has room for two.
+    let config = Config { decay_timeout_ms: 0, ..Config::default() };
+    let store =
+        PinnedBlobStore::new_shared_with_limit(config, &store_name(), chunk, Some(2)).unwrap();
+    let store = Arc::new(store);
     let ring = HeapRing::new(8, store.clone());
     let meta = MessageMeta { overflow: 1, ..Default::default() };
-    // Each stored payload fills most of a chunk, so ten of them need ten chunks.
     let (blob, huge) = (vec![1u8; chunk * 2 / 3], vec![1u8; chunk * 2]);
     for _ in 0..5 {
-        let batch: [(&MessageMeta, &[u8]); 3] = [(&meta, &blob), (&meta, &blob), (&meta, &huge)];
-        let err = ring.enqueue_batch(&batch).unwrap_err();
-        assert!(matches!(DmxpError::from_io(&err), Some(DmxpError::MessageTooLarge { .. })));
+        // The third payload fails after two were stored.
+        let err = ring.enqueue_batch(&[(&meta, &blob[..]); 3]).unwrap_err();
+        assert_eq!(DmxpError::from_io(&err), Some(&DmxpError::OutOfSharedMemory));
+        let stats = store.shared_stats();
+        assert_eq!((stats.entries > 0, stats.unacked_entries), (true, 0));
     }
-    // All but the chunk still being written can be freed.
-    assert_eq!(store.cleanup_shared(), 9);
+    // One that can never fit is refused before anything is stored.
+    let stored = store.shared_stats().total_entries;
+    let err = ring.enqueue_batch(&[(&meta, &blob), (&meta, &huge)]).unwrap_err();
+    assert!(matches!(DmxpError::from_io(&err), Some(DmxpError::MessageTooLarge { .. })));
+    assert_eq!(store.shared_stats().total_entries, stored);
+
+    ring.enqueue_batch(&[(&meta, &blob[..]); 2]).unwrap();
+    assert!(ring.dequeue().unwrap().unwrap().1 == blob);
 }
 
 #[test]
