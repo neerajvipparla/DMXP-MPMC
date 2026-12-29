@@ -40,7 +40,7 @@ use crate::Core::SharedMemory::{
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET};
 
-pub use channels::ChannelHandle;
+pub use channels::{ChannelHandle, ChannelInfo};
 pub use fork::ForkGeneration;
 pub use locks::{AdminGuard, Liveness, ADMIN_LOCK_TIMEOUT};
 pub use name::{RegionName, DEFAULT_REGION, REGION_ENV};
@@ -343,7 +343,7 @@ impl RegionCore {
     }
 
     /// Bytes in use, counting any gaps left by removed channels.
-    pub(crate) fn used(&self) -> io::Result<usize> {
+    pub fn used(&self) -> io::Result<usize> {
         let guard = self.lock_admin()?;
         self.map.used(&guard)
     }

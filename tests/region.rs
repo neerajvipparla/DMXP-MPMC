@@ -4,7 +4,7 @@ mod common;
 
 use common::{TestChild, TestRegion, MB};
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{Liveness, Region, Role};
+use dmxp_mpmc::Core::region::{ChannelInfo, Liveness, Region, Role};
 use dmxp_mpmc::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
 use dmxp_mpmc::DmxpError;
 use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader, MAGIC_NUMBER, MAX_PROCESSES};
@@ -601,6 +601,28 @@ fn remove_channel_is_busy_while_this_process_has_it_open() {
     assert!(is_busy(allocator.remove_channel(0)), "the consumer is still open");
     drop(consumer);
     allocator.remove_channel(0).unwrap();
+}
+
+#[test]
+#[serial]
+fn a_list_of_channels_doesnt_keep_them_open() {
+    let region = TestRegion::new("list");
+    let allocator = open(&region);
+    let producer = builder(&region).with_channel_id(3).build_producer().unwrap();
+    let consumer = builder(&region).with_channel_id(3).build_consumer().unwrap();
+    for _ in 0..2 {
+        producer.send(b"x").unwrap();
+    }
+    consumer.receive().unwrap().unwrap();
+    drop((producer, consumer));
+
+    let list = allocator.list_channels().unwrap();
+    let expected = ChannelInfo { id: 3, capacity: 16, head: 1, tail: 2 };
+    assert_eq!(list, [expected]);
+    let me = allocator.region().processes().remove(0);
+    assert!(me.producing.is_empty() && me.consuming.is_empty());
+    allocator.remove_channel(3).unwrap();
+    assert_eq!(allocator.list_channels().unwrap(), []);
 }
 
 #[test]

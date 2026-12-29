@@ -96,12 +96,15 @@ fn render_channel_table(f: &mut Frame, app: &App, area: Rect) {
         .map(|(i, ch)| build_channel_row(ch, i == app.selected))
         .collect();
 
-    let title = format!(
+    let mut title = format!(
         " Channels ({}) — SHM used: {} / {} ",
         app.snapshot.channels.len(),
         fmt_bytes(app.snapshot.shm_used_bytes as u64),
         fmt_bytes(app.snapshot.shm_total_bytes as u64),
     );
+    if let Some(error) = &app.snapshot.error {
+        title += &format!("— out of date: {error} ");
+    }
 
     let table = Table::new(
         rows,

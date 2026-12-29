@@ -199,7 +199,7 @@ pub extern "C" fn dmxp_channel_count() -> i32 {
     })
 }
 
-/// Get a list of active channel IDs.
+/// Get a list of active channel IDs. Doesn't open them, so they can still be removed.
 ///
 /// Writes the number of IDs (at most `max_count`) to `*out_count` and, unless
 /// `out_buf` is null, the IDs to `out_buf`.
@@ -221,14 +221,17 @@ pub unsafe extern "C" fn dmxp_list_channels(
             Ok(allocator) => allocator,
             Err(e) => return fail_io(&e),
         };
-        let channels = allocator.get_channels();
+        let channels = match allocator.list_channels() {
+            Ok(channels) => channels,
+            Err(e) => return fail_io(&e),
+        };
         let count = channels.len().min(max_count);
         // SAFETY: out_count is not null, and count <= max_count.
         unsafe {
             *out_count = count;
             if !out_buf.is_null() {
                 for (i, channel) in channels.iter().take(count).enumerate() {
-                    *out_buf.add(i) = channel.id();
+                    *out_buf.add(i) = channel.id;
                 }
             }
         }

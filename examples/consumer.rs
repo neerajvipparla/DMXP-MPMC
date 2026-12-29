@@ -28,10 +28,10 @@ fn main() -> std::io::Result<()> {
             );
 
             // List all available channels
-            let all_channels = allocator.get_channels();
+            let all_channels = allocator.list_channels()?;
             println!(
                 "Consumer: Available channel IDs: {:?}",
-                all_channels.iter().map(|c| c.id()).collect::<Vec<_>>()
+                all_channels.iter().map(|c| c.id).collect::<Vec<_>>()
             );
         }
         Err(e) => {
