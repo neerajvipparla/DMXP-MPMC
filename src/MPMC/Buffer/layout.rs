@@ -313,7 +313,13 @@ pub struct RecoveryLog {
     /// When a process last looked for dead ones, in ns of the system-wide monotonic clock.
     /// Not part of the log; it only keeps processes from all looking at once.
     pub last_sweep_ns: AtomicU64,
-    pub _reserved: [u64; 10],
+    /// Likewise for the searches of `Core::region::leftovers`: the regular ones, and those
+    /// because the store was full that found nothing.
+    pub last_search_ns: AtomicU64,
+    pub last_full_search_ns: AtomicU64,
+    /// Chunks of the large-message store that those searches freed. Not part of the log either.
+    pub freed_chunks: AtomicU64,
+    pub _reserved: [u64; 7],
 }
 
 // Every process must agree on these, whatever compiler built it.
@@ -401,6 +407,9 @@ const _: () = {
     assert!(offset_of!(RecoveryLog, lost_messages) == 24);
     assert!(offset_of!(RecoveryLog, recovered_slots) == 32);
     assert!(offset_of!(RecoveryLog, last_sweep_ns) == 40);
+    assert!(offset_of!(RecoveryLog, last_search_ns) == 48);
+    assert!(offset_of!(RecoveryLog, last_full_search_ns) == 56);
+    assert!(offset_of!(RecoveryLog, freed_chunks) == 64);
 
     assert!(PROCESS_TABLE_OFFSET == 98_432);
     assert!(CLAIM_TABLE_OFFSET == 114_816);

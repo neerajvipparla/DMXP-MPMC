@@ -7,6 +7,7 @@
 //!   `repair_channel`
 //! - `RingBuffer::wait_for_data` and `signal_consumers`
 //! - `Operation::wait_step` and `Mapping::leaked_waiters`
+//! - `Claims::announce_storing`, the store's `reserve` and `seal`, and `Core::region::leftovers`
 //!
 //! The `should_panic` tests break one step each, to show that the model would notice.
 //!
@@ -30,6 +31,8 @@ enum Bug {
     NoConsumerFence,
     NoFirstStep,
     OnePass,
+    NoStoringFence,
+    SearchBeforeNoting,
 }
 
 // ── Claims ───────────────────────────────────────────────────────────────────
@@ -343,4 +346,80 @@ fn changing_waiters_without_a_step_before_it_is_caught() {
 #[should_panic(expected = "wrong number of leaked waiters")]
 fn looking_at_the_steps_only_once_is_caught() {
     check_leaked_waiters(Bug::OnePass);
+}
+
+// ── Leftovers ────────────────────────────────────────────────────────────────
+
+const STORING: u64 = 0;
+const SEALED: u64 = 1 << 32;
+
+/// One sender stores a large message in a chunk and publishes it, while the chunk is sealed and
+/// a cleaner looks for messages that nobody will send. This one is sent and never received, so
+/// it must stay.
+fn check_leftovers(bug: Bug) {
+    loom::model(move || {
+        /// The entries in the chunk and its seal; the slot; and the sender's claim cell.
+        struct Shared {
+            usage: AtomicU64,
+            published: AtomicU64,
+            cell: ClaimCell,
+        }
+        let shared = Arc::new(Shared {
+            usage: AtomicU64::new(0),
+            published: AtomicU64::new(0),
+            cell: ClaimCell(AtomicU64::new(IDLE)),
+        });
+        let sender = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                shared.cell.announce(STORING, bug);
+                if bug != Bug::NoStoringFence {
+                    fence(Release);
+                }
+                // If it fails, the chunk is sealed and the message goes elsewhere.
+                let stored = shared.usage.compare_exchange(0, 1, Relaxed, Relaxed).is_ok();
+                if bug == Bug::IdleBeforePublishing {
+                    shared.cell.set_idle();
+                }
+                if stored {
+                    shared.published.store(1, Release);
+                }
+                shared.cell.set_idle();
+            })
+        };
+        shared.usage.fetch_or(SEALED, AcqRel);
+        if shared.usage.load(Acquire) == SEALED | 1 {
+            let is_referenced = || shared.published.load(Acquire) == 1;
+            let early = bug == Bug::SearchBeforeNoting && is_referenced();
+            // Otherwise the real one waits, and searches later.
+            if shared.cell.0.load(Acquire) == IDLE {
+                let referenced = if bug == Bug::SearchBeforeNoting { early } else { is_referenced() };
+                assert!(referenced, "freed a message that was sent");
+            }
+        }
+        sender.join().unwrap();
+    });
+}
+
+#[test]
+fn a_message_that_is_sent_is_no_leftover() {
+    check_leftovers(Bug::None);
+}
+
+#[test]
+#[should_panic(expected = "freed a message that was sent")]
+fn storing_without_a_fence_is_caught() {
+    check_leftovers(Bug::NoStoringFence);
+}
+
+#[test]
+#[should_panic(expected = "freed a message that was sent")]
+fn searching_before_noting_the_sends_is_caught() {
+    check_leftovers(Bug::SearchBeforeNoting);
+}
+
+#[test]
+#[should_panic(expected = "freed a message that was sent")]
+fn ending_a_send_before_publishing_is_caught() {
+    check_leftovers(Bug::IdleBeforePublishing);
 }

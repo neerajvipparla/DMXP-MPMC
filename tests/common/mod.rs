@@ -255,6 +255,10 @@ pub fn run_child() {
                 Some(data) => format!("{} {}", data[0], data.len()),
                 None => "empty".into(),
             }),
+            // free-leftovers: answers with the number of chunks freed
+            "free-leftovers" => {
+                region.as_ref().unwrap().free_leftovers().map(|chunks| chunks.to_string())
+            }
             // claim <channel> <position>: announce a claim and stay in it
             "claim" => region.as_ref().unwrap().begin_operation().map(|mut op| {
                 op.announce(ClaimKind::Producing, number(1) as u32, number(2) as u64, 1);
