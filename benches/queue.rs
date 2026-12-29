@@ -293,5 +293,6 @@ fn main() {
     });
     criterion.final_summary();
 
+    drop((producer, consumer)); // A region can't be reset while it is open.
     remove_shared_memory();
 }
