@@ -2,6 +2,7 @@
 //! with `--test-threads=1` and with no other DMXP process running.
 
 use dmxp_mpmc::ffi::*;
+use dmxp_mpmc::Core::region::{Region, RegionName};
 use serial_test::serial;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,13 +15,8 @@ const EMPTY: i32 = -5;
 fn fresh_region() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        #[cfg(target_os = "macos")]
-        // SAFETY: the name is a valid C string.
-        unsafe {
-            libc::shm_unlink(c"/dmxp_dmxp_alloc".as_ptr());
-        }
-        #[cfg(target_os = "linux")]
-        let _ = std::fs::remove_file("/dev/shm/dmxp_alloc");
+        let name = RegionName::from_env().expect("region name");
+        Region::reset_named(&name, true).expect("reset region");
     });
 }
 
