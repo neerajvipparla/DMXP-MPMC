@@ -84,7 +84,8 @@ impl Setup {
     /// The next message, which must consist of one repeated byte.
     fn receive(&self) -> (u8, usize) {
         let message = self.consumer.receive_timeout(PATIENCE).unwrap().expect("a message in time");
-        assert!(message.iter().all(|&byte| byte == message[0]), "torn message");
+        // Much faster than byte by byte in a debug build.
+        assert!(message == vec![message[0]; message.len()], "torn message");
         (message[0], message.len())
     }
 
