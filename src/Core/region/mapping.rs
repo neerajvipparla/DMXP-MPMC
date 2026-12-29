@@ -7,8 +7,9 @@ use std::sync::atomic::{fence, AtomicU32, Ordering};
 
 use super::locks::FileId;
 use super::name::RegionName;
-use super::shm;
-use crate::Core::SharedMemory::{attach_shared_memory, SharedMemoryBackend};
+use crate::Core::SharedMemory::{
+    attach_shared_memory, shared_memory_size, SharedMemoryBackend,
+};
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::*;
 use crate::MPMC::Buffer::RingBuffer;
@@ -60,10 +61,11 @@ pub(super) fn capacity_is_valid(capacity: usize) -> bool {
 /// can be out of date at once.
 pub(super) fn inspect(name: &RegionName) -> io::Result<Found> {
     let shm_name = name.shm_name();
-    let object_size = match shm::size_of_object(&shm_name)? {
-        None => return Ok(Found::Nothing),
-        Some(0) => return Ok(Found::Unfinished), // Created, but not sized yet.
-        Some(size) => size,
+    let object_size = match shared_memory_size(&shm_name) {
+        // The only error that means "nothing there". Everything else is returned.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Found::Nothing),
+        Ok(0) => return Ok(Found::Unfinished), // Created, but not sized yet.
+        size => size?,
     };
     let shm = attach_shared_memory(&shm_name, object_size)?;
     if shm.size() < HEADER_FIELDS {

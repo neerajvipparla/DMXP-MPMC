@@ -3,12 +3,30 @@
 
 #[cfg(target_os = "linux")]
 mod linux_tests {
-    use dmxp_mpmc::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
+    use dmxp_mpmc::Core::SharedMemory::{
+        attach_shared_memory, create_shared_memory, unlink_shared_memory,
+    };
+
+    /// A per-test region name, unlinked on drop.
+    struct Name(String);
+
+    impl Name {
+        fn new(tag: &str) -> Self {
+            Name(format!("{tag}_{}", std::process::id()))
+        }
+    }
+
+    impl Drop for Name {
+        fn drop(&mut self) {
+            let _ = unlink_shared_memory(&self.0);
+        }
+    }
 
     #[test]
     fn test_create_shared_memory() {
         let size = 4096;
-        let shm = create_shared_memory(size, Some("test_create")).unwrap();
+        let name = Name::new("test_create");
+        let shm = create_shared_memory(size, Some(&name.0)).unwrap();
 
         assert_eq!(shm.size(), size);
         assert!(!shm.as_ptr().is_null());
@@ -34,7 +52,8 @@ mod linux_tests {
     #[test]
     fn test_shared_memory_read_write() {
         let size = 8192;
-        let shm = create_shared_memory(size, Some("test_rw")).unwrap();
+        let name = Name::new("test_rw");
+        let shm = create_shared_memory(size, Some(&name.0)).unwrap();
 
         unsafe {
             let slice = std::slice::from_raw_parts_mut(shm.as_ptr(), size);
@@ -53,7 +72,8 @@ mod linux_tests {
 
     #[test]
     fn test_raw_handle() {
-        let shm = create_shared_memory(4096, Some("test_handle")).unwrap();
+        let name = Name::new("test_handle");
+        let shm = create_shared_memory(4096, Some(&name.0)).unwrap();
         let handle = shm.raw_handle();
 
         match handle {
@@ -76,7 +96,8 @@ mod linux_tests {
     fn test_mmap_write_persistence() {
         // Verify that writes to the mmap'd region persist
         let size = 4096;
-        let shm = create_shared_memory(size, Some("test_persistence")).unwrap();
+        let name = Name::new("test_persistence");
+        let shm = create_shared_memory(size, Some(&name.0)).unwrap();
 
         unsafe {
             let slice = std::slice::from_raw_parts_mut(shm.as_ptr(), size);
@@ -107,7 +128,8 @@ mod linux_tests {
     fn test_mmap_zero_initialized() {
         // Verify mmap'd memory is zero-initialized
         let size = 1024;
-        let shm = create_shared_memory(size, Some("test_zero")).unwrap();
+        let name = Name::new("test_zero");
+        let shm = create_shared_memory(size, Some(&name.0)).unwrap();
 
         unsafe {
             let slice = std::slice::from_raw_parts_mut(shm.as_ptr(), size);
@@ -218,7 +240,8 @@ mod macos_tests {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod exclusive_and_unlink {
     use dmxp_mpmc::Core::SharedMemory::{
-        attach_shared_memory, create_shared_memory_exclusive, unlink_shared_memory,
+        attach_shared_memory, create_shared_memory, create_shared_memory_exclusive,
+        shared_memory_size, unlink_shared_memory,
     };
     use std::io::ErrorKind;
 
@@ -253,6 +276,40 @@ mod exclusive_and_unlink {
             assert_eq!(first.as_ptr().read_volatile(), 0x5A);
             assert_eq!(other.as_ptr().read_volatile(), 0x5A);
         }
+    }
+
+    #[test]
+    fn plain_create_never_replaces_an_existing_region_either() {
+        let name = Name::new("plain");
+        let first = create_shared_memory(4096, Some(&name.0)).unwrap();
+        // SAFETY: the mapping is 4096 bytes.
+        unsafe { first.as_ptr().write_volatile(0x5A) };
+        let err = create_shared_memory(4096, Some(&name.0)).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        let other = attach_shared_memory(&name.0, 4096).unwrap();
+        // SAFETY: the mapping is at least 4096 bytes.
+        assert_eq!(unsafe { other.as_ptr().read_volatile() }, 0x5A);
+    }
+
+    #[test]
+    fn a_region_we_may_not_open_is_not_reported_as_missing() {
+        // SAFETY: no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // Root may open anything.
+        }
+        let name = Name::new("mode0");
+        let prefix = if cfg!(target_os = "macos") { "/dmxp_" } else { "/" };
+        let path = std::ffi::CString::new(format!("{prefix}{}", name.0)).unwrap();
+        // SAFETY: `path` is a valid C string and the descriptor is closed once.
+        unsafe {
+            let fd = libc::shm_open(path.as_ptr(), libc::O_CREAT | libc::O_RDWR, 0);
+            assert!(fd >= 0);
+            libc::close(fd);
+        }
+        let err = attach_shared_memory(&name.0, 0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
+        let err = shared_memory_size(&name.0).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied, "{err}");
     }
 
     #[test]

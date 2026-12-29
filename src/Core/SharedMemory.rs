@@ -30,31 +30,45 @@ pub enum RawHandle {
     Fd(RawFd),
 }
 
-/// Creates a new shared memory region with the specified size.
+/// Creates a shared memory region with the specified size: anonymous without a name, else
+/// like [`create_shared_memory_exclusive`]. It never replaces an existing region.
 #[cfg(target_os = "linux")]
 pub fn create_shared_memory(
     size: usize,
     name: Option<&str>,
 ) -> io::Result<Box<dyn SharedMemoryBackend>> {
-    Ok(Box::new(linux::create(size, name)?))
+    match name {
+        Some(name) => create_shared_memory_exclusive(size, name),
+        None => Ok(Box::new(linux::create_anonymous(size)?)),
+    }
 }
 
-/// Attaches to an existing shared memory region.
+/// Attaches to an existing shared memory region of at least `size` bytes.
+///
+/// Fails with `NotFound` only if there is no such region. Any other problem, such as missing
+/// permission, keeps its own error kind.
 #[cfg(target_os = "linux")]
 pub fn attach_shared_memory(name: &str, size: usize) -> io::Result<Box<dyn SharedMemoryBackend>> {
     Ok(Box::new(linux::attach(name, size)?))
 }
 
-/// Creates a new shared memory region (macOS).
+/// Creates a shared memory region with the specified size: anonymous without a name, else
+/// like [`create_shared_memory_exclusive`]. It never replaces an existing region.
 #[cfg(target_os = "macos")]
 pub fn create_shared_memory(
     size: usize,
     name: Option<&str>,
 ) -> io::Result<Box<dyn SharedMemoryBackend>> {
-    Ok(Box::new(macos::create(size, name)?))
+    match name {
+        Some(name) => create_shared_memory_exclusive(size, name),
+        None => Ok(Box::new(macos::create_anonymous(size)?)),
+    }
 }
 
-/// Attaches to an existing shared memory region (macOS).
+/// Attaches to an existing shared memory region of at least `size` bytes.
+///
+/// Fails with `NotFound` only if there is no such region. Any other problem, such as missing
+/// permission, keeps its own error kind.
 #[cfg(target_os = "macos")]
 pub fn attach_shared_memory(name: &str, size: usize) -> io::Result<Box<dyn SharedMemoryBackend>> {
     Ok(Box::new(macos::attach(name, size)?))
@@ -110,6 +124,19 @@ pub fn unlink_shared_memory(name: &str) -> io::Result<()> {
     return linux::unlink(name);
     #[cfg(target_os = "macos")]
     return macos::unlink_named(name);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Size in bytes of an existing region, which can be 0 if its creator died before sizing it.
+///
+/// Fails like [`attach_shared_memory`]: `NotFound` means that there is no such region.
+pub fn shared_memory_size(name: &str) -> io::Result<usize> {
+    check_name(name)?;
+    #[cfg(target_os = "linux")]
+    return Ok(linux::open_existing(name)?.metadata()?.len() as usize);
+    #[cfg(target_os = "macos")]
+    return Ok(macos::open_existing(name)?.metadata()?.len() as usize);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     Err(io::ErrorKind::Unsupported.into())
 }
@@ -229,15 +256,7 @@ mod linux {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
-    /// `None` gives an anonymous memfd, `Some` a file in `/dev/shm`.
-    pub(super) fn create(size: usize, name: Option<&str>) -> io::Result<Mapping> {
-        match name {
-            Some(name) => create_file_backed(size, name),
-            None => create_anonymous(size),
-        }
-    }
-
-    fn create_anonymous(size: usize) -> io::Result<Mapping> {
+    pub(super) fn create_anonymous(size: usize) -> io::Result<Mapping> {
         let name: &CStr = c"dmxp_shm";
         // SAFETY: `name` is NUL-terminated.
         let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
@@ -247,28 +266,6 @@ mod linux {
         // SAFETY: memfd_create just returned this descriptor and nothing else owns it.
         let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         size_and_map(file, size)
-    }
-
-    fn create_file_backed(size: usize, name: &str) -> io::Result<Mapping> {
-        let path = format!("/dev/shm/{}", name);
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| {
-                io::Error::other(format!(
-                    "Failed to create shared memory file at {}: {}",
-                    path, e
-                ))
-            })?;
-        // The file is already truncated, so on failure remove it rather than leave a
-        // sparse region that others could attach to.
-        size_and_map(file, size).inspect_err(|_| {
-            let _ = std::fs::remove_file(&path);
-        })
     }
 
     pub(super) fn create_exclusive(size: usize, name: &str) -> io::Result<Mapping> {
@@ -311,19 +308,22 @@ mod linux {
         Mapping::new(file.into(), size)
     }
 
-    pub(super) fn attach(name: &str, expected_size: usize) -> io::Result<Mapping> {
+    pub(super) fn open_existing(name: &str) -> io::Result<File> {
         let path = format!("/dev/shm/{}", name);
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(true)
             .open(&path)
             .map_err(|e| {
                 io::Error::new(
-                    io::ErrorKind::NotFound,
+                    e.kind(),
                     format!("Failed to open shared memory at {}: {}", path, e),
                 )
-            })?;
+            })
+    }
 
+    pub(super) fn attach(name: &str, expected_size: usize) -> io::Result<Mapping> {
+        let file = open_existing(name)?;
         let size = file.metadata()?.len() as usize;
         if size < expected_size {
             return Err(io::Error::new(
@@ -380,22 +380,6 @@ mod macos {
             })
     }
 
-    /// `Some` replaces any existing object of that name.
-    pub(super) fn create(size: usize, name: Option<&str>) -> io::Result<Mapping> {
-        let Some(name) = name else {
-            return create_anonymous(size);
-        };
-        let name = object_name(name)?;
-        let file = match open(&name, CREATE_NEW) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let _ = unlink(&name);
-                open(&name, CREATE_NEW)?
-            }
-            other => other?,
-        };
-        size_and_map(file, &name, size)
-    }
-
     pub(super) fn create_exclusive(size: usize, name: &str) -> io::Result<Mapping> {
         let name = object_name(name)?;
         size_and_map(open(&name, CREATE_NEW)?, &name, size)
@@ -406,7 +390,7 @@ mod macos {
     }
 
     /// macOS has no memfd: create a uniquely named object and unlink it at once.
-    fn create_anonymous(size: usize) -> io::Result<Mapping> {
+    pub(super) fn create_anonymous(size: usize) -> io::Result<Mapping> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
             // Relaxed: only uniqueness matters.
@@ -424,15 +408,17 @@ mod macos {
         }
     }
 
-    pub(super) fn attach(name: &str, expected_size: usize) -> io::Result<Mapping> {
-        let c_name = object_name(name)?;
-        let file = open(&c_name, libc::O_RDWR).map_err(|e| {
+    pub(super) fn open_existing(name: &str) -> io::Result<File> {
+        open(&object_name(name)?, libc::O_RDWR).map_err(|e| {
             io::Error::new(
-                io::ErrorKind::NotFound,
+                e.kind(),
                 format!("Failed to open shared memory /dmxp_{}: {}", name, e),
             )
-        })?;
+        })
+    }
 
+    pub(super) fn attach(name: &str, expected_size: usize) -> io::Result<Mapping> {
+        let file = open_existing(name)?;
         let size = file.metadata()?.len() as usize;
         if size < expected_size {
             return Err(io::Error::new(

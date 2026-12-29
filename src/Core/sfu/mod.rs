@@ -5,7 +5,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::Core::region::shm;
 use crate::DmxpError;
 
 /// Size of one data chunk, and so roughly the largest message.
@@ -54,7 +53,7 @@ pub fn open_store(
 fn store_error(namespace: &str, err: sfb::BlobError) -> io::Error {
     match err {
         // sfb reports every failed system call as this, including a missing file.
-        sfb::BlobError::OutOfMemory => match shm::raw_size(&control_name(namespace)) {
+        sfb::BlobError::OutOfMemory => match raw_size(&control_name(namespace)) {
             Ok(None) => io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("the large-message store {namespace:?} is missing; reset the region"),
@@ -73,12 +72,49 @@ pub fn remove_store(namespace: &str) -> io::Result<()> {
     /// Smallest valid control file of this sfb version.
     const CONTROL_SIZE: usize = 128;
     let control = control_name(namespace);
-    match shm::raw_size(&control)? {
+    match raw_size(&control)? {
         None => Ok(()),
         // Its creator died before sizing it. sfb would read past its end, which is fatal.
-        Some(size) if size < CONTROL_SIZE => shm::raw_unlink(&control),
+        Some(size) if size < CONTROL_SIZE => raw_unlink(&control),
         Some(_) => sfb::backend::shared::SharedBackend::cleanup_namespace(namespace)
             .map_err(|err| store_error(namespace, err)),
+    }
+}
+
+/// Size of a shared-memory object, or `None` if there is no such object.
+fn raw_size(name: &CString) -> io::Result<Option<usize>> {
+    // SAFETY: `name` is a valid C string.
+    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0o600 as libc::c_uint) };
+    if fd < 0 {
+        let err = io::Error::last_os_error();
+        return if err.kind() == io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(err)
+        };
+    }
+    // SAFETY: an all-zero `stat` is valid, and `fd` is open until the `close` below.
+    let (code, stat, err) = unsafe {
+        let mut stat: libc::stat = std::mem::zeroed();
+        let code = libc::fstat(fd, &mut stat);
+        let err = io::Error::last_os_error();
+        libc::close(fd);
+        (code, stat, err)
+    };
+    if code != 0 {
+        return Err(err);
+    }
+    Ok(Some(stat.st_size.max(0) as usize))
+}
+
+fn raw_unlink(name: &CString) -> io::Result<()> {
+    // SAFETY: `name` is a valid C string.
+    if unsafe { libc::shm_unlink(name.as_ptr()) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        err if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        err => Err(err),
     }
 }
 

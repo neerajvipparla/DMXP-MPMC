@@ -51,7 +51,8 @@ impl RegionName {
             .collect()
     }
 
-    /// Shared-memory name, as passed to `create_shared_memory`.
+    /// Shared-memory name, as passed to `create_shared_memory_exclusive`. At most 25 bytes, because
+    /// macOS limits names to 31 and the library adds `/dmxp_`.
     pub fn shm_name(&self) -> String {
         if self.0 == DEFAULT_REGION {
             "dmxp_alloc".to_string()

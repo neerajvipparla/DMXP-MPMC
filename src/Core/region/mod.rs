@@ -22,7 +22,6 @@ mod name;
 mod process;
 mod recovery;
 mod registry;
-pub(crate) mod shm;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -35,7 +34,9 @@ use std::time::Duration;
 use sfb::PinnedBlobStore;
 
 use crate::Core::sfu::{self, StoreMode};
-use crate::Core::SharedMemory::{create_shared_memory, SharedMemoryBackend};
+use crate::Core::SharedMemory::{
+    create_shared_memory_exclusive, shared_memory_size, unlink_shared_memory, SharedMemoryBackend,
+};
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET};
 
@@ -118,8 +119,8 @@ impl Region {
             )
         };
         // Lets a consumer poll for a region without creating lock files.
-        if create_size.is_none() && shm::size_of_object(&name.shm_name())?.is_none() {
-            return Err(not_found());
+        if create_size.is_none() {
+            shared_memory_size(&name.shm_name())?;
         }
 
         let dir = LockDir::new(name.lock_dir()?);
@@ -200,7 +201,7 @@ impl Region {
             Err(err) if is_incompatible(&err) || force => {}
             Err(err) => return Err(err),
         }
-        shm::unlink(&name.shm_name())?;
+        unlink_if_present(&name.shm_name())?;
         sfu::remove_store(&name.store_namespace())?;
         *slot = Weak::new();
         Ok(())
@@ -393,10 +394,10 @@ fn create(
 
     // What is there belongs to a creator that died, or to a region that was reset.
     sfu::remove_store(&namespace)?;
-    shm::unlink(&shm_name)?;
+    unlink_if_present(&shm_name)?;
 
     let build = || {
-        let shm = create_shared_memory(size, Some(&shm_name))?;
+        let shm = create_shared_memory_exclusive(size, &shm_name)?;
         failpoint!("region.sized");
         let region_id = random_id()?;
         let map = Mapping::initialise(shm, size, name, region_id, guard.id())?;
@@ -408,9 +409,16 @@ fn create(
         Ok((map, store))
     };
     build().inspect_err(|_| {
-        let _ = shm::unlink(&shm_name);
+        let _ = unlink_if_present(&shm_name);
         let _ = sfu::remove_store(&namespace);
     })
+}
+
+fn unlink_if_present(shm_name: &str) -> io::Result<()> {
+    match unlink_shared_memory(shm_name) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 /// Never zero, so that zero can mean "no ID".
