@@ -1,9 +1,8 @@
-use crossbeam_utils::CachePadded;
-use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
+use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, Cursor};
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
 use dmxp_mpmc::MPMC::Structs::Buffer_Structs::MessageMeta;
 use std::alloc::{alloc, Layout};
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::AtomicU32;
 use std::sync::Arc;
 use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
 use sfb::PinnedBlobStore;
@@ -30,8 +29,8 @@ fn create_dummy_channel_entry(capacity: u64) -> ChannelEntry {
         signal: std::sync::atomic::AtomicU32::new(0),
         waiters: std::sync::atomic::AtomicU32::new(0),
         ext: Default::default(),
-        tail: CachePadded::new(AtomicU64::new(0)),
-        head: CachePadded::new(AtomicU64::new(0)),
+        tail: Cursor::new(0),
+        head: Cursor::new(0),
         _pad: [],
     }
 }

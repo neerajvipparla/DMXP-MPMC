@@ -46,3 +46,14 @@ fn test_message_meta_layout() {
 
 // SlotHeader test removed as SlotHeader struct no longer exists.
 // See Buffer::Slot for the current slot layout.
+
+#[test]
+fn shared_cursors_have_fixed_width_and_offsets() {
+    use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, Cursor};
+
+    assert_eq!(size_of::<Cursor>(), 128);
+    assert_eq!(align_of::<Cursor>(), 128);
+    assert_eq!(offset_of!(ChannelEntry, tail), 128);
+    assert_eq!(offset_of!(ChannelEntry, head), 256);
+    assert_eq!(size_of::<ChannelEntry>(), 384);
+}

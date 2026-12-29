@@ -10,7 +10,6 @@
 //!
 //! Every offset is checked at compile time at the end of this file.
 
-use crossbeam_utils::CachePadded;
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicU32, AtomicU64};
 
@@ -127,6 +126,26 @@ impl Default for ChannelExt {
     }
 }
 
+/// A persisted cursor occupies exactly 128 bytes on every architecture.
+/// The atomic lives at the start of that space for readers in other languages.
+#[repr(C, align(128))]
+#[derive(Debug, Default)]
+pub struct Cursor(AtomicU64);
+
+impl Cursor {
+    pub const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
+}
+
+impl std::ops::Deref for Cursor {
+    type Target = AtomicU64;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// Defines the metadata for a single MPMC channel within the global header.
 ///
 /// This struct contains the atomic cursors and layout information necessary
@@ -161,11 +180,11 @@ pub struct ChannelEntry {
 
     /// The "tail" cursor for producers. Atomically incremented to claim a slot for writing.
     /// Padded to prevent false sharing with adjacent channel metadata.
-    pub tail: CachePadded<AtomicU64>,
+    pub tail: Cursor,
 
     /// The "head" cursor for consumers. Atomically incremented to claim a slot for reading.
     /// Padded to prevent false sharing with adjacent channel metadata.
-    pub head: CachePadded<AtomicU64>,
+    pub head: Cursor,
 
     /// Padding to ensure the struct size is aligned to 128 bytes (or 64 bytes).
     /// We use explicit padding if necessary, but `align(128)` handles the stride.
@@ -278,6 +297,9 @@ const _: () = {
     assert!(SLOT_OWNER_OFFSET == offset_of!(Slot, payload) + super::Buffer::MSG_INLINE);
     assert!(SLOT_DELIVERY_OFFSET + 8 == size_of::<Slot>());
 
+    assert!(size_of::<Cursor>() == 128);
+    assert!(std::mem::align_of::<Cursor>() == 128);
+    assert!(offset_of!(Cursor, 0) == 0);
     assert!(size_of::<ChannelEntry>() == 384);
     assert!(offset_of!(ChannelEntry, channel_id) == 0);
     assert!(offset_of!(ChannelEntry, flags) == 4);
