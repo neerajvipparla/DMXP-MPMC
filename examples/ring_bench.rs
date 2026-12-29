@@ -7,13 +7,16 @@
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::ErrorKind;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 const REGION: usize = 32 * 1024 * 1024;
 const CAPACITY: usize = 1024;
 
+/// Both ends run in this process, so they can share a monotonic clock.
 fn now_ns() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_nanos() as u64
 }
 
 fn pair(channel: u32) -> (Producer, Consumer) {
@@ -129,7 +132,7 @@ fn main() {
         for _ in 0..3 {
             throughput(next(), size, n);
         }
-        for (pause_us, n) in [(1, 20_000), (5, 20_000), (20, 5_000), (500, 1_000)] {
+        for (pause_us, n) in [(1, 20_000), (3, 20_000), (20, 5_000), (500, 1_000)] {
             wake_latency(next(), size, n, Duration::from_micros(pause_us));
         }
     }
