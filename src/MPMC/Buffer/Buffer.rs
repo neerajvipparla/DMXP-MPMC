@@ -60,6 +60,10 @@ pub struct RingBuffer {
 
     /// SFU Blob Store for overflow storage
     pub(crate) sfu: Arc<PinnedBlobStore>,
+
+    /// Pins both the mapping and the channel band, even if a clone escapes its partition.
+    /// Only rings constructed directly through the unsafe raw-pointer API lack a handle.
+    pub(crate) handle: Option<Arc<crate::Core::region::ChannelHandle>>,
 }
 
 unsafe impl Send for RingBuffer {}

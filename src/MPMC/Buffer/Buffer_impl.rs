@@ -39,7 +39,8 @@ impl RingBuffer {
     /// Create a ring buffer view over an existing memory region.
     ///
     /// # Safety
-    /// Caller must ensure `metadata` and `buffer_base` are valid pointers to shared memory.
+    /// Caller must ensure `metadata` and `buffer_base` remain valid and the band is reserved
+    /// for this channel until the last clone of the ring is dropped.
     /// The `sfu` store must be the SAME `Arc` shared between producer and consumer
     /// RingBuffer instances for overflow to work correctly.
     pub unsafe fn new(metadata: *const ChannelEntry, buffer_base: *mut u8, sfu: Arc<PinnedBlobStore>) -> Self {
@@ -50,6 +51,7 @@ impl RingBuffer {
             capacity,
             mask: capacity - 1,
             sfu,
+            handle: None,
         }
     }
 

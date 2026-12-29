@@ -70,6 +70,8 @@ fn test_channel_management() -> io::Result<()> {
     let student_channel_id = student_channel.id();
     let teacher_channel_id = teacher_channel.id();
 
+    drop((student_channel, teacher_channel));
+
     // Test retrieving channels by their specific IDs
     let student_channel = allocator
         .get_channel(student_channel_id)
@@ -82,6 +84,12 @@ fn test_channel_management() -> io::Result<()> {
     println!("Student Channel Struct: {:#?}", student_channel);
     println!("Teacher Channel Struct: {:#?}", teacher_channel);
 
+    // A monitoring view also pins the band until it is dropped.
+    assert_eq!(
+        allocator.remove_channel(student_channel_id).unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    drop(student_channel);
     // Test removing a channel
     assert!(allocator.remove_channel(student_channel_id).is_ok());
     assert!(
@@ -329,8 +337,14 @@ fn test_memory_management() -> io::Result<()> {
 
     // Remove first channel
     println!("Removing first channel (ID: {})", channel1.id());
-    allocator.remove_channel(channel1.id())?;
-    println!("Successfully removed channel {}", channel1.id());
+    let first_id = channel1.id();
+    assert_eq!(
+        allocator.remove_channel(first_id).unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    drop(channel1);
+    allocator.remove_channel(first_id)?;
+    println!("Successfully removed channel {}", first_id);
 
     // Now we should be able to create a new channel
     // Note: Since our allocator doesn't reuse memory (bump pointer), this will append.

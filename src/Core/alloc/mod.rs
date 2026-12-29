@@ -3,7 +3,7 @@
 //! [`SharedMemoryAllocator`] is a thin layer over [`Region`], which does the hard parts:
 //! safe startup, locking and tracking who uses what.
 
-use crate::Core::region::{ChannelHandle, Region, RegionName, Role};
+use crate::Core::region::{AdminGuard, Region, RegionName, Role};
 use crate::MPMC::Buffer::layout::MAX_CHANNELS;
 use crate::MPMC::Buffer::RingBuffer;
 use std::io;
@@ -14,9 +14,8 @@ mod getters;
 
 /// A view of one channel.
 ///
-/// A partition inside a `Producer` or `Consumer` also marks the channel as open, so that it
-/// can't be removed. One from `create_channel`, `get_channel` or `get_channels` doesn't: use
-/// those to set up and monitor channels, not to send or receive while others remove them.
+/// The ring and all its clones keep the channel open. Setup and monitoring views
+/// register as consumers. Drop them before removing the channel.
 #[derive(Clone)]
 pub struct ChannelPartition {
     /// The underlying ring buffer for this channel
@@ -25,9 +24,6 @@ pub struct ChannelPartition {
     pub channel_id: u32,
     /// The capacity of the channel
     pub capacity: usize,
-    /// Keeps the channel open. Dropping the last clone closes it.
-    _handle: Option<Arc<ChannelHandle>>,
-    /// Keeps the memory behind `buffer` mapped.
     region: Arc<Region>,
 }
 
@@ -72,7 +68,7 @@ impl SharedMemoryAllocator {
     ) -> io::Result<ChannelPartition> {
         let guard = self.region.lock_admin()?;
         let channel_id = self.region.create_channel(&guard, capacity, requested_id)?;
-        self.partition(channel_id, None)?
+        self.partition(&guard, channel_id, Role::Consumer)?
             .ok_or_else(|| channel_not_found(channel_id))
     }
 
@@ -88,35 +84,38 @@ impl SharedMemoryAllocator {
         if let Some(capacity) = create_capacity {
             self.region.create_channel(&guard, capacity, Some(channel_id))?;
         }
-        let handle = self.region.open_channel(&guard, channel_id, role)?;
-        self.partition(channel_id, Some(Arc::new(handle)))?
+        self.partition(&guard, channel_id, role)?
             .ok_or_else(|| channel_not_found(channel_id))
     }
 
     fn partition(
         &self,
+        guard: &AdminGuard,
         channel_id: u32,
-        handle: Option<Arc<ChannelHandle>>,
+        role: Role,
     ) -> io::Result<Option<ChannelPartition>> {
-        let view = self.region.view_channel(channel_id)?;
+        let view = self.region.ring(guard, channel_id, role)?;
         Ok(view.map(|buffer| ChannelPartition {
             capacity: buffer.capacity(),
             buffer,
             channel_id,
-            _handle: handle,
             region: Arc::clone(&self.region),
         }))
     }
 
     /// Get a channel by ID. `None` if it doesn't exist or its metadata is corrupt.
     pub fn get_channel(&self, channel_id: u32) -> Option<ChannelPartition> {
-        self.partition(channel_id, None).ok().flatten()
+        let guard = self.region.lock_admin().ok()?;
+        self.partition(&guard, channel_id, Role::Consumer).ok().flatten()
     }
 
     /// Every channel, in order of ID.
     pub fn get_channels(&self) -> Vec<ChannelPartition> {
+        let Ok(guard) = self.region.lock_admin() else {
+            return Vec::new();
+        };
         (0..MAX_CHANNELS as u32)
-            .filter_map(|channel_id| self.get_channel(channel_id))
+            .filter_map(|id| self.partition(&guard, id, Role::Consumer).ok().flatten())
             .collect()
     }
 

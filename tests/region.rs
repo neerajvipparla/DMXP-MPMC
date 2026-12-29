@@ -460,6 +460,29 @@ fn remove_channel_is_busy_while_this_process_has_it_open() {
 
 #[test]
 #[serial]
+fn detached_rings_keep_the_mapping_and_channel_open() {
+    let region = TestRegion::new("rings");
+    open(&region).create_channel(16, Some(0)).unwrap();
+    for via_partition in [false, true] {
+        let allocator = open(&region);
+        let weak = Arc::downgrade(allocator.region());
+        let ring = if via_partition {
+            allocator.open_channel(0, None, Role::Producer).unwrap().buffer.clone()
+        } else {
+            allocator.region().view_channel(0).unwrap().unwrap()
+        };
+        drop(allocator);
+        let allocator = SharedMemoryAllocator::from_region(weak.upgrade().unwrap());
+        assert!(is_busy(allocator.remove_channel(0)));
+        assert_eq!(ring.head(), 0);
+        drop((ring, allocator));
+        assert!(weak.upgrade().is_none());
+    }
+    open(&region).remove_channel(0).unwrap();
+}
+
+#[test]
+#[serial]
 fn a_reused_channel_starts_clean() {
     let region = TestRegion::new("reuse");
     let allocator = open(&region);

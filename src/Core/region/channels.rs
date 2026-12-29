@@ -245,20 +245,33 @@ impl RegionCore {
         self.map.store_channel_count();
         Ok(())
     }
-
-    /// A view of a channel, without marking it as open. `None` if it doesn't exist.
-    pub fn view_channel(&self, channel: u32) -> io::Result<Option<RingBuffer>> {
-        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(channel as usize)? else {
-            return Ok(None);
-        };
-        // SAFETY: `geometry` checked that the entry and the whole band are in the mapping.
-        let ring = unsafe { RingBuffer::new(entry, band, Arc::clone(self.store())) };
-        // `new` reads the capacity again. If it differs, the channel is being replaced.
-        Ok((ring.capacity() == capacity).then_some(ring))
-    }
 }
 
 impl Region {
+    /// Open a ring, keeping its channel registered as a consumer until the last clone drops.
+    pub fn view_channel(self: &Arc<Self>, channel: u32) -> io::Result<Option<RingBuffer>> {
+        let guard = self.lock_admin()?;
+        self.ring(&guard, channel, Role::Consumer)
+    }
+
+    pub(crate) fn ring(
+        self: &Arc<Self>,
+        guard: &AdminGuard,
+        channel: u32,
+        role: Role,
+    ) -> io::Result<Option<RingBuffer>> {
+        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(channel as usize)? else {
+            return Ok(None);
+        };
+        let handle = self.open_channel(guard, channel, role)?;
+        // SAFETY: geometry checked the entire band under admin.lock. The handle keeps
+        // the region mapped and prevents reuse of the band after we release that lock.
+        let mut ring = unsafe { RingBuffer::new(entry, band, Arc::clone(self.store())) };
+        debug_assert_eq!(ring.capacity(), capacity);
+        ring.handle = Some(Arc::new(handle));
+        Ok(Some(ring))
+    }
+
     /// Mark an existing channel as open by this process.
     pub fn open_channel(
         self: &Arc<Self>,
