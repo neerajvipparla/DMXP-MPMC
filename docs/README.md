@@ -29,7 +29,7 @@ cargo run -p dmxp-tui          # Terminal 2
 ## Key Facts
 
 - **SHM region**: `/dev/shm/dmxp_alloc` (128 MB)
-- **Overflow store**: `/dev/shm/dmxp_ovf_ctrl` + `/dev/shm/dmxp_ovf_data_N` (32 MB chunks)
+- **Overflow store**: `/{namespace}_ctrl` plus 32 MB chunks named `/sfb{instance}-{id}`. At most 32 chunks (1 GB) unless the region was created with `ChannelBuilder::with_max_store_chunks`; unread messages never expire
 - **Inline limit**: `MSG_INLINE` = 1024 bytes; overflow threshold = 921 bytes (90%); larger messages spill to SFU
 - **Max channels**: 256
 - **Magic number**: `0x444D58505F4D454D` ("DMXP_MEM")

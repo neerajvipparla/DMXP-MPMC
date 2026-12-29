@@ -1,6 +1,8 @@
+//! The store for large messages, kept in shared memory next to each region.
+
+use sfb::backend::shared::SharedBackend;
 use sfb::lifecycle::BlobStoreLifecycleExt;
-use sfb::{Config, PinnedBlobStore};
-use std::ffi::CString;
+use sfb::{BlobError, Config, PinnedBlobStore, SharedOptions};
 use std::io;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,127 +12,86 @@ use crate::DmxpError;
 /// Size of one data chunk, and so roughly the largest message.
 const CHUNK_SIZE: usize = 32 * 1024 * 1024;
 
-/// Smallest valid control file of this sfb version.
-const CONTROL_SIZE: usize = 128;
+/// Most chunks a store may have at once, unless the region's creator chose another limit: 1 GB.
+pub const DEFAULT_MAX_CHUNKS: u32 = 32;
+
+/// How often each process looks for chunks to free.
+const CLEANUP_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Whether `open_store` makes a new store or uses the existing one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreMode {
-    Create,
+    /// The limit is stored in the store and applies to every process.
+    Create { max_chunks: u32 },
     Attach,
 }
 
 /// Open the large-message store of a region. Every process goes through here, with the
 /// region's `admin.lock` held.
 ///
-/// `Create` expects that `remove_store` ran first. The store stays when its handles are
-/// dropped, and its messages never expire.
-///
-/// TODO: move to `create_shared` / `open_shared` when sfb v4 lands. Until then `region_id`
-/// isn't stored, and only the lock and the order of creation keep region and store paired.
+/// The store carries `region_id`, so one left by another generation of the region is refused.
+/// It stays when its handles are dropped, and its messages never expire. `Create` expects that
+/// `remove_store` ran first.
 pub fn open_store(
     namespace: &str,
     mode: StoreMode,
-    _region_id: u64,
+    region_id: u64,
 ) -> io::Result<Arc<PinnedBlobStore>> {
-    let builder = || {
-        BlobStoreBuilder::new().with_ttl(u64::MAX) // never expire
+    let config = Config {
+        default_ttl_ms: None,
+        ..Config::default()
     };
-    if mode == StoreMode::Create {
-        let creator = builder()
-            .with_cleanup_interval(None)
-            .with_shared_mode(namespace, CHUNK_SIZE)
-            .build()
-            .map_err(|err| store_error(namespace, err))?;
-        // This sfb version deletes the store for everyone when its creator drops it. Leak the
-        // creator's handle instead, and attach like any other process. The cost is one chunk
-        // mapped until this process exits.
-        std::mem::forget(creator);
-    }
-    // sfb maps the whole header without checking the object length. Reading
-    // a short mapping can raise SIGBUS. The region's admin.lock excludes reset.
-    match raw_size(&control_name(namespace))? {
-        Some(size) if size >= CONTROL_SIZE => {}
-        _ => return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("large-message store {namespace:?} has a missing or truncated control file"),
-        )),
-    }
-    builder()
-        .with_shared_attach(namespace, CHUNK_SIZE)
-        .build()
-        .map_err(|err| store_error(namespace, err))
+    let options = |max_chunks| SharedOptions {
+        max_chunks,
+        store_id: region_id,
+        unlink_on_drop: false,
+    };
+    let store = match mode {
+        StoreMode::Create { max_chunks } => {
+            PinnedBlobStore::create_shared(config, namespace, CHUNK_SIZE, options(Some(max_chunks)))
+        }
+        StoreMode::Attach => PinnedBlobStore::open_shared(config, namespace, options(None)),
+    };
+    let store = Arc::new(store.map_err(open_error)?);
+    store.start_cleanup(CLEANUP_INTERVAL);
+    Ok(store)
 }
 
-fn store_error(namespace: &str, err: sfb::BlobError) -> io::Error {
-    match err {
-        // sfb reports every failed system call as this, including a missing file.
-        sfb::BlobError::OutOfMemory => match raw_size(&control_name(namespace)) {
-            Ok(None) => io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("the large-message store {namespace:?} is missing; reset the region"),
-            ),
-            _ => DmxpError::OutOfSharedMemory.into(),
-        },
-        err => io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("can't open the large-message store {namespace:?}: {err}"),
-        ),
-    }
-}
-
-/// Delete a region's store, if there is one. Processes that have it mapped keep their mapping.
+/// Delete a region's store, if there is one, however incomplete or old it is. Processes that
+/// have it open can still read what they have mapped, but can't add to it.
 pub fn remove_store(namespace: &str) -> io::Result<()> {
-    let control = control_name(namespace);
-    match raw_size(&control)? {
-        None => Ok(()),
-        // Its creator died before sizing it. sfb would read past its end, which is fatal.
-        Some(size) if size < CONTROL_SIZE => raw_unlink(&control),
-        Some(_) => sfb::backend::shared::SharedBackend::cleanup_namespace(namespace)
-            .map_err(|err| store_error(namespace, err)),
+    SharedBackend::cleanup_namespace(namespace).map_err(open_error)
+}
+
+/// Why a store can't be opened, created or removed.
+fn open_error(err: BlobError) -> io::Error {
+    match err {
+        BlobError::OutOfMemory => DmxpError::OutOfSharedMemory.into(),
+        BlobError::IncompatibleVersion => DmxpError::IncompatibleStore.into(),
+        // A region becomes READY after its store, so under admin.lock none of these three can
+        // be a creator that is still busy. Creating a new store would hide the lost messages.
+        BlobError::NotFound => DmxpError::StoreUnusable("it is missing").into(),
+        BlobError::NotReady => DmxpError::StoreUnusable("it is incomplete").into(),
+        BlobError::StoreIdMismatch => {
+            DmxpError::StoreUnusable("it belongs to another generation of the region").into()
+        }
+        // We just removed it, so someone is creating it without holding our admin.lock.
+        BlobError::AlreadyExists => DmxpError::Busy("large-message store").into(),
+        BlobError::Io(err) => err,
+        err => io::Error::new(io::ErrorKind::InvalidData, err),
     }
 }
 
-/// Size of a shared-memory object, or `None` if there is no such object.
-fn raw_size(name: &CString) -> io::Result<Option<usize>> {
-    // SAFETY: `name` is a valid C string.
-    let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDWR, 0o600 as libc::c_uint) };
-    if fd < 0 {
-        let err = io::Error::last_os_error();
-        return if err.kind() == io::ErrorKind::NotFound {
-            Ok(None)
-        } else {
-            Err(err)
-        };
+/// Why a message can't be stored.
+pub(crate) fn append_error(err: BlobError) -> io::Error {
+    match err {
+        BlobError::DataTooLarge { size, max } => DmxpError::MessageTooLarge { size, max }.into(),
+        BlobError::OutOfMemory => DmxpError::OutOfSharedMemory.into(),
+        // Only a reset deletes a store that is in use.
+        BlobError::NotFound => DmxpError::RegionReset.into(),
+        // Wrapped, because a system error of kind WouldBlock would look like a full channel.
+        err => io::Error::other(err),
     }
-    // SAFETY: an all-zero `stat` is valid, and `fd` is open until the `close` below.
-    let (code, stat, err) = unsafe {
-        let mut stat: libc::stat = std::mem::zeroed();
-        let code = libc::fstat(fd, &mut stat);
-        let err = io::Error::last_os_error();
-        libc::close(fd);
-        (code, stat, err)
-    };
-    if code != 0 {
-        return Err(err);
-    }
-    Ok(Some(stat.st_size.max(0) as usize))
-}
-
-fn raw_unlink(name: &CString) -> io::Result<()> {
-    // SAFETY: `name` is a valid C string.
-    if unsafe { libc::shm_unlink(name.as_ptr()) } == 0 {
-        return Ok(());
-    }
-    match io::Error::last_os_error() {
-        err if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        err => Err(err),
-    }
-}
-
-/// Region names never contain NUL, so neither do their namespaces.
-fn control_name(namespace: &str) -> CString {
-    CString::new(format!("/{namespace}_ctrl").replace('\0', "")).unwrap_or_default()
 }
 
 pub struct BlobStoreBuilder {
@@ -142,7 +103,7 @@ pub struct BlobStoreBuilder {
 
 /// Configuration for shared (cross-process) mode.
 struct SharedModeConfig {
-    /// Namespace prefix for `/dev/shm/{namespace}_ctrl`, `_data_*` files.
+    /// Name of the store; its control object is `{namespace}_ctrl`.
     namespace: String,
     /// Byte size of each data chunk (default: 32 MB).
     chunk_size: usize,
@@ -198,7 +159,7 @@ impl BlobStoreBuilder {
 
     /// Set the default TTL for stored data (in milliseconds)
     pub fn with_ttl(mut self, ttl_ms: u64) -> Self {
-        self.config.default_ttl_ms = ttl_ms;
+        self.config.default_ttl_ms = Some(ttl_ms);
         self
     }
 
@@ -210,7 +171,8 @@ impl BlobStoreBuilder {
 
     /// Enable cross-process shared memory mode (creator).
     ///
-    /// The first process to call this creates the `/dev/shm` files.
+    /// `build` returns `AlreadyExists` if the store exists, and dropping the built store
+    /// deletes it. Regions use `open_store` instead.
     /// Subsequent processes should use `with_shared_attach()`.
     #[cfg(unix)]
     pub fn with_shared_mode(mut self, namespace: &str, chunk_size: usize) -> Self {
@@ -224,7 +186,7 @@ impl BlobStoreBuilder {
 
     /// Enable cross-process shared memory mode (attacher).
     ///
-    /// Attaches to an existing shared region created by another process.
+    /// Attaches to an existing store created by another process, which decides the chunk size.
     #[cfg(unix)]
     pub fn with_shared_attach(mut self, namespace: &str, chunk_size: usize) -> Self {
         self.shared_mode = Some(SharedModeConfig {

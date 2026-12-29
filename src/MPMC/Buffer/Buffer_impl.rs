@@ -12,6 +12,7 @@ use super::layout::ChannelEntry;
 use super::Buffer::{RingBuffer, Slot, MSG_INLINE};
 use crate::error::DmxpError;
 use crate::Core::futex::{futex_wait, futex_wake};
+use crate::Core::sfu::append_error;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 
 /// Metadata and payload of one message.
@@ -149,13 +150,7 @@ impl RingBuffer {
         if !needs_store(meta, payload) {
             return Ok(Body::Inline(payload));
         }
-        self.sfu.append_shared(payload).map(Body::Stored).map_err(|e| match e {
-            sfb::BlobError::DataTooLarge { size, max } => {
-                DmxpError::MessageTooLarge { size, max }.into()
-            }
-            sfb::BlobError::OutOfMemory => DmxpError::OutOfSharedMemory.into(),
-            other => io::Error::other(other),
-        })
+        self.sfu.append_shared(payload).map(Body::Stored).map_err(append_error)
     }
 
     /// Give back stored payloads that will not be sent.

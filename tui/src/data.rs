@@ -97,7 +97,7 @@ impl Poller {
             // Per-channel previous values for rate computation.
             let mut prev_channels: Vec<Option<ChannelPrev>> = Vec::new();
             let mut prev_sfb = SfbPrev {
-                total_appends: 0,
+                total_appends: allocator.sfu().shared_stats().total_entries,
                 instant: Instant::now(),
             };
             // Throughput history indexed by channel order.
@@ -105,8 +105,8 @@ impl Poller {
 
             loop {
                 let channels = allocator.get_channels();
-                let sfb = allocator.sfu();
-                let prof = sfb.profiler().stats();
+                // Read from shared memory, so it covers every process.
+                let store = allocator.sfu().shared_stats();
 
                 // Grow prev/history vecs if new channels appeared.
                 while prev_channels.len() < channels.len() {
@@ -161,22 +161,23 @@ impl Poller {
 
                 // SFB snapshot.
                 let sfb_appends_per_sec = {
-                    let delta = prof.total_appends.saturating_sub(prev_sfb.total_appends) as f64;
+                    let delta = store.total_entries.saturating_sub(prev_sfb.total_appends) as f64;
                     let secs = now.duration_since(prev_sfb.instant).as_secs_f64();
                     if secs > 0.0 { delta / secs } else { 0.0 }
                 };
                 prev_sfb = SfbPrev {
-                    total_appends: prof.total_appends,
+                    total_appends: store.total_entries,
                     instant: now,
                 };
 
+                let free = store.capacity_bytes.saturating_sub(store.used_bytes);
                 let sfb_snap = SfbSnapshot {
-                    active_pages: prof.active_pages,
-                    active_capacity_bytes: prof.active_capacity_bytes,
-                    active_data_bytes: prof.active_data_bytes,
-                    free_space_bytes: prof.free_space_bytes,
-                    fragmentation_ratio: prof.fragmentation_ratio,
-                    total_appends: prof.total_appends,
+                    active_pages: store.live_chunks as usize,
+                    active_capacity_bytes: store.capacity_bytes,
+                    active_data_bytes: store.used_bytes,
+                    free_space_bytes: free,
+                    fragmentation_ratio: free as f64 / store.capacity_bytes.max(1) as f64,
+                    total_appends: store.total_entries,
                     appends_per_sec: sfb_appends_per_sec,
                 };
 

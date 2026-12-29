@@ -104,17 +104,8 @@ impl std::ops::Deref for HeapRing {
 }
 
 /// How many chunks of a store exist.
-pub fn chunk_files(store: &str) -> usize {
-    (0..10_000)
-        .filter(|i| {
-            let name = std::ffi::CString::new(format!("/{store}_data_{i}")).unwrap();
-            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
-            if fd >= 0 {
-                unsafe { libc::close(fd) };
-            }
-            fd >= 0
-        })
-        .count()
+pub fn chunk_count(store: &PinnedBlobStore) -> usize {
+    store.shared_stats().live_chunks as usize
 }
 
 /// A store name no other test process uses. Short, because macOS allows 31 characters.

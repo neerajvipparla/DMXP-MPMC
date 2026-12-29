@@ -221,7 +221,7 @@ fn truncated_store_control_is_refused_before_attachment() {
     let mut child = TestChild::spawn();
     child.answer();
     let response = child.ask(&format!("open {} {MB}", region.0));
-    assert!(response.starts_with("error InvalidData"), "{response}");
+    assert!(response.starts_with("error StoreUnusable"), "{response}");
     child.exit();
     assert_eq!(Region::attach(&region.0).err().unwrap().kind(), io::ErrorKind::InvalidData);
     let shm = attach_shared_memory(&region.names().shm_name(), 0).unwrap();

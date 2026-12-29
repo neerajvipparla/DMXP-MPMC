@@ -4,7 +4,7 @@ mod ring_support;
 use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
 use dmxp_mpmc::DmxpError;
 use dmxp_mpmc::MPMC::Structs::MessageMeta;
-use ring_support::{chunk_files, store_name, within, Channel, HeapRing};
+use ring_support::{chunk_count, store_name, within, Channel, HeapRing};
 use serial_test::serial;
 use sfb::{Config, PinnedBlobStore};
 use std::io::ErrorKind;
@@ -151,8 +151,8 @@ fn losing_the_race_for_a_slot_releases_the_stored_payload() {
     within(60, || {
         const PRODUCERS: usize = 4;
         const EACH: usize = 100;
-        let (name, chunk) = (store_name(), 64 * 1024);
-        let store = manual_store(&name, chunk);
+        let chunk = 64 * 1024;
+        let store = manual_store(&store_name(), chunk);
         let ring = HeapRing::new(2, store.clone());
         // One chunk per payload, so every payload that isn't released keeps a chunk.
         let blob = vec![3u8; chunk * 2 / 3];
@@ -174,7 +174,7 @@ fn losing_the_race_for_a_slot_releases_the_stored_payload() {
             }
         });
         let freed = store.cleanup_shared();
-        let left = chunk_files(&name);
+        let left = chunk_count(&store);
         println!("{freed} chunks freed, {left} left");
         // The store writes to 8 chunks at once and may keep one in reserve for each.
         assert!(left <= 16, "{left} chunks still hold unreleased payloads ({freed} freed)");

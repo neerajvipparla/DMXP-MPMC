@@ -7,6 +7,7 @@
 #![allow(dead_code)]
 
 use dmxp_mpmc::Core::region::{claims::ClaimKind, Region, RegionName};
+use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
 use dmxp_mpmc::DmxpError;
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
@@ -165,6 +166,10 @@ fn describe(err: &std::io::Error) -> String {
     }
 }
 
+fn namespace(region: &Region) -> String {
+    RegionName::new(region.name()).unwrap().store_namespace()
+}
+
 /// Serve commands until stdin closes. Does nothing unless this process is a `TestChild`.
 pub fn run_child() {
     if std::env::var_os(CHILD_ENV).is_none() {
@@ -173,6 +178,7 @@ pub fn run_child() {
     let mut region: Option<Arc<Region>> = None;
     let mut producer: Option<Producer> = None;
     let mut consumer: Option<Consumer> = None;
+    let mut old_store = None;
     println!("{MARK}ready");
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -214,6 +220,27 @@ pub fn run_child() {
                 std::mem::forget(op);
                 "ok".into()
             }),
+            // keep-store: store something, and keep a handle to the store that frees chunks
+            // as soon as they are read
+            "keep-store" => {
+                let store = BlobStoreBuilder::new()
+                    .with_shared_attach(&namespace(region.as_ref().unwrap()), 0)
+                    .with_decay_timeout(0)
+                    .with_cleanup_interval(None)
+                    .build()
+                    .unwrap();
+                let handle = store.append_shared(&[9; 100]).unwrap();
+                old_store = Some((store, handle));
+                Ok("ok".into())
+            }
+            // use-store: do with it whatever a process that missed a reset might still do.
+            // Answers with the number of chunks freed.
+            "use-store" => {
+                let (store, handle) = old_store.as_ref().unwrap();
+                store.acknowledge_shared(handle);
+                let _ = store.append_shared(&[9; 100]);
+                Ok(store.cleanup_shared().to_string())
+            }
             "fork" => Ok(fork_and_report(
                 region.as_ref().unwrap(),
                 producer.as_ref().unwrap(),
@@ -223,6 +250,7 @@ pub fn run_child() {
                 producer = None;
                 consumer = None;
                 region = None;
+                old_store = None;
                 if words[0] == "exit" {
                     std::process::exit(0);
                 }

@@ -52,6 +52,22 @@ use locks::{LockDir, LockFile};
 use maintenance::{Maintenance, MaintenanceTask};
 use mapping::{Found, Mapping};
 
+/// How to create a region. One that exists keeps what it was created with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateOptions {
+    /// Usable size in bytes, without the large-message store.
+    pub size: usize,
+    /// Most 32 MB chunks that the large-message store may have at once. When they are full,
+    /// sending a large message fails with `DmxpError::OutOfSharedMemory`.
+    pub max_store_chunks: u32,
+}
+
+impl CreateOptions {
+    pub fn new(size: usize) -> Self {
+        Self { size, max_store_chunks: sfu::DEFAULT_MAX_CHUNKS }
+    }
+}
+
 /// An open region. Each process has at most one per name, shared by all its handles.
 ///
 /// Dropping the last `Arc` closes it. The shared memory and its messages stay.
@@ -102,6 +118,11 @@ impl Region {
 
     /// `open` if `create_size` is given, else `attach`.
     pub fn open_named(name: &RegionName, create_size: Option<usize>) -> io::Result<Arc<Self>> {
+        Self::open_with(name, create_size.map(CreateOptions::new))
+    }
+
+    /// Open region `name`, creating it if it doesn't exist and `create` is given.
+    pub fn open_with(name: &RegionName, create_options: Option<CreateOptions>) -> io::Result<Arc<Self>> {
         // Before touching the registry, which the fork handler resets.
         fork::install_handlers()?;
         let slot = registry::slot(name.as_str());
@@ -119,7 +140,7 @@ impl Region {
             )
         };
         // Lets a consumer poll for a region without creating lock files.
-        if create_size.is_none() {
+        if create_options.is_none() {
             shared_memory_size(&name.shm_name())?;
         }
 
@@ -129,15 +150,15 @@ impl Region {
         failpoint!("region.locked");
 
         // Only "nothing there" and "never finished" lead to creating. Every error is returned.
-        let (map, store, created) = match (mapping::inspect(name)?, create_size) {
+        let (map, store, created) = match (mapping::inspect(name)?, create_options) {
             (Found::Ready(map), _) => {
                 check_admin_lock(&map, &guard, name)?;
                 let namespace = name.store_namespace();
                 let store = sfu::open_store(&namespace, StoreMode::Attach, map.region_id())?;
                 (map, store, false)
             }
-            (found @ (Found::Nothing | Found::Unfinished(_)), Some(size)) => {
-                let (map, store) = create(name, size, &dir, &guard, found)?;
+            (found @ (Found::Nothing | Found::Unfinished(_)), Some(options)) => {
+                let (map, store) = create(name, options, &dir, &guard, found)?;
                 (map, store, true)
             }
             (Found::Nothing | Found::Unfinished(_), None) => return Err(not_found()),
@@ -377,11 +398,18 @@ fn check_admin_lock(map: &Mapping, guard: &AdminGuard, name: &RegionName) -> io:
 /// Create a region and its store, replacing only a known unfinished region.
 fn create(
     name: &RegionName,
-    size: usize,
+    options: CreateOptions,
     dir: &LockDir,
     guard: &AdminGuard,
     found: Found,
 ) -> io::Result<(Mapping, Arc<PinnedBlobStore>)> {
+    let CreateOptions { size, max_store_chunks } = options;
+    if max_store_chunks == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the large-message store needs at least one chunk",
+        ));
+    }
     let too_small = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -423,7 +451,8 @@ fn create(
     // Only after acquiring the name can we discard a previous store. If that
     // fails, leave the unpublished header for the next locked startup to retry.
     sfu::remove_store(&namespace)?;
-    let store = sfu::open_store(&namespace, StoreMode::Create, region_id).inspect_err(|_| {
+    let mode = StoreMode::Create { max_chunks: max_store_chunks };
+    let store = sfu::open_store(&namespace, mode, region_id).inspect_err(|_| {
         if check_ownership().is_ok() {
             let _ = sfu::remove_store(&namespace);
             let _ = unlink_if_present(&shm_name);
@@ -465,7 +494,7 @@ mod tests {
         let guard = winner.lock_admin().unwrap();
         // Simulate an absent name at inspection, occupied by the time we create.
         for stale in [Found::Nothing, Found::Unfinished(None)] {
-            let err = create(&name, size, &dir, &guard, stale).err().unwrap();
+            let err = create(&name, CreateOptions::new(size), &dir, &guard, stale).err().unwrap();
             assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         }
         drop((guard, winner));

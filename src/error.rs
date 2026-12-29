@@ -20,6 +20,10 @@ pub enum DmxpError {
     Disconnected,
     /// The shared memory was written by an incompatible version.
     IncompatibleVersion { found: u32, expected: u32 },
+    /// The region's large-message store has another layout version.
+    IncompatibleStore,
+    /// The region's large-message store is missing, damaged or from another generation.
+    StoreUnusable(&'static str),
     /// `/dev/shm`, the region or the large-message store is full.
     OutOfSharedMemory,
     /// A fixed-size shared table (processes, threads, channels) is full.
@@ -42,9 +46,11 @@ impl DmxpError {
         use io::ErrorKind as K;
         match self {
             Self::MessageTooLarge { .. } | Self::DeliveryModeMismatch => K::InvalidInput,
-            Self::CorruptMessage(_) | Self::PayloadMissing => K::InvalidData,
+            Self::CorruptMessage(_) | Self::PayloadMissing | Self::StoreUnusable(_) => {
+                K::InvalidData
+            }
             Self::Disconnected | Self::RegionReset => K::BrokenPipe,
-            Self::IncompatibleVersion { .. } => K::Unsupported,
+            Self::IncompatibleVersion { .. } | Self::IncompatibleStore => K::Unsupported,
             Self::OutOfSharedMemory | Self::TableFull(_) => K::OutOfMemory,
             Self::Busy(_) => K::ResourceBusy,
             Self::UsedAfterFork | Self::StaleDelivery => K::Other,
@@ -70,6 +76,15 @@ impl fmt::Display for DmxpError {
                 f,
                 "shared memory has layout version {found}, this build needs {expected}; \
                  stop all processes using it, then reset the region"
+            ),
+            Self::IncompatibleStore => write!(
+                f,
+                "the large-message store has an incompatible layout version; \
+                 stop all processes using it, then reset the region"
+            ),
+            Self::StoreUnusable(why) => write!(
+                f,
+                "the large-message store doesn't match its region: {why}; reset the region"
             ),
             Self::OutOfSharedMemory => write!(f, "out of shared memory"),
             Self::TableFull(what) => write!(f, "too many {what}"),

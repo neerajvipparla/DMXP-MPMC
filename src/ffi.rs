@@ -124,10 +124,12 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::MessageTooLarge { .. }) => DMXP_ERROR_MESSAGE_TOO_LARGE,
         Some(E::CorruptMessage(_) | E::PayloadMissing) => DMXP_ERROR_CORRUPT,
         Some(E::Disconnected) => DMXP_ERROR_DISCONNECTED,
-        Some(E::IncompatibleVersion { .. }) => DMXP_ERROR_INCOMPATIBLE_VERSION,
+        Some(E::IncompatibleVersion { .. } | E::IncompatibleStore) => DMXP_ERROR_INCOMPATIBLE_VERSION,
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
         Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
-        Some(E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery) => DMXP_ERROR_INTERNAL,
+        Some(
+            E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery | E::StoreUnusable(_),
+        ) => DMXP_ERROR_INTERNAL,
         None => match err.kind() {
             io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
             io::ErrorKind::OutOfMemory => DMXP_ERROR_OUT_OF_MEMORY,

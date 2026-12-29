@@ -1,6 +1,7 @@
 use super::{Consumer, Producer};
 use crate::Core::alloc::SharedMemoryAllocator;
-use crate::Core::region::{Region, RegionName, Role};
+use crate::Core::sfu::DEFAULT_MAX_CHUNKS;
+use crate::Core::region::{CreateOptions, Region, RegionName, Role};
 use std::sync::Arc;
 
 pub struct ChannelBuilder {
@@ -8,6 +9,7 @@ pub struct ChannelBuilder {
     channel_id: u32,
     capacity: usize,
     region: Option<String>,
+    max_store_chunks: u32,
 }
 
 impl Default for ChannelBuilder {
@@ -17,6 +19,7 @@ impl Default for ChannelBuilder {
             channel_id: 0,                  // Default channel ID
             capacity: 1024,                 // Default capacity
             region: None,                   // DMXP_REGION, or the default region
+            max_store_chunks: DEFAULT_MAX_CHUNKS,
         }
     }
 }
@@ -29,6 +32,16 @@ impl ChannelBuilder {
     /// Size of the region in bytes. Only matters if this call creates the region.
     pub fn with_buffer_size(mut self, size: usize) -> Self {
         self.buffer_size = size;
+        self
+    }
+
+    /// Limit on the memory for messages that don't fit in a slot, in chunks of 32 MB. The
+    /// default is 32, or 1 GB. Only matters if this call creates the region.
+    ///
+    /// Unread messages never expire. Once the limit is reached, sending a large message fails
+    /// with [`DmxpError::OutOfSharedMemory`](crate::DmxpError) until consumers catch up.
+    pub fn with_max_store_chunks(mut self, chunks: u32) -> Self {
+        self.max_store_chunks = chunks;
         self
     }
 
@@ -61,7 +74,11 @@ impl ChannelBuilder {
     /// Open the channel for sending. Creates the region and the channel if they don't exist;
     /// existing ones keep their size and capacity.
     pub fn build_producer(self) -> std::io::Result<Producer> {
-        let region = Region::open_named(&self.region_name()?, Some(self.buffer_size))?;
+        let options = CreateOptions {
+            size: self.buffer_size,
+            max_store_chunks: self.max_store_chunks,
+        };
+        let region = Region::open_with(&self.region_name()?, Some(options))?;
         let allocator = SharedMemoryAllocator::from_region(region);
         let channel =
             allocator.open_channel(self.channel_id, Some(self.capacity), Role::Producer)?;
