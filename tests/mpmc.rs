@@ -84,7 +84,7 @@ fn mpmc_correctness_many_threads() {
 
             for i in 0..msgs_per_producer {
                 let payload = vec![i as u8]; // Simple payload
-                while buffer.0.enqueue(meta, &payload).is_none() {
+                while buffer.0.enqueue(meta, &payload).is_err() {
                     thread::yield_now();
                 }
             }
@@ -97,7 +97,7 @@ fn mpmc_correctness_many_threads() {
         let buffer = buffer.clone();
         let received_count = received_count.clone();
         handles.push(thread::spawn(move || loop {
-            if let Some((_meta, _data)) = buffer.0.dequeue() {
+            if let Some((_meta, _data)) = buffer.0.dequeue().unwrap() {
                 received_count.fetch_add(1, Ordering::Relaxed);
             } else {
                 if received_count.load(Ordering::Relaxed) >= total_msgs as u64 {
@@ -146,7 +146,7 @@ fn mpmc_throughput_print() {
         let meta = MessageMeta::default();
         let payload = vec![0u8; 8];
         for _ in 0..count {
-            while b_prod.0.enqueue(meta, &payload).is_none() {
+            while b_prod.0.enqueue(meta, &payload).is_err() {
                 std::hint::spin_loop();
             }
         }
@@ -156,7 +156,7 @@ fn mpmc_throughput_print() {
     let c = thread::spawn(move || {
         let mut rx = 0;
         while rx < count {
-            if b_cons.0.dequeue().is_some() {
+            if b_cons.0.dequeue().unwrap().is_some() {
                 rx += 1;
             } else {
                 std::hint::spin_loop();
@@ -214,7 +214,7 @@ fn mpmc_overflow_with_shared_backend() {
             payload[0] = i as u8; // Unique marker
             payload[OVERFLOW_SIZE - 1] = i as u8;
 
-            while b_prod.0.enqueue(meta, &payload).is_none() {
+            while b_prod.0.enqueue(meta, &payload).is_err() {
                 thread::yield_now();
             }
         }
@@ -224,7 +224,7 @@ fn mpmc_overflow_with_shared_backend() {
     let consumer = thread::spawn(move || {
         let mut received = 0;
         while received < NUM_MESSAGES {
-            if let Some((meta, data)) = b_cons.0.dequeue() {
+            if let Some((meta, data)) = b_cons.0.dequeue().unwrap() {
                 // Verify it's marked as overflow
                 assert_eq!(meta.overflow, 1);
 

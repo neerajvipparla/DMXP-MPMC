@@ -86,7 +86,7 @@ impl Consumer {
     pub fn receive_with_meta(&self) -> std::io::Result<Option<(MessageMeta, Vec<u8>)>> {
         let buffer = self.channel.buffer();
 
-        match buffer.dequeue() {
+        match buffer.dequeue()? {
             Some((meta, payload)) => {
                 self.update_last_message_time();
                 Ok(Some((meta, payload)))
@@ -122,7 +122,7 @@ impl Consumer {
         const MAX_SPINS: u32 = 4;
 
         loop {
-            match buffer.dequeue() {
+            match buffer.dequeue()? {
                 Some((meta, payload)) => {
                     self.update_last_message_time();
                     return Ok((meta, payload));

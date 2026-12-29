@@ -72,8 +72,8 @@ fn test_basic_ringbuffer_with_dhat() {
 
     println!("Performing enqueue/dequeue operations...");
     for i in 0..1000 {
-        if let Some(_idx) = rb.enqueue(meta, &payload) {
-            if let Some((_meta, len)) = rb.dequeue() {
+        if let Ok(_idx) = rb.enqueue(meta, &payload) {
+            if let Some((_meta, len)) = rb.dequeue().unwrap() {
                 if i % 100 == 0 {
                     println!("  Processed {} messages (len: {})", i, len.len());
                 }
@@ -113,8 +113,8 @@ fn test_basic_ringbuffer_with_memory_stats() {
 
     println!("Performing enqueue/dequeue operations...");
     for i in 0..1000 {
-        rb.enqueue(meta, &payload);
-        if let Some((_meta, _data)) = rb.dequeue() {
+        let _ = rb.enqueue(meta, &payload);
+        if let Some((_meta, _data)) = rb.dequeue().unwrap() {
             if i % 100 == 0 {
                 println!("  Processed {} messages", i);
             }
@@ -194,7 +194,7 @@ fn test_mpmc_stress_with_dhat() {
             let payload = vec![1u8; 100];
             let meta = MessageMeta::default();
             for i in 0..per_producer {
-                while rb.0.enqueue(meta, &payload).is_none() {
+                while rb.0.enqueue(meta, &payload).is_err() {
                     std::hint::spin_loop();
                 }
                 if i % 1000 == 0 {
@@ -209,7 +209,7 @@ fn test_mpmc_stress_with_dhat() {
         let consumed = consumed.clone();
         handles.push(thread::spawn(move || {
             while consumed.load(Relaxed) < total {
-                if rb.0.dequeue().is_some() {
+                if rb.0.dequeue().unwrap().is_some() {
                     let count = consumed.fetch_add(1, Relaxed) + 1;
                     if count % 5000 == 0 {
                         println!("  Consumer {}: consumed {} total", id, count);
@@ -286,7 +286,7 @@ fn test_mpmc_stress_with_memory_stats() {
             let payload = vec![1u8; 100];
             let meta = MessageMeta::default();
             for _i in 0..per_producer {
-                while rb.0.enqueue(meta, &payload).is_none() {
+                while rb.0.enqueue(meta, &payload).is_err() {
                     std::hint::spin_loop();
                 }
             }
@@ -298,7 +298,7 @@ fn test_mpmc_stress_with_memory_stats() {
         let consumed = consumed.clone();
         handles.push(thread::spawn(move || {
             while consumed.load(Relaxed) < total {
-                if rb.0.dequeue().is_some() {
+                if rb.0.dequeue().unwrap().is_some() {
                     consumed.fetch_add(1, Relaxed);
                 } else {
                     std::hint::spin_loop();
@@ -353,8 +353,8 @@ fn test_verify_zero_allocation() {
 
     println!("Running 10,000 enqueue/dequeue pairs...");
     for i in 0..10_000 {
-        rb.enqueue(meta, &payload);
-        if let Some((_meta, _data)) = rb.dequeue() {
+        let _ = rb.enqueue(meta, &payload);
+        if let Some((_meta, _data)) = rb.dequeue().unwrap() {
             if i % 1000 == 0 {
                 println!("  Processed {} pairs", i);
             }

@@ -87,6 +87,27 @@ impl HeapRing {
     }
 }
 
+impl std::ops::Deref for HeapRing {
+    type Target = RingBuffer;
+    fn deref(&self) -> &RingBuffer {
+        &self.ring
+    }
+}
+
+/// How many chunks of a store exist.
+pub fn chunk_files(store: &str) -> usize {
+    (0..10_000)
+        .filter(|i| {
+            let name = std::ffi::CString::new(format!("/{store}_data_{i}")).unwrap();
+            let fd = unsafe { libc::shm_open(name.as_ptr(), libc::O_RDONLY, 0) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            }
+            fd >= 0
+        })
+        .count()
+}
+
 /// A store name no other test process uses. Short, because macOS allows 31 characters.
 pub fn store_name() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
