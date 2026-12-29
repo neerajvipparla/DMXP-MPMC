@@ -316,7 +316,6 @@ fn peek_within(consumer: *mut ConsumerHandle, timeout_ms: i32) -> (i32, Vec<u8>)
 
 #[test]
 #[serial]
-#[ignore = "needs peek fix from fix/ring-buffer"]
 fn peek_on_an_empty_channel_reports_no_message() {
     let (_, p, c) = channel();
     assert_eq!(peek_within(c, 0).0, EMPTY);
@@ -326,7 +325,6 @@ fn peek_on_an_empty_channel_reports_no_message() {
 
 #[test]
 #[serial]
-#[ignore = "needs peek fix from fix/ring-buffer"]
 fn peek_returns_a_ready_message_without_consuming_it() {
     let (_, p, c) = channel();
     assert_eq!(send(p, b"ready"), OK);
@@ -339,7 +337,6 @@ fn peek_returns_a_ready_message_without_consuming_it() {
 
 #[test]
 #[serial]
-#[ignore = "needs peek fix from fix/ring-buffer"]
 fn peek_with_a_negative_timeout_waits_for_a_message() {
     let (_, p, c) = channel();
     let producer = p as usize;
@@ -433,7 +430,6 @@ fn bad_arguments_are_errors() {
 
 #[test]
 #[serial]
-#[ignore = "needs the message size check from fix/ring-buffer"]
 fn a_message_too_large_for_the_store_is_refused() {
     let (_, p, c) = channel();
     assert_eq!(send(p, &vec![0u8; 40 << 20]), TOO_LARGE);
