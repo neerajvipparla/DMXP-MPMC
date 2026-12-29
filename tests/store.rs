@@ -138,11 +138,8 @@ fn a_store_that_doesnt_belong_to_the_region_is_refused() {
     region.store().append_shared(b"works").unwrap();
 }
 
-#[test]
-#[serial]
-fn a_store_of_another_version_is_refused_and_can_be_reset() {
-    let region = TestRegion::new("storever");
-    drop(Region::open(&region.0, MB).unwrap());
+/// Change the version of a region's store, and return the previous one.
+fn set_store_version(region: &TestRegion, version: u32) -> u32 {
     let name = format!("/{}_ctrl", region.names().store_namespace());
     let name = std::ffi::CString::new(name).unwrap();
     // SAFETY: a new mapping of one page, which the control object has. The version is an
@@ -153,13 +150,50 @@ fn a_store_of_another_version_is_refused_and_can_be_reset() {
         let flags = libc::PROT_READ | libc::PROT_WRITE;
         let map = libc::mmap(std::ptr::null_mut(), 4096, flags, libc::MAP_SHARED, fd, 0);
         assert_ne!(map, libc::MAP_FAILED);
-        map.cast::<u32>().add(2).write_volatile(3);
+        let field = map.cast::<u32>().add(2);
+        let previous = field.read_volatile();
+        field.write_volatile(version);
         libc::munmap(map, 4096);
         libc::close(fd);
+        previous
     }
+}
+
+#[test]
+#[serial]
+fn an_older_store_is_refused_and_can_be_reset() {
+    let region = TestRegion::new("storeold");
+    drop(Region::open(&region.0, MB).unwrap());
+    set_store_version(&region, 3);
     assert_eq!(dmxp_error(Region::attach(&region.0)), DmxpError::IncompatibleStore);
     Region::reset(&region.0, false).unwrap();
     assert!(Region::open(&region.0, MB).unwrap().was_created());
+}
+
+#[test]
+#[serial]
+fn a_newer_store_is_never_deleted() {
+    let region = TestRegion::new("storenew");
+    let producer = builder(&region).build_producer().unwrap();
+    producer.send([3; 5000]).unwrap();
+    drop(producer);
+    let ours = set_store_version(&region, 99);
+
+    assert_eq!(dmxp_error(Region::open(&region.0, MB)), DmxpError::IncompatibleStore);
+    for force in [false, true] {
+        assert_eq!(dmxp_error(Region::reset(&region.0, force)), DmxpError::IncompatibleStore);
+    }
+    set_store_version(&region, ours);
+    let consumer = builder(&region).build_consumer().unwrap();
+    assert_eq!(consumer.receive().unwrap().unwrap(), [3; 5000], "nothing was changed");
+    drop(consumer);
+
+    // Nor may it be replaced when the region itself is gone.
+    set_store_version(&region, 99);
+    dmxp_mpmc::Core::SharedMemory::unlink_shared_memory(&region.names().shm_name()).unwrap();
+    assert_eq!(dmxp_error(Region::open(&region.0, MB)), DmxpError::IncompatibleStore);
+    assert_eq!(Region::attach(&region.0).err().unwrap().kind(), io::ErrorKind::NotFound);
+    assert_eq!(set_store_version(&region, ours), 99);
 }
 
 #[test]

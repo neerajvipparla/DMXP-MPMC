@@ -194,6 +194,9 @@ impl Region {
     /// included. `force` skips that check; processes that still use the old region must then
     /// be restarted. Regions of another layout version don't record who uses them, so stop
     /// those processes first. Succeeds if there is no such region.
+    ///
+    /// Changes nothing and returns `DmxpError::IncompatibleStore`, even with `force`, if a newer
+    /// version made the large-message store: only that version knows how to delete it.
     pub fn reset(name: &str, force: bool) -> io::Result<()> {
         Self::reset_named(&RegionName::new(name)?, force)
     }
@@ -205,6 +208,7 @@ impl Region {
         let dir = LockDir::new(name.lock_dir()?);
         dir.prepare()?;
         let _guard = dir.lock_admin(ADMIN_LOCK_TIMEOUT)?;
+        sfu::check_removable(&name.store_namespace())?;
 
         match mapping::inspect(name) {
             Ok(Found::Ready(map)) => {
@@ -421,6 +425,7 @@ fn create(
         return Err(too_small());
     }
     let (shm_name, namespace) = (name.shm_name(), name.store_namespace());
+    sfu::check_removable(&namespace)?;
 
     let region_id = random_id()?;
     if let Found::Unfinished(previous) = found {

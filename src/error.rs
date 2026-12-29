@@ -80,7 +80,8 @@ impl fmt::Display for DmxpError {
             Self::IncompatibleStore => write!(
                 f,
                 "the large-message store has an incompatible layout version; \
-                 stop all processes using it, then reset the region"
+                 stop all processes using it, then reset the region with the newest \
+                 DMXP version that used it"
             ),
             Self::StoreUnusable(why) => write!(
                 f,
