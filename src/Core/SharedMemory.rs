@@ -287,24 +287,31 @@ mod linux {
     }
 
     /// Allocate the pages now: on a full tmpfs, a sparse file would raise SIGBUS at the
-    /// first write instead.
-    fn reserve(file: &File, size: usize) -> io::Result<()> {
+    /// first write instead. The file's length stays 0, which tells other processes that it
+    /// isn't finished.
+    pub(super) fn reserve(file: &File, size: usize) -> io::Result<()> {
         if size == 0 {
             return Ok(()); // fallocate rejects this; mmap reports it.
         }
         loop {
-            // SAFETY: the descriptor is open. The error is returned, not put in errno.
-            match unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, size as libc::off_t) } {
-                0 => return Ok(()),
-                libc::EINTR => continue,
-                code => return Err(os_error(code)),
+            // SAFETY: the descriptor is open, and the call takes no pointers.
+            let code = unsafe {
+                libc::fallocate(file.as_raw_fd(), libc::FALLOC_FL_KEEP_SIZE, 0, size as libc::off_t)
+            };
+            if code == 0 {
+                return Ok(());
+            }
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                code => return Err(os_error(code.unwrap_or(libc::EIO))),
             }
         }
     }
 
     fn size_and_map(file: File, size: usize) -> io::Result<Mapping> {
-        file.set_len(size as u64)?;
+        // In this order: if we die between the two, nobody maps pages that don't exist.
         reserve(&file, size)?;
+        file.set_len(size as u64)?;
         Mapping::new(file.into(), size)
     }
 
@@ -450,5 +457,18 @@ mod tests {
             os_error(libc::EACCES).kind(),
             io::ErrorKind::PermissionDenied
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reserved_object_has_no_size_yet() {
+        let name = format!("dmxp_reserve_{}", std::process::id());
+        let path = format!("/dev/shm/{name}");
+        let file = std::fs::File::create_new(&path).unwrap();
+        let result = linux::reserve(&file, 1 << 20);
+        let size = shared_memory_size(&name);
+        std::fs::remove_file(&path).unwrap();
+        result.unwrap();
+        assert_eq!(size.unwrap(), 0);
     }
 }
