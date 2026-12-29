@@ -42,9 +42,18 @@ impl Drop for TestRegion {
     }
 }
 
-/// Empty the default region, for tests of the older API, which always uses that one.
-pub fn reset_default_region() {
-    Region::reset_named(&RegionName::from_env().unwrap(), true).expect("reset default region");
+/// For serial tests of APIs with no region argument. Override the environment
+/// once per test binary, before opening handles or spawning workers. Only the
+/// generated name is ever passed to reset, even if the environment changes.
+#[must_use]
+pub fn isolated_default_region() -> TestRegion {
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        let name = format!("test_{}_{:016x}", std::process::id(), fastrand::u64(..));
+        std::env::set_var("DMXP_REGION", &name);
+        name
+    });
+    TestRegion(name.clone())
 }
 
 pub struct TestChild {

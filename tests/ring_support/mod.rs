@@ -2,7 +2,10 @@
 #![allow(dead_code)]
 
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{Region, RegionName};
+use dmxp_mpmc::Core::region::Region;
+
+#[path = "../common/mod.rs"]
+mod common;
 use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
 use dmxp_mpmc::MPMC::Buffer::{RingBuffer, Slot};
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
@@ -31,20 +34,22 @@ pub fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'stat
 pub struct Channel {
     pub region: SharedMemoryAllocator,
     pub id: u32,
+    _cleanup: common::TestRegion,
 }
 
 impl Channel {
     pub fn new(capacity: usize) -> Self {
-        // Opening keeps what is there, so clear the previous test's messages first.
-        let name = RegionName::from_env().expect("region name");
-        Region::reset_named(&name, true).expect("reset region");
-        let region = SharedMemoryAllocator::new(REGION_SIZE).expect("region");
+        let name = common::TestRegion::new(&format!("ring_{:016x}", fastrand::u64(..)));
+        let region = SharedMemoryAllocator::from_region(Region::open(&name.0, REGION_SIZE).expect("region"));
         region.create_channel(capacity, Some(0)).expect("channel");
-        Self { region, id: 0 }
+        Self { region, id: 0, _cleanup: name }
     }
 
     fn builder(&self) -> ChannelBuilder {
-        ChannelBuilder::new().with_buffer_size(REGION_SIZE).with_channel_id(self.id)
+        ChannelBuilder::new()
+            .with_region(self.region.region().name())
+            .with_buffer_size(REGION_SIZE)
+            .with_channel_id(self.id)
     }
 
     pub fn producer(&self) -> Producer {

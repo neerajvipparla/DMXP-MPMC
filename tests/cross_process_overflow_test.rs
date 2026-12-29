@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::reset_default_region;
+use common::isolated_default_region;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::thread;
@@ -22,8 +22,7 @@ const NUM_MESSAGES: usize = 5;
 #[serial_test::serial]
 #[cfg(unix)]
 fn test_cross_process_overflow() {
-    // Clean up any previous test artifacts
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Start producer process
     let producer_handle = thread::spawn(|| {
@@ -41,9 +40,6 @@ fn test_cross_process_overflow() {
 
     // Check consumer results
     assert!(consumer_result, "Consumer failed to receive overflow messages");
-
-    // Clean up
-    reset_default_region();
 }
 
 fn run_producer_process() {
@@ -137,8 +133,7 @@ fn run_consumer_process() -> bool {
 #[test]
 #[serial_test::serial]
 fn test_same_process_overflow() {
-    // Clean up any previous test artifacts
-    reset_default_region();
+    let _region = isolated_default_region();
 
     let allocator = SharedMemoryAllocator::new(16 * 1024 * 1024)  // 16MB instead of 128MB
         .expect("Failed to create allocator");
@@ -171,7 +166,4 @@ fn test_same_process_overflow() {
     assert_eq!(received[OVERFLOW_SIZE - 1], 0x42);
 
     println!("Same-process overflow test passed!");
-
-    // Clean up
-    reset_default_region();
 }

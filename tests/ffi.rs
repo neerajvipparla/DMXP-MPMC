@@ -1,8 +1,8 @@
-//! Tests for the C interface. They use machine-wide shared memory, so run them
-//! with `--test-threads=1` and with no other DMXP process running.
+//! Tests for the C interface. All default API users share a private test name.
+mod common;
 
+use common::{isolated_default_region, TestRegion};
 use dmxp_mpmc::ffi::*;
-use dmxp_mpmc::Core::region::{Region, RegionName};
 use serial_test::serial;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -11,25 +11,16 @@ const OK: i32 = 0;
 const INVALID_ARG: i32 = -2;
 const EMPTY: i32 = -5;
 
-/// Remove a region left by earlier runs, once per test binary.
-fn fresh_region() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let name = RegionName::from_env().expect("region name");
-        Region::reset_named(&name, true).expect("reset region");
-    });
-}
-
 /// A producer and consumer on a channel no other test uses.
-fn channel() -> (u32, *mut ProducerHandle, *mut ConsumerHandle) {
+fn channel() -> (TestRegion, u32, *mut ProducerHandle, *mut ConsumerHandle) {
     static NEXT: AtomicU32 = AtomicU32::new(1);
-    fresh_region();
+    let region = isolated_default_region();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     let producer = dmxp_producer_new(id, 64);
     assert!(!producer.is_null(), "producer");
     let consumer = dmxp_consumer_new(id);
     assert!(!consumer.is_null(), "consumer");
-    (id, producer, consumer)
+    (region, id, producer, consumer)
 }
 
 fn close(producer: *mut ProducerHandle, consumer: *mut ConsumerHandle) {
@@ -69,7 +60,7 @@ fn receive(consumer: *mut ConsumerHandle, cap: usize) -> (i32, usize, Vec<u8>, F
 #[test]
 #[serial]
 fn small_buffer_keeps_the_message_and_its_metadata() {
-    let (id, p, c) = channel();
+    let (_region, id, p, c) = channel();
     assert_eq!(send(p, b"first message"), OK);
     assert_eq!(send(p, b"second"), OK);
 
@@ -91,7 +82,7 @@ fn small_buffer_keeps_the_message_and_its_metadata() {
 #[test]
 #[serial]
 fn small_buffer_keeps_a_large_message() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     let big: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
     assert_eq!(send(p, &big), OK);
     assert_eq!(receive(c, 100).1, 5000);
@@ -102,7 +93,7 @@ fn small_buffer_keeps_a_large_message() {
 #[test]
 #[serial]
 fn null_out_buf_is_a_size_query() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(send(p, b"keep me"), OK);
     for given in [0usize, 1000] {
         let mut len = given;
@@ -117,7 +108,7 @@ fn null_out_buf_is_a_size_query() {
 #[test]
 #[serial]
 fn pending_message_is_returned_by_blocking_and_timed_receive_and_by_peek() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(send(p, b"abcdef"), OK);
     assert_eq!(receive(c, 1).0, INVALID_ARG);
 
@@ -154,7 +145,7 @@ fn pending_message_is_returned_by_blocking_and_timed_receive_and_by_peek() {
 #[serial]
 fn threads_sharing_a_handle_lose_and_duplicate_nothing() {
     const COUNT: u32 = 2000;
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     let shared = c as usize;
     let producer = p as usize;
     let got = AtomicU32::new(0);
@@ -225,7 +216,7 @@ fn last_error(cap: usize) -> (usize, String) {
 #[test]
 #[serial]
 fn failed_constructors_set_the_last_error() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
 
     assert!(dmxp_consumer_new(250).is_null());
     let (need, text) = last_error(256);
@@ -240,8 +231,7 @@ fn failed_constructors_set_the_last_error() {
 #[test]
 #[serial]
 fn last_error_is_truncated_safely_and_is_per_thread() {
-    fresh_region();
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert!(dmxp_consumer_new(250).is_null());
     let (need, full) = last_error(256);
 
@@ -263,7 +253,7 @@ fn last_error_is_truncated_safely_and_is_per_thread() {
 #[test]
 #[serial]
 fn failed_calls_describe_themselves() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(send(p, b"12345"), OK);
     assert_eq!(receive(c, 2).0, INVALID_ARG);
     let text = last_error(256).1;
@@ -313,7 +303,7 @@ fn peek_within(consumer: *mut ConsumerHandle, timeout_ms: i32) -> (i32, Vec<u8>)
 #[test]
 #[serial]
 fn peek_on_an_empty_channel_reports_no_message() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(peek_within(c, 0).0, EMPTY);
     assert_eq!(peek_within(c, 30).0, TIMEOUT);
     close(p, c);
@@ -322,7 +312,7 @@ fn peek_on_an_empty_channel_reports_no_message() {
 #[test]
 #[serial]
 fn peek_returns_a_ready_message_without_consuming_it() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(send(p, b"ready"), OK);
     for timeout in [0, 100, -1] {
         assert_eq!(peek_within(c, timeout), (OK, b"ready".to_vec()));
@@ -334,7 +324,7 @@ fn peek_returns_a_ready_message_without_consuming_it() {
 #[test]
 #[serial]
 fn peek_with_a_negative_timeout_waits_for_a_message() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     let producer = p as usize;
     let sender = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -357,7 +347,7 @@ const TOO_LARGE: i32 = -8;
 #[test]
 #[serial]
 fn an_empty_message_may_be_a_null_pointer() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(unsafe { dmxp_producer_send(p, ptr::null(), 0) }, OK);
     let ptrs = [b"ab".as_ptr(), ptr::null()];
     let lens = [2usize, 0];
@@ -380,7 +370,7 @@ fn an_empty_message_may_be_a_null_pointer() {
 #[test]
 #[serial]
 fn bad_arguments_are_errors() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     unsafe {
         assert_eq!(dmxp_producer_send(p, ptr::null(), 1), NULL_POINTER);
         assert_eq!(dmxp_producer_send(p, b"a".as_ptr(), usize::MAX), TOO_LARGE);
@@ -427,7 +417,7 @@ fn bad_arguments_are_errors() {
 #[test]
 #[serial]
 fn a_message_too_large_for_the_store_is_refused() {
-    let (_, p, c) = channel();
+    let (_region, _, p, c) = channel();
     assert_eq!(send(p, &vec![0u8; 40 << 20]), TOO_LARGE);
     assert_eq!(send(p, b"next"), OK);
     assert_eq!(receive(c, 8).2, b"next");
@@ -524,8 +514,11 @@ fn c_program_built_against_the_header_runs() {
         assert!(status.success(), "the header is not valid C++");
     }
 
-    fresh_region();
-    let mut child = Command::new(&program).spawn().unwrap();
+    let region = isolated_default_region();
+    let mut child = Command::new(&program)
+        .env("DMXP_REGION", &region.0)
+        .spawn()
+        .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -553,7 +546,7 @@ fn messages_round_trip_between_rust_and_python() {
         eprintln!("skipped: no Python");
         return;
     };
-    fresh_region();
+    let region = isolated_default_region();
     let open = |id| {
         ChannelBuilder::new()
             .with_channel_id(id)
@@ -579,6 +572,7 @@ fn messages_round_trip_between_rust_and_python() {
     let mut child = std::process::Command::new(python)
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests_py/echo.py"))
         .args(["210", "211", &sent.len().to_string()])
+        .env("DMXP_REGION", &region.0)
         .env("DMXP_LIB", library_dir().join(LIBRARY))
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .spawn()

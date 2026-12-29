@@ -1,6 +1,6 @@
 mod common;
 
-use common::reset_default_region;
+use common::isolated_default_region;
 use std::io;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -13,14 +13,14 @@ static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 fn test_mpmc_integration() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
 
-    // Clean up any existing shared memory
-    reset_default_region();
+    let region = isolated_default_region();
 
     // Number of messages to send
     const NUM_MESSAGES: usize = 1000;
 
     // Start producer process FIRST (it creates the shared memory)
     let producer = Command::new("cargo")
+        .env("DMXP_REGION", &region.0)
         .arg("run")
         .arg("--example")
         .arg("producer")
@@ -36,6 +36,7 @@ fn test_mpmc_integration() -> io::Result<()> {
 
     // Start consumer process (it attaches to existing shared memory)
     let consumer = Command::new("cargo")
+        .env("DMXP_REGION", &region.0)
         .arg("run")
         .arg("--example")
         .arg("consumer")

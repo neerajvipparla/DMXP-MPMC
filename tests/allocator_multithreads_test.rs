@@ -1,6 +1,6 @@
 mod common;
 
-use common::reset_default_region;
+use common::isolated_default_region;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
@@ -17,7 +17,6 @@ static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 #[serial]
 fn test_shared_memory_creation() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
 
     // Get the exact minimum required size (aligned)
     let min_required = (DATA_OFFSET + 127) & !127;
@@ -25,7 +24,7 @@ fn test_shared_memory_creation() -> io::Result<()> {
 
     for &size in test_sizes {
         // An existing region would keep its size.
-        reset_default_region();
+        let _region = isolated_default_region();
         let allocator = SharedMemoryAllocator::new(size)?;
 
         //debugging
@@ -41,7 +40,7 @@ fn test_shared_memory_creation() -> io::Result<()> {
     // Test with size smaller than header (should fail)
     // We need to ensure the size is small enough that even after alignment it's still too small
     let too_small = DATA_OFFSET - 128; // Subtract a full alignment to be safe
-    reset_default_region();
+    let _region = isolated_default_region();
     assert!(
         SharedMemoryAllocator::new(too_small).is_err(),
         "Should fail with size smaller than header"
@@ -54,7 +53,7 @@ fn test_shared_memory_creation() -> io::Result<()> {
 #[serial]
 fn test_channel_management() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Create allocator with enough space
     let allocator = SharedMemoryAllocator::new(1024 * 1024 * 10)?; // 10MB
@@ -115,7 +114,7 @@ fn test_channel_management() -> io::Result<()> {
 #[serial]
 fn test_concurrent_channel_operations() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     let total_threads = 4; // Reduced threads to reduce contention
     let ops_per_thread = 10; // Further reduced operations per thread
@@ -281,7 +280,7 @@ fn test_concurrent_channel_operations() -> io::Result<()> {
 #[serial]
 fn test_memory_management() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Calculate required sizes more accurately
     let header_size = DATA_OFFSET;
@@ -363,7 +362,7 @@ fn test_memory_management() -> io::Result<()> {
 #[serial]
 fn test_persistence() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Create and populate shared memory
     {
@@ -388,7 +387,7 @@ fn test_persistence() -> io::Result<()> {
 #[serial]
 fn test_error_conditions() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // 64MB should be enough for 256 channels of 16 slots
     let allocator = SharedMemoryAllocator::new(64 * 1024 * 1024)?;

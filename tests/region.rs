@@ -484,6 +484,24 @@ fn regions_are_isolated() {
 
 #[test]
 #[serial]
+fn test_setup_preserves_an_externally_selected_region() {
+    let application = TestRegion::new("external");
+    let producer = builder(&application).build_producer().unwrap();
+    producer.send(b"keep").unwrap();
+    std::env::set_var("DMXP_REGION", &application.0);
+    {
+        let private = common::isolated_default_region();
+        let allocator = SharedMemoryAllocator::new(MB).unwrap();
+        assert_eq!(allocator.region().name(), private.0);
+        assert_ne!(private.0, application.0);
+    }
+    std::env::remove_var("DMXP_REGION");
+    let reader = builder(&application).build_consumer().unwrap();
+    assert_eq!(reader.receive().unwrap().unwrap(), b"keep");
+}
+
+#[test]
+#[serial]
 fn the_environment_names_the_region() {
     let region = TestRegion::new("env");
     // Serialised with every other test that opens a region, so nobody else reads it now.

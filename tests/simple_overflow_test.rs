@@ -1,7 +1,7 @@
 //! Simple test to verify overflow functionality works with shared backend
 mod common;
 
-use common::reset_default_region;
+use common::isolated_default_region;
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::thread;
 use std::time::Duration;
@@ -12,7 +12,7 @@ const OVERFLOW_SIZE: usize = 2048; // Larger than MSG_INLINE (1024 bytes)
 #[serial_test::serial]
 fn test_overflow_with_shared_backend() {
     println!("Starting overflow test with shared backend");
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Create producer first - this will create the shared memory
     let producer: Producer = ChannelBuilder::new()
@@ -75,7 +75,7 @@ fn test_overflow_with_shared_backend() {
 #[serial_test::serial]
 fn test_overflow_in_separate_threads() {
     println!("Starting multi-threaded overflow test");
-    reset_default_region();
+    let _region = isolated_default_region();
 
     let producer_thread = thread::spawn(|| {
         let producer: Producer = ChannelBuilder::new()

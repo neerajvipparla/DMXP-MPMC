@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::reset_default_region;
+use common::isolated_default_region;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
@@ -19,8 +19,7 @@ fn test_shared_memory_allocator() -> io::Result<()> {
     // Use a mutex to ensure tests don't run in parallel
     let _guard = TEST_LOCK.lock();
 
-    // Clean up any existing shared memory
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Test 1: Create a new allocator
     // We need enough space for header + channels + alignment
@@ -52,7 +51,7 @@ fn test_shared_memory_allocator() -> io::Result<()> {
 #[test]
 fn test_concurrent_access() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Create shared memory in parent process with enough space for all channels
     let total_channels = 4;
@@ -166,7 +165,7 @@ fn test_concurrent_access() -> io::Result<()> {
 #[test]
 fn test_get_channels_and_count() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     // Create allocator with enough space
     let allocator = SharedMemoryAllocator::new(10 * 1024 * 1024)?; // 10MB
@@ -216,7 +215,7 @@ fn test_get_channels_and_count() -> io::Result<()> {
 #[test]
 fn test_memory_tracking() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    reset_default_region();
+    let _region = isolated_default_region();
 
     let total_size = 20 * 1024 * 1024; // 20MB
     let allocator = SharedMemoryAllocator::new(total_size)?;

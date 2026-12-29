@@ -69,6 +69,7 @@ fn check_other_process(mode: &'static str) {
         ch.region.create_channel(8, Some(1)).unwrap();
         let p = ch.producer();
         let answers = ChannelBuilder::new()
+            .with_region(ch.region.region().name())
             .with_buffer_size(REGION_SIZE)
             .with_channel_id(1)
             .build_consumer()
@@ -77,6 +78,7 @@ fn check_other_process(mode: &'static str) {
             Command::new(std::env::current_exe().unwrap())
                 .args(["child_receiver", "--exact", "--test-threads=1"])
                 .env(CHILD, mode)
+                .env("DMXP_REGION", ch.region.region().name())
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap(),
