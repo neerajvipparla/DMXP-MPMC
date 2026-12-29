@@ -30,6 +30,10 @@ pub struct ChannelEntry {
     /// Producers write to this (and wake), consumers wait on this.
     pub signal: std::sync::atomic::AtomicU32,
 
+    /// Number of consumers currently sleeping (or about to sleep) on `signal`.
+    /// Producers skip the wake system call when it is zero.
+    pub waiters: std::sync::atomic::AtomicU32,
+
     /// The "tail" cursor for producers. Atomically incremented to claim a slot for writing.
     /// Padded to prevent false sharing with adjacent channel metadata.
     pub tail: CachePadded<AtomicU64>,

@@ -310,6 +310,7 @@ impl SharedMemoryAllocator {
         channel.band_offset = offset as u64;
         channel.capacity = capacity as u64;
         channel.signal = std::sync::atomic::AtomicU32::new(0);
+        channel.waiters = std::sync::atomic::AtomicU32::new(0);
         channel.tail = CachePadded::new(AtomicU64::new(0));
         channel.head = CachePadded::new(AtomicU64::new(0));
 

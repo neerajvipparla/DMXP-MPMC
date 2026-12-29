@@ -183,11 +183,8 @@ mod linux {
         }
 
         fn mmap(fd: RawFd, size: usize) -> io::Result<Self> {
-            // We map slightly more to ensure we can align to 128 bytes if needed
-            // But mmap usually returns page-aligned memory (4096 bytes), which is > 128.
-            // So we just map the size.
-            // Wait, the original code added 127 bytes. Let's stick to that for safety.
-            let map_size = size + 127;
+            // mmap is always page-aligned, which is stricter than the 128 bytes we need.
+            let map_size = size;
 
             let ptr = unsafe {
                 libc::mmap(
@@ -365,7 +362,9 @@ mod macos {
         }
 
         fn mmap(fd: RawFd, size: usize) -> io::Result<Self> {
-            let map_size = size + 127; // Extra for alignment
+            // mmap is always page-aligned, so no slack is needed. Mapping past the end of
+            // the object fails with EINVAL on macOS.
+            let map_size = size;
 
             let ptr = unsafe {
                 libc::mmap(
