@@ -1,0 +1,269 @@
+//! Helpers for tests that need several processes.
+//!
+//! A child process is this same test binary, re-executed to run only the test named
+//! `child_process`, which hands over to [`run_child`]. It reads commands from stdin and
+//! answers each with one line. Regions are named after the parent's PID, so tests don't
+//! disturb each other or the default region.
+#![allow(dead_code)]
+
+use dmxp_mpmc::Core::region::{claims::ClaimKind, Region, RegionName};
+use dmxp_mpmc::DmxpError;
+use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::ExitStatusExt;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::Duration;
+
+const CHILD_ENV: &str = "DMXP_TEST_CHILD";
+/// Marks our answers among whatever the test harness prints.
+const MARK: &str = "@@";
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MB: usize = 1024 * 1024;
+
+/// A region name that is reset, with its lock files removed, when the test ends.
+pub struct TestRegion(pub String);
+
+impl TestRegion {
+    pub fn new(tag: &str) -> Self {
+        Self(format!("t{}_{tag}", std::process::id()))
+    }
+
+    pub fn names(&self) -> RegionName {
+        RegionName::new(&self.0).unwrap()
+    }
+}
+
+impl Drop for TestRegion {
+    fn drop(&mut self) {
+        let _ = Region::reset(&self.0, true);
+        let _ = std::fs::remove_dir_all(self.names().lock_dir().unwrap());
+    }
+}
+
+/// Empty the default region, for tests of the older API, which always uses that one.
+pub fn reset_default_region() {
+    Region::reset_named(&RegionName::from_env().unwrap(), true).expect("reset default region");
+}
+
+pub struct TestChild {
+    process: Child,
+    stdin: ChildStdin,
+    answers: Receiver<String>,
+}
+
+impl TestChild {
+    pub fn spawn() -> Self {
+        Self::spawn_with(&[])
+    }
+
+    pub fn spawn_with(env: &[(&str, &str)]) -> Self {
+        let mut process = Command::new(std::env::current_exe().unwrap())
+            .args(["child_process", "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = BufReader::new(process.stdout.take().unwrap());
+        let (tx, answers) = channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if let Some(at) = line.find(MARK) {
+                    if tx.send(line[at + MARK.len()..].to_string()).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Self {
+            stdin: process.stdin.take().unwrap(),
+            process,
+            answers,
+        }
+    }
+
+    /// Spawn a child, wait until it runs, and let it open `region`.
+    pub fn with_region(region: &TestRegion, size: usize) -> Self {
+        let mut child = Self::spawn();
+        child.answer();
+        child.ok(&format!("open {} {size}", region.0));
+        child
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
+    pub fn send(&mut self, command: &str) {
+        // Fails if the child is dead; the missing answer then says so.
+        let _ = writeln!(self.stdin, "{command}");
+    }
+
+    pub fn answer(&mut self) -> String {
+        self.answers
+            .recv_timeout(ANSWER_TIMEOUT)
+            .unwrap_or_else(|err| panic!("child {} didn't answer: {err}", self.pid()))
+    }
+
+    pub fn ask(&mut self, command: &str) -> String {
+        self.send(command);
+        self.answer()
+    }
+
+    pub fn ok(&mut self, command: &str) -> String {
+        let answer = self.ask(command);
+        assert!(!answer.starts_with("error"), "{command}: {answer}");
+        answer
+    }
+
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: the child hasn't been waited for, so the PID is still its own.
+        assert_eq!(unsafe { libc::kill(self.pid() as i32, signal) }, 0);
+    }
+
+    /// `kill -9`, and wait until it is gone.
+    pub fn kill(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+    }
+
+    /// Wait for the child to die, and return the signal that killed it.
+    pub fn killed_by(&mut self) -> Option<i32> {
+        self.process.wait().unwrap().signal()
+    }
+
+    /// Let it finish normally, running all destructors.
+    pub fn exit(mut self) {
+        self.send("exit");
+        assert!(self.process.wait().unwrap().success());
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+fn describe(err: &std::io::Error) -> String {
+    match DmxpError::from_io(err) {
+        Some(err) => format!("error {err:?}"),
+        None => format!("error {:?} {err}", err.kind()),
+    }
+}
+
+/// Serve commands until stdin closes. Does nothing unless this process is a `TestChild`.
+pub fn run_child() {
+    if std::env::var_os(CHILD_ENV).is_none() {
+        return;
+    }
+    let mut region: Option<Arc<Region>> = None;
+    let mut producer: Option<Producer> = None;
+    let mut consumer: Option<Consumer> = None;
+    println!("{MARK}ready");
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let number = |i: usize| words[i].parse::<usize>().unwrap();
+        let builder = |channel: usize| {
+            let name = region.as_ref().unwrap().name().to_string();
+            ChannelBuilder::new().with_region(name).with_channel_id(channel as u32)
+        };
+        let answer = match words[0] {
+            // open <region> <size>: answers with the region ID and whether we created it
+            "open" => Region::open(words[1], number(2)).map(|opened| {
+                let answer = format!("{} {}", opened.id(), opened.was_created());
+                region = Some(opened);
+                answer
+            }),
+            // producer <channel> <capacity>
+            "producer" => builder(number(1)).with_capacity(number(2)).build_producer().map(|p| {
+                producer = Some(p);
+                "ok".into()
+            }),
+            // consumer <channel>
+            "consumer" => builder(number(1)).build_consumer().map(|c| {
+                consumer = Some(c);
+                "ok".into()
+            }),
+            // send <byte> <length>
+            "send" => producer
+                .as_ref()
+                .unwrap()
+                .send(vec![number(1) as u8; number(2)])
+                .map(|()| "ok".into()),
+            "receive" => consumer.as_ref().unwrap().receive().map(|message| match message {
+                Some(data) => format!("{} {}", data[0], data.len()),
+                None => "empty".into(),
+            }),
+            // claim <channel> <position>: announce a claim and stay in it
+            "claim" => region.as_ref().unwrap().begin_operation().map(|mut op| {
+                op.announce(ClaimKind::Producing, number(1) as u32, number(2) as u64, 1);
+                std::mem::forget(op);
+                "ok".into()
+            }),
+            "fork" => Ok(fork_and_report(region.as_ref().unwrap())),
+            "close" | "exit" => {
+                producer = None;
+                consumer = None;
+                region = None;
+                if words[0] == "exit" {
+                    std::process::exit(0);
+                }
+                Ok("ok".into())
+            }
+            other => panic!("unknown command {other}"),
+        };
+        println!("{MARK}{}", answer.unwrap_or_else(|err| describe(&err)));
+    }
+}
+
+/// Fork. The new process tries to use `region`, reports through a pipe, and then sleeps
+/// until killed. Returns its PID and its report.
+fn fork_and_report(region: &Arc<Region>) -> String {
+    let mut pipe = [0; 2];
+    // SAFETY: `pipe` has room for two descriptors.
+    assert_eq!(unsafe { libc::pipe(pipe.as_mut_ptr()) }, 0);
+    // SAFETY: the child only runs the code below and never returns to the harness.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        let check = |result: std::io::Result<()>| match result {
+            Err(err) => describe(&err).replace("error ", ""),
+            Ok(()) => "usable".to_string(),
+        };
+        let inherited = [
+            check(region.check_usable()),
+            check(region.begin_operation().map(drop)),
+            check(region.lock_admin().map(drop)),
+        ];
+        let own = match Region::attach(region.name()) {
+            Ok(own) => format!("own:{}", own.owner() != region.owner() && own.check_usable().is_ok()),
+            Err(err) => describe(&err),
+        };
+        let report = format!("{} {own}\n", inherited.join(" "));
+        // SAFETY: the descriptors are open, and `report` is valid for its length.
+        unsafe {
+            libc::write(pipe[1], report.as_ptr().cast(), report.len());
+            libc::close(pipe[1]);
+            // Don't keep the test's pipes open, and don't outlive a broken test for long.
+            libc::close(0);
+            libc::close(1);
+            libc::alarm(60);
+            loop {
+                libc::pause();
+            }
+        }
+    }
+    // SAFETY: both ends are ours; `File` takes over the read end.
+    let read_end = unsafe {
+        libc::close(pipe[1]);
+        <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(pipe[0])
+    };
+    let mut report = String::new();
+    BufReader::new(read_end).read_line(&mut report).unwrap();
+    format!("{pid} {}", report.trim())
+}

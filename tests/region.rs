@@ -1,0 +1,696 @@
+//! Safe startup: opening, attaching, resetting and leaving regions, across processes.
+
+mod common;
+
+use common::{TestChild, TestRegion, MB};
+use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
+use dmxp_mpmc::Core::region::{Liveness, Region, Role};
+use dmxp_mpmc::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
+use dmxp_mpmc::DmxpError;
+use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader, MAGIC_NUMBER, MAX_PROCESSES};
+use dmxp_mpmc::MPMC::ChannelBuilder;
+use serial_test::serial;
+use std::collections::HashSet;
+use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
+
+/// Not a test: the entry point of child processes.
+#[test]
+fn child_process() {
+    common::run_child();
+}
+
+fn dmxp_error(err: &io::Error) -> &DmxpError {
+    DmxpError::from_io(err).unwrap_or_else(|| panic!("not a DmxpError: {err}"))
+}
+
+fn is_busy<T>(result: io::Result<T>) -> bool {
+    result.is_err_and(|err| matches!(DmxpError::from_io(&err), Some(DmxpError::Busy(_))))
+}
+
+fn liveness_of(region: &Region, pid: u32) -> Option<Liveness> {
+    region
+        .processes()
+        .into_iter()
+        .find(|process| process.pid == pid)
+        .map(|process| process.liveness)
+}
+
+fn open(region: &TestRegion) -> SharedMemoryAllocator {
+    SharedMemoryAllocator::from_region(Region::open(&region.0, MB).unwrap())
+}
+
+/// Builder for a small channel in a small region.
+fn builder(region: &TestRegion) -> ChannelBuilder {
+    ChannelBuilder::new()
+        .with_region(&region.0)
+        .with_buffer_size(MB)
+        .with_capacity(16)
+}
+
+/// The system-wide name of a region's shared-memory object.
+fn object_name(region: &TestRegion) -> std::ffi::CString {
+    let prefix = if cfg!(target_os = "macos") { "/dmxp_" } else { "/" };
+    std::ffi::CString::new(format!("{prefix}{}", region.names().shm_name())).unwrap()
+}
+
+/// Create an empty shared-memory object with these permissions.
+fn create_empty_object(name: &std::ffi::CStr, mode: libc::c_uint) {
+    // SAFETY: `name` is a valid C string, and the descriptor is closed once.
+    unsafe {
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR;
+        let fd = libc::shm_open(name.as_ptr(), flags, mode);
+        assert!(fd >= 0, "{}", io::Error::last_os_error());
+        libc::close(fd);
+    }
+}
+
+// ── Opening ──────────────────────────────────────────────────────────────────
+
+/// `DMXP_TEST_ROUNDS` sets how often to try.
+#[test]
+#[serial]
+fn sixteen_processes_opening_at_once_get_one_region() {
+    let rounds = std::env::var("DMXP_TEST_ROUNDS").map_or(25, |n| n.parse().unwrap());
+    for round in 0..rounds {
+        let region = TestRegion::new("race");
+        let mut children: Vec<_> = (0..16).map(|_| TestChild::spawn()).collect();
+        for child in &mut children {
+            assert_eq!(child.answer(), "ready");
+        }
+        // They all wait for a command, so this starts them within microseconds.
+        for child in &mut children {
+            child.send(&format!("open {} {MB}", region.0));
+        }
+        let answers: Vec<String> = children.iter_mut().map(TestChild::answer).collect();
+        let ids: HashSet<_> = answers.iter().map(|a| a.split(' ').next().unwrap()).collect();
+        assert_eq!(ids.len(), 1, "round {round}: {answers:?}");
+        let created = answers.iter().filter(|a| a.ends_with("true")).count();
+        assert_eq!(created, 1, "round {round}: {answers:?}");
+
+        let mine = Region::attach(&region.0).unwrap();
+        let processes = mine.processes();
+        assert_eq!(processes.len(), 17, "round {round}");
+        assert!(processes.iter().all(|p| p.liveness == Liveness::Alive));
+    }
+}
+
+#[test]
+#[serial]
+fn threads_of_one_process_share_one_region_object() {
+    let region = TestRegion::new("threads");
+    let barrier = Arc::new(Barrier::new(8));
+    let threads: Vec<_> = (0..8)
+        .map(|_| {
+            let (barrier, name) = (Arc::clone(&barrier), region.0.clone());
+            std::thread::spawn(move || {
+                barrier.wait();
+                Region::open(&name, MB).unwrap()
+            })
+        })
+        .collect();
+    let regions: Vec<_> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+    assert!(regions.iter().all(|r| Arc::ptr_eq(r, &regions[0])));
+    assert_eq!(regions[0].processes().len(), 1);
+}
+
+#[test]
+#[serial]
+fn attaching_never_creates() {
+    let region = TestRegion::new("attach");
+    let err = Region::attach(&region.0).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    let err = builder(&region).build_consumer().err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    let err = attach_shared_memory(&region.names().shm_name(), 0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+#[serial]
+fn a_region_we_may_not_open_is_an_error_and_is_not_replaced() {
+    // SAFETY: no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // Root may open anything.
+    }
+    let region = TestRegion::new("mode0");
+    let name = object_name(&region);
+    create_empty_object(&name, 0);
+    for result in [Region::open(&region.0, MB), Region::attach(&region.0)] {
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+    }
+    // Still the same object: a replacement would be ours to open.
+    let err = attach_shared_memory(&region.names().shm_name(), 0).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+}
+
+#[test]
+#[serial]
+fn a_different_size_never_destroys_data() {
+    let region = TestRegion::new("size");
+    let mut producer = TestChild::spawn();
+    producer.answer();
+    let created = producer.ok(&format!("open {} {MB}", region.0));
+    producer.ok("producer 0 16");
+    producer.ok("send 7 100");
+
+    for size in [0, 1, 64 * MB, usize::MAX] {
+        let opened = Region::open(&region.0, size).unwrap();
+        assert_eq!(created, format!("{} true", opened.id()));
+        assert_eq!(opened.size(), MB);
+        assert!(!opened.was_created());
+    }
+    let consumer = builder(&region).with_buffer_size(64 * MB).build_consumer().unwrap();
+    assert_eq!(consumer.receive().unwrap(), Some(vec![7; 100]));
+}
+
+#[test]
+#[serial]
+fn an_impossible_size_is_an_error() {
+    let region = TestRegion::new("badsize");
+    for size in [0, 1000, usize::MAX] {
+        let err = Region::open(&region.0, size).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{size}: {err}");
+    }
+    Region::open(&region.0, MB).unwrap();
+}
+
+#[test]
+#[serial]
+fn other_versions_are_refused_and_left_alone() {
+    let region = TestRegion::new("v1");
+    let shm = create_shared_memory(MB, Some(&region.names().shm_name())).unwrap();
+    let header = shm.as_ptr() as *mut GlobalHeader;
+    // SAFETY, here and below: the mapping is larger than the header and stays alive.
+    unsafe {
+        (*header).magic = MAGIC_NUMBER;
+        (*header).version = 1;
+        (*header).channel_count = 3;
+    }
+    for result in [Region::open(&region.0, MB), Region::attach(&region.0)] {
+        let err = result.err().unwrap();
+        let expected = DmxpError::IncompatibleVersion { found: 1, expected: 2 };
+        assert_eq!(dmxp_error(&err), &expected);
+    }
+    unsafe {
+        assert_eq!((*header).version, 1);
+        assert_eq!((*header).channel_count, 3);
+        // Something that isn't a DMXP region at all.
+        (*header).magic = 0x1234;
+    }
+    let err = Region::open(&region.0, MB).err().unwrap();
+    assert!(matches!(dmxp_error(&err), DmxpError::IncompatibleVersion { .. }));
+
+    Region::reset(&region.0, false).unwrap();
+    assert!(Region::open(&region.0, MB).unwrap().was_created());
+}
+
+#[test]
+#[serial]
+fn a_corrupt_header_is_an_error() {
+    let region = TestRegion::new("header");
+    drop(open(&region));
+    let shm = attach_shared_memory(&region.names().shm_name(), 0).unwrap();
+    let header = shm.as_ptr() as *mut GlobalHeader;
+    // SAFETY, here and below: the mapping is larger than the header and stays alive.
+    unsafe { (*header).region_size = u64::MAX };
+    let err = Region::attach(&region.0).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert_eq!(unsafe { (*header).region_size }, u64::MAX);
+    // Without a usable process table, only force can say that nobody uses it.
+    assert!(Region::reset(&region.0, false).is_err());
+    Region::reset(&region.0, true).unwrap();
+}
+
+// ── Crashes during creation ──────────────────────────────────────────────────
+
+/// Failpoints exist only in builds with debug assertions.
+#[cfg(debug_assertions)]
+#[test]
+#[serial]
+fn a_creator_killed_at_any_step_doesnt_block_the_next_process() {
+    let steps = [
+        // (failpoint, is the region finished by then?)
+        ("region.locked", false),
+        ("region.sized", false),
+        ("region.header", false),
+        ("region.store", false),
+        ("region.ready", true),
+        ("process.filled", true),
+        ("process.registered", true),
+    ];
+    for (step, finished) in steps {
+        let region = TestRegion::new("crash");
+        let mut creator = TestChild::spawn_with(&[("DMXP_FAILPOINT", step)]);
+        creator.answer();
+        creator.send(&format!("open {} {MB}", region.0));
+        assert_eq!(creator.killed_by(), Some(libc::SIGKILL), "{step}");
+
+        let opened = Region::open(&region.0, MB).unwrap_or_else(|err| panic!("{step}: {err}"));
+        assert_eq!(opened.was_created(), !finished, "{step}");
+        assert_eq!(opened.processes().len(), 1, "{step}");
+
+        // Large and small messages work, so both the region and its store are usable.
+        let producer = builder(&region).build_producer().unwrap();
+        let consumer = builder(&region).build_consumer().unwrap();
+        for size in [10, 100_000] {
+            producer.send(vec![1; size]).unwrap();
+            assert_eq!(consumer.receive().unwrap(), Some(vec![1; size]), "{step}");
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn an_object_that_was_never_sized_is_replaced() {
+    let region = TestRegion::new("unsized");
+    // What a creator leaves if it dies between `shm_open` and `ftruncate`.
+    create_empty_object(&object_name(&region), 0o600);
+    let control = format!("/{}_ctrl", region.names().store_namespace());
+    create_empty_object(&std::ffi::CString::new(control).unwrap(), 0o600);
+
+    let err = Region::attach(&region.0).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    assert!(Region::open(&region.0, MB).unwrap().was_created());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[serial]
+fn a_channel_creator_killed_at_any_step_leaves_no_trace() {
+    for (step, exists) in [
+        ("channel.initialising", false),
+        ("channel.filled", false),
+        ("channel.active", true),
+    ] {
+        let region = TestRegion::new("chcrash");
+        let allocator = open(&region);
+        let other = builder(&region).with_channel_id(1).build_producer().unwrap();
+        other.send(b"keep me").unwrap();
+
+        let mut creator = TestChild::spawn_with(&[("DMXP_FAILPOINT", step)]);
+        creator.answer();
+        creator.ok(&format!("open {} {MB}", region.0));
+        creator.send("producer 2 32");
+        assert_eq!(creator.killed_by(), Some(libc::SIGKILL), "{step}");
+
+        assert_eq!(allocator.get_channel(2).is_some(), exists, "{step}");
+        assert_eq!(allocator.channel_count(), 1 + exists as u32, "{step}");
+
+        let producer = builder(&region).with_channel_id(2).build_producer().unwrap();
+        let consumer = builder(&region).with_channel_id(2).build_consumer().unwrap();
+        producer.send(b"new").unwrap();
+        assert_eq!(consumer.receive().unwrap().unwrap(), b"new", "{step}");
+        assert_eq!(allocator.channel_count(), 2, "{step}");
+        // SAFETY: the header stays mapped while `allocator` lives.
+        assert_eq!(unsafe { (*allocator.header_ptr()).channel_count }, 2, "{step}");
+        let consumer = builder(&region).with_channel_id(1).build_consumer().unwrap();
+        assert_eq!(consumer.receive().unwrap().unwrap(), b"keep me", "{step}");
+    }
+}
+
+// ── Lifetime of data ─────────────────────────────────────────────────────────
+
+#[test]
+#[serial]
+fn unread_messages_survive_every_process_exiting() {
+    for kill in [false, true] {
+        let region = TestRegion::new("survive");
+        let mut producer = TestChild::with_region(&region, MB);
+        producer.ok("producer 0 16");
+        producer.ok("send 1 50");
+        producer.ok("send 2 200000");
+        if kill {
+            producer.kill();
+        } else {
+            producer.exit();
+        }
+
+        let mut consumer = TestChild::spawn();
+        consumer.answer();
+        assert!(consumer.ok(&format!("open {} {MB}", region.0)).ends_with("false"));
+        consumer.ok("consumer 0");
+        assert_eq!(consumer.ok("receive"), "1 50");
+        assert_eq!(consumer.ok("receive"), "2 200000");
+    }
+}
+
+#[test]
+#[serial]
+fn reset_refuses_while_anyone_is_attached() {
+    let region = TestRegion::new("reset");
+    let child = TestChild::with_region(&region, MB);
+    assert!(is_busy(Region::reset(&region.0, false)));
+
+    let mine = Region::attach(&region.0).unwrap();
+    child.exit();
+    assert!(is_busy(Region::reset(&region.0, false)), "our own handle counts");
+    let old_id = mine.id();
+    drop(mine);
+    Region::reset(&region.0, false).unwrap();
+    Region::reset(&region.0, false).unwrap(); // Nothing there is fine.
+
+    let new = Region::open(&region.0, MB).unwrap();
+    assert!(new.was_created());
+    assert_ne!(new.id(), old_id);
+}
+
+#[test]
+#[serial]
+fn a_forced_reset_tells_old_handles() {
+    let region = TestRegion::new("force");
+    let old = Region::open(&region.0, MB).unwrap();
+    Region::reset(&region.0, true).unwrap();
+    assert_eq!(old.check_usable().unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+    assert!(old.lock_admin().is_err());
+    assert!(old.begin_operation().is_err());
+
+    let new = Region::open(&region.0, MB).unwrap();
+    assert!(!Arc::ptr_eq(&old, &new));
+    new.check_usable().unwrap();
+    drop(old);
+    assert_eq!(new.processes().len(), 1);
+}
+
+#[test]
+#[serial]
+fn regions_are_isolated() {
+    let (a, b) = (TestRegion::new("iso_a"), TestRegion::new("iso_b"));
+    let (send_a, send_b) = (
+        builder(&a).build_producer().unwrap(),
+        builder(&b).build_producer().unwrap(),
+    );
+    let (recv_a, recv_b) = (
+        builder(&a).build_consumer().unwrap(),
+        builder(&b).build_consumer().unwrap(),
+    );
+    send_a.send(vec![1; 5000]).unwrap();
+    assert_eq!(recv_b.receive().unwrap(), None);
+    send_b.send(vec![2; 5000]).unwrap();
+    assert_eq!(recv_a.receive().unwrap(), Some(vec![1; 5000]));
+    assert_eq!(recv_b.receive().unwrap(), Some(vec![2; 5000]));
+
+    drop((send_a, recv_a));
+    Region::reset(&a.0, false).unwrap();
+    send_b.send(vec![3; 5000]).unwrap();
+    assert_eq!(recv_b.receive().unwrap(), Some(vec![3; 5000]));
+}
+
+#[test]
+#[serial]
+fn the_environment_names_the_region() {
+    let region = TestRegion::new("env");
+    // Serialised with every other test that opens a region, so nobody else reads it now.
+    std::env::set_var("DMXP_REGION", &region.0);
+    let allocator = SharedMemoryAllocator::new(MB);
+    let producer = ChannelBuilder::new().with_capacity(16).build_producer();
+    std::env::remove_var("DMXP_REGION");
+    let allocator = allocator.unwrap();
+    assert_eq!(allocator.region().name(), region.0);
+    producer.unwrap();
+    assert!(allocator.get_channel(0).is_some());
+}
+
+// ── Channels ─────────────────────────────────────────────────────────────────
+
+#[test]
+#[serial]
+fn remove_channel_is_busy_while_a_live_process_has_it_open() {
+    let region = TestRegion::new("remove");
+    let allocator = open(&region);
+    let mut child = TestChild::with_region(&region, MB);
+    child.ok("producer 3 16");
+    assert!(is_busy(allocator.remove_channel(3)));
+    child.ok("close");
+    allocator.remove_channel(3).unwrap();
+    assert!(allocator.get_channel(3).is_none());
+
+    // A consumer counts too, but a killed process doesn't.
+    child.ok(&format!("open {} {MB}", region.0));
+    allocator.create_channel(16, Some(3)).unwrap();
+    child.ok("consumer 3");
+    assert!(is_busy(allocator.remove_channel(3)));
+    child.kill();
+    allocator.remove_channel(3).unwrap();
+}
+
+#[test]
+#[serial]
+fn remove_channel_is_busy_while_this_process_has_it_open() {
+    let region = TestRegion::new("removeown");
+    let allocator = open(&region);
+    let first = builder(&region).build_producer().unwrap();
+    let second = builder(&region).build_producer().unwrap();
+    let clone = second.clone();
+    let consumer = builder(&region).build_consumer().unwrap();
+
+    let me = || allocator.region().processes().remove(0);
+    assert_eq!((me().producing, me().consuming), (vec![0], vec![0]));
+    drop((first, second));
+    assert_eq!(me().producing, vec![0], "a clone is still open");
+    assert!(is_busy(allocator.remove_channel(0)));
+    drop(clone);
+    assert!(me().producing.is_empty());
+    assert!(is_busy(allocator.remove_channel(0)), "the consumer is still open");
+    drop(consumer);
+    allocator.remove_channel(0).unwrap();
+}
+
+#[test]
+#[serial]
+fn a_reused_channel_starts_clean() {
+    let region = TestRegion::new("reuse");
+    let allocator = open(&region);
+    let producer = builder(&region).build_producer().unwrap();
+    for _ in 0..3 {
+        producer.send([0xFF; 900]).unwrap();
+    }
+    drop(producer);
+    allocator.remove_channel(0).unwrap();
+
+    let producer = builder(&region).build_producer().unwrap();
+    let consumer = builder(&region).build_consumer().unwrap();
+    assert_eq!(consumer.receive().unwrap(), None);
+    producer.send(b"hello").unwrap();
+    assert_eq!(consumer.receive().unwrap().unwrap(), b"hello");
+}
+
+#[test]
+#[serial]
+fn processes_creating_the_same_channel_share_it() {
+    let region = TestRegion::new("samech");
+    let mut children: Vec<_> = (0..8).map(|_| TestChild::with_region(&region, MB)).collect();
+    for child in &mut children {
+        child.send("producer 5 64");
+    }
+    for child in &mut children {
+        assert_eq!(child.answer(), "ok");
+    }
+    for child in &mut children {
+        child.ok("send 9 10");
+    }
+    let consumer = builder(&region).with_channel_id(5).build_consumer().unwrap();
+    for _ in 0..8 {
+        assert_eq!(consumer.receive().unwrap(), Some(vec![9; 10]));
+    }
+    assert_eq!(consumer.receive().unwrap(), None);
+}
+
+#[test]
+#[serial]
+fn impossible_channel_metadata_is_an_error_not_a_crash() {
+    let region = TestRegion::new("badch");
+    let allocator = open(&region);
+    allocator.create_channel(16, Some(0)).unwrap();
+    let header = allocator.header_ptr() as *mut GlobalHeader;
+    // SAFETY, here and below: the entry stays mapped while `allocator` lives.
+    let entry: *mut ChannelEntry = unsafe { std::ptr::addr_of_mut!((*header).channels[0]) };
+    let (capacity, offset) = unsafe { ((*entry).capacity, (*entry).band_offset) };
+    for (bad_capacity, bad_offset) in [
+        (0, offset),
+        (1, offset),
+        (3, offset),
+        (1 << 40, offset),
+        (1 << 63, offset),
+        (u64::MAX, offset),
+        (capacity, 0),
+        (capacity, offset + 1),
+        (capacity, MB as u64 - 128),
+        (capacity, u64::MAX - 127),
+    ] {
+        unsafe {
+            (*entry).capacity = bad_capacity;
+            (*entry).band_offset = bad_offset;
+        }
+        let case = format!("{bad_capacity} {bad_offset}");
+        assert!(allocator.get_channel(0).is_none(), "{case}");
+        let err = allocator.open_channel(0, None, Role::Consumer).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{case}");
+        assert!(allocator.create_channel(16, None).is_err(), "{case}");
+        assert_eq!(allocator.available_memory(), 0, "{case}");
+    }
+}
+
+#[test]
+#[serial]
+fn bad_channel_requests_are_errors() {
+    let region = TestRegion::new("badreq");
+    let allocator = open(&region);
+    // 1 can't work: a published slot and a free one would look the same.
+    for capacity in [0, 1, 3, usize::MAX] {
+        let err = allocator.create_channel(capacity, None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{capacity}");
+    }
+    let err = allocator.create_channel(1 << 63, None).err().unwrap();
+    assert_eq!(dmxp_error(&err), &DmxpError::OutOfSharedMemory);
+    assert!(allocator.create_channel(16, Some(256)).is_err());
+    assert_eq!(allocator.channel_count(), 0);
+}
+
+// ── Processes ────────────────────────────────────────────────────────────────
+
+#[test]
+#[serial]
+fn entries_of_killed_processes_are_reused() {
+    let region = TestRegion::new("entries");
+    let mine = Region::open(&region.0, MB).unwrap();
+    let mut owners = HashSet::new();
+    for _ in 0..5 {
+        let mut child = TestChild::with_region(&region, MB);
+        child.ok("producer 0 16");
+        child.ok("claim 0 0");
+        let processes = mine.processes();
+        let info = processes.iter().find(|p| p.pid == child.pid()).unwrap();
+        assert_eq!(info.liveness, Liveness::Alive);
+        assert_eq!(info.producing, vec![0]);
+        assert_eq!(info.owner.index(), 1, "the entry is reused");
+        assert!(owners.insert(info.owner), "but with a new incarnation");
+        assert_eq!(mine.claim_cells().count(), 1, "the old claim cell was freed");
+
+        child.kill();
+        assert_eq!(mine.liveness(info.owner), Liveness::Dead);
+    }
+    assert_eq!(mine.recover().unwrap(), 1);
+    assert_eq!(mine.recover().unwrap(), 0);
+    assert_eq!(mine.processes().len(), 1);
+    assert_eq!(mine.claim_cells().count(), 0);
+}
+
+#[test]
+#[serial]
+fn a_clean_close_frees_the_entry_at_once() {
+    let region = TestRegion::new("close");
+    let mine = Region::open(&region.0, MB).unwrap();
+    let mut child = TestChild::with_region(&region, MB);
+    assert_eq!(mine.processes().len(), 2);
+    child.ok("close");
+    assert_eq!(mine.processes().len(), 1);
+}
+
+#[test]
+#[serial]
+fn a_frozen_process_is_alive() {
+    let region = TestRegion::new("frozen");
+    let mine = Region::open(&region.0, MB).unwrap();
+    let mut child = TestChild::with_region(&region, MB);
+    child.signal(libc::SIGSTOP);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(liveness_of(&mine, child.pid()), Some(Liveness::Alive));
+    assert_eq!(mine.recover().unwrap(), 0);
+    child.signal(libc::SIGCONT);
+    child.ok("producer 0 16");
+}
+
+#[test]
+#[serial]
+fn a_process_whose_lease_file_is_gone_is_never_recovered() {
+    let region = TestRegion::new("nolease");
+    let allocator = open(&region);
+    let mine = allocator.region();
+    let mut child = TestChild::with_region(&region, MB);
+    child.ok("producer 0 16");
+    std::fs::remove_file(region.names().lock_dir().unwrap().join("lease.1")).unwrap();
+    assert_eq!(liveness_of(mine, child.pid()), Some(Liveness::Unknown));
+    child.kill();
+    // It is dead now, but nothing proves it.
+    assert_eq!(liveness_of(mine, child.pid()), Some(Liveness::Unknown));
+    assert_eq!(mine.recover().unwrap(), 0);
+    assert!(is_busy(allocator.remove_channel(0)));
+}
+
+#[test]
+#[serial]
+fn a_region_whose_lock_files_were_deleted_is_refused() {
+    let region = TestRegion::new("nolocks");
+    let mut child = TestChild::with_region(&region, MB);
+    std::fs::remove_dir_all(region.names().lock_dir().unwrap()).unwrap();
+    let err = Region::attach(&region.0).err().unwrap();
+    assert!(err.to_string().contains("deleted or replaced"), "{err}");
+    assert!(is_busy(Region::reset(&region.0, false)));
+    child.kill();
+    Region::reset(&region.0, true).unwrap();
+}
+
+#[test]
+#[serial]
+fn a_full_process_table_is_an_error_until_someone_dies() {
+    let region = TestRegion::new("full");
+    let mut children: Vec<_> = (0..MAX_PROCESSES)
+        .map(|_| TestChild::with_region(&region, MB))
+        .collect();
+    let err = Region::attach(&region.0).err().unwrap();
+    assert!(matches!(dmxp_error(&err), DmxpError::TableFull(_)), "{err}");
+    children[77].kill();
+    let mine = Region::attach(&region.0).unwrap();
+    assert_eq!(mine.owner().index(), 77);
+}
+
+#[test]
+#[serial]
+fn a_forked_child_cant_use_or_hide_its_parent() {
+    let region = TestRegion::new("fork");
+    let mine = Region::open(&region.0, MB).unwrap();
+    let mut parent = TestChild::with_region(&region, MB);
+    parent.ok("producer 0 16");
+
+    let answer = parent.ok("fork");
+    let (pid, report) = answer.split_once(' ').unwrap();
+    let forked: i32 = pid.parse().unwrap();
+    assert_eq!(report, "UsedAfterFork UsedAfterFork UsedAfterFork own:true");
+
+    // The parent is unaffected by what its child closed.
+    assert_eq!(liveness_of(&mine, parent.pid()), Some(Liveness::Alive));
+    parent.ok("send 4 10");
+
+    parent.kill();
+    // SAFETY: signal 0 only checks that the process exists.
+    assert_eq!(unsafe { libc::kill(forked, 0) }, 0, "the forked child still runs");
+    assert_eq!(liveness_of(&mine, parent.pid()), Some(Liveness::Dead));
+    // SAFETY: the test just created this process.
+    unsafe { libc::kill(forked, libc::SIGKILL) };
+}
+
+// ── Maintenance thread ───────────────────────────────────────────────────────
+
+#[test]
+#[serial]
+fn maintenance_runs_until_the_region_is_closed() {
+    let region = TestRegion::new("maint");
+    let mine = Region::open(&region.0, MB).unwrap();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&runs);
+    mine.add_maintenance_task(move |core| {
+        assert!(core.check_usable().is_ok());
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runs.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline, "the task never ran");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(mine);
+    // Closing waits for the thread, which owned the task.
+    assert_eq!(Arc::strong_count(&runs), 1);
+}
