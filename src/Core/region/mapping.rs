@@ -28,7 +28,8 @@ pub(super) struct Mapping {
 pub(super) enum Found {
     Nothing,
     /// The creator died before finishing, so nobody can have attached.
-    Unfinished,
+    /// Carries the creation ID once the magic number has been written.
+    Unfinished(Option<u64>),
     Ready(Mapping),
 }
 
@@ -64,7 +65,7 @@ pub(super) fn inspect(name: &RegionName) -> io::Result<Found> {
     let object_size = match shared_memory_size(&shm_name) {
         // The only error that means "nothing there". Everything else is returned.
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Found::Nothing),
-        Ok(0) => return Ok(Found::Unfinished), // Created, but not sized yet.
+        Ok(0) => return Ok(Found::Unfinished(None)), // Created, but not sized yet.
         size => size?,
     };
     let shm = attach_shared_memory(&shm_name, object_size)?;
@@ -90,7 +91,7 @@ pub(super) fn inspect(name: &RegionName) -> io::Result<Found> {
         // SAFETY: these are the remaining bytes of the checked header prefix.
         let blank = unsafe { (12..HEADER_FIELDS).all(|i| shm.as_ptr().add(i).read_volatile() == 0) };
         if blank {
-            return Ok(Found::Unfinished);
+            return Ok(Found::Unfinished(None));
         }
     }
     if version != LAYOUT_VERSION {
@@ -99,7 +100,7 @@ pub(super) fn inspect(name: &RegionName) -> io::Result<Found> {
     // Magic is written after INITIALISING and before READY. Never turn
     // damage to a published header into permission to destroy its store.
     if magic == 0 && state == region_state::INITIALISING {
-        return Ok(Found::Unfinished);
+        return Ok(Found::Unfinished(None));
     }
     if magic != MAGIC_NUMBER {
         return Err(corrupt(format!("region {:?} has invalid magic", name.as_str())));
@@ -107,7 +108,11 @@ pub(super) fn inspect(name: &RegionName) -> io::Result<Found> {
     match state {
         region_state::READY => {}
         // RETIRED means an explicit reset stopped before unlinking the object.
-        region_state::INITIALISING | region_state::RETIRED => return Ok(Found::Unfinished),
+        region_state::INITIALISING | region_state::RETIRED => {
+            // SAFETY: region_id is within HEADER_FIELDS and written before magic.
+            let id = unsafe { addr_of!((*header).region_id).read_volatile() };
+            return Ok(Found::Unfinished(Some(id)));
+        }
         _ => return Err(corrupt(format!("invalid region state {state}"))),
     }
 

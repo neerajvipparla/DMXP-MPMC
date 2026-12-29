@@ -136,11 +136,11 @@ impl Region {
                 let store = sfu::open_store(&namespace, StoreMode::Attach, map.region_id())?;
                 (map, store, false)
             }
-            (Found::Nothing | Found::Unfinished, Some(size)) => {
-                let (map, store) = create(name, size, &guard)?;
+            (found @ (Found::Nothing | Found::Unfinished(_)), Some(size)) => {
+                let (map, store) = create(name, size, &dir, &guard, found)?;
                 (map, store, true)
             }
-            (Found::Nothing | Found::Unfinished, None) => return Err(not_found()),
+            (Found::Nothing | Found::Unfinished(_), None) => return Err(not_found()),
         };
 
         map.repair_channels(&guard);
@@ -198,7 +198,7 @@ impl Region {
                 map.state().store(region_state::RETIRED, Ordering::Release);
                 map.wake_after_reset();
             }
-            Ok(Found::Nothing | Found::Unfinished) => {}
+            Ok(Found::Nothing | Found::Unfinished(_)) => {}
             Err(err) if is_incompatible(&err) || force => {}
             Err(err) => return Err(err),
         }
@@ -374,11 +374,13 @@ fn check_admin_lock(map: &Mapping, guard: &AdminGuard, name: &RegionName) -> io:
     )))
 }
 
-/// Create a region and its store. On failure, remove what was made so far.
+/// Create a region and its store, replacing only a known unfinished region.
 fn create(
     name: &RegionName,
     size: usize,
+    dir: &LockDir,
     guard: &AdminGuard,
+    found: Found,
 ) -> io::Result<(Mapping, Arc<PinnedBlobStore>)> {
     let too_small = || {
         io::Error::new(
@@ -392,26 +394,46 @@ fn create(
     }
     let (shm_name, namespace) = (name.shm_name(), name.store_namespace());
 
-    // What is there belongs to a creator that died, or to a region that was reset.
-    sfu::remove_store(&namespace)?;
-    unlink_if_present(&shm_name)?;
+    let region_id = random_id()?;
+    if let Found::Unfinished(previous) = found {
+        // Only unlink an interrupted creation or reset seen under this same lock.
+        if !matches!(mapping::inspect(name)?, Found::Unfinished(id) if id == previous)
+            || !guard.is_current(dir)
+        {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        unlink_shared_memory(&shm_name)?;
+    }
+    // No cleanup on exclusive-create failure. Another creator may own both names.
+    let shm = create_shared_memory_exclusive(size, &shm_name)?;
+    failpoint!("region.sized");
+    let map = Mapping::initialise(shm, size, name, region_id, guard.id())?;
+    failpoint!("region.header");
 
-    let build = || {
-        let shm = create_shared_memory_exclusive(size, &shm_name)?;
-        failpoint!("region.sized");
-        let region_id = random_id()?;
-        let map = Mapping::initialise(shm, size, name, region_id, guard.id())?;
-        failpoint!("region.header");
-        let store = sfu::open_store(&namespace, StoreMode::Create, region_id)?;
-        failpoint!("region.store");
-        map.publish();
-        failpoint!("region.ready");
-        Ok((map, store))
+    let check_ownership = || {
+        if matches!(mapping::inspect(name)?, Found::Unfinished(Some(id)) if id == region_id)
+            && guard.is_current(dir)
+        {
+            Ok(())
+        } else {
+            Err(io::Error::other("region or admin.lock replaced during startup"))
+        }
     };
-    build().inspect_err(|_| {
-        let _ = unlink_if_present(&shm_name);
-        let _ = sfu::remove_store(&namespace);
-    })
+    check_ownership()?;
+    // Only after acquiring the name can we discard a previous store. If that
+    // fails, leave the unpublished header for the next locked startup to retry.
+    sfu::remove_store(&namespace)?;
+    let store = sfu::open_store(&namespace, StoreMode::Create, region_id).inspect_err(|_| {
+        if check_ownership().is_ok() {
+            let _ = sfu::remove_store(&namespace);
+            let _ = unlink_if_present(&shm_name);
+        }
+    })?;
+    failpoint!("region.store");
+    check_ownership()?;
+    map.publish();
+    failpoint!("region.ready");
+    Ok((map, store))
 }
 
 fn unlink_if_present(shm_name: &str) -> io::Result<()> {
@@ -426,4 +448,30 @@ fn random_id() -> io::Result<u64> {
     let mut bytes = [0; 8];
     File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(u64::from_ne_bytes(bytes).max(1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn losing_exclusive_create_preserves_the_winners_region_and_store() {
+        let tag = format!("winner_{}_{:x}", std::process::id(), fastrand::u64(..));
+        let name = RegionName::new(&tag).unwrap();
+        let size = 1024 * 1024;
+        let winner = Region::open(name.as_str(), size).unwrap();
+        let id = winner.id();
+        let dir = LockDir::new(name.lock_dir().unwrap());
+        let guard = winner.lock_admin().unwrap();
+        // Simulate an absent name at inspection, occupied by the time we create.
+        for stale in [Found::Nothing, Found::Unfinished(None)] {
+            let err = create(&name, size, &dir, &guard, stale).err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        }
+        drop((guard, winner));
+        // A real attach has to reopen both objects.
+        assert_eq!(Region::attach(name.as_str()).unwrap().id(), id);
+        Region::reset_named(&name, false).unwrap();
+        std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
+    }
 }

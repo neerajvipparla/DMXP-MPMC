@@ -237,6 +237,11 @@ impl AdminGuard {
         self.file.id
     }
 
+    /// A replaced lock no longer serializes changes to shared object names.
+    pub(super) fn is_current(&self, dir: &LockDir) -> bool {
+        self.file.is_at(&dir.admin())
+    }
+
     /// Leave our PID in the file, for the timeout message only. Fixed width, so a shorter
     /// PID fully replaces a longer one.
     fn write_pid(&self) {
