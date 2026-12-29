@@ -106,7 +106,7 @@ impl Producer {
             .collect();
 
         self.channel.buffer().enqueue_batch(&batch_args)?;
-        self.channel.buffer().signal_consumer();
+        self.channel.buffer().signal_consumers(batch_size);
         Ok(())
     }
 
@@ -149,7 +149,7 @@ impl Producer {
         };
 
         buffer.enqueue(meta, message)?;
-        buffer.signal_consumer();
+        buffer.signal_consumers(1);
         Ok(())
     }
 
@@ -183,6 +183,6 @@ impl Drop for Producer {
         // Signal that this producer is terminating
         self.keep_alive.store(false, Ordering::Release);
         // Wake any blocked consumers so they can detect producer death
-        self.channel.buffer().signal_consumer();
+        self.channel.buffer().signal_consumers(usize::MAX);
     }
 }

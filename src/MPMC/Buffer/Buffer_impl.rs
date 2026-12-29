@@ -2,18 +2,24 @@ use std::io;
 use std::mem::{size_of, MaybeUninit};
 use std::ptr;
 use std::sync::atomic::fence;
-use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 use std::sync::Arc;
+use std::time::Duration;
 
 use sfb::PinnedBlobStore;
 
 use super::layout::ChannelEntry;
 use super::Buffer::{RingBuffer, Slot, MSG_INLINE};
 use crate::error::DmxpError;
+use crate::Core::futex::{futex_wait, futex_wake};
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 
 /// Metadata and payload of one message.
 type Message = (MessageMeta, Vec<u8>);
+
+/// The longest single sleep. A backstop: if the process that should have woken us died
+/// first, or used up the wake and then died, we still look again after this long.
+pub const MAX_SLEEP: Duration = Duration::from_millis(100);
 
 /// A payload in the form its slot will hold.
 enum Body<'a> {
@@ -239,6 +245,7 @@ impl RingBuffer {
         }
         // Only after the copy: from here on a producer may overwrite the slot.
         self.release(position);
+        self.pass_on_wake();
         let (message, _) = result?;
         Ok(Some(message))
     }
@@ -295,22 +302,81 @@ impl RingBuffer {
 
     // ─────────────────────────────────────────────────────────────────────────
 
-    /// Signal consumers that new data is available
-    pub fn signal_consumer(&self) {
-        unsafe {
-            let signal = &(*self.metadata).signal;
+    // ── Sleeping and waking ──────────────────────────────────────────────────
+    //
+    // A producer publishes, then looks for waiters. A consumer registers as a waiter,
+    // then looks for messages. If both could miss the other's write, the consumer would
+    // sleep on a ready message. Release/Acquire allows that (each side's write may still
+    // be in its store buffer), so each side has a SeqCst fence between its write and its
+    // read. The fences have one global order, and whoever comes second sees the other:
+    //
+    //   producer: publish slot;  fence(SeqCst);  read `waiters`  -> change `signal`, wake
+    //   consumer: read `signal`; waiters += 1;   fence(SeqCst);  read slot -> sleep
+    //
+    // The consumer reads `signal` first, so if the producer changes it at any time after
+    // that, the kernel refuses to sleep. `signal` only changes when someone is waiting.
+
+    /// Tell sleeping consumers about `messages` newly published messages.
+    /// Without sleepers this costs a fence and a load, and no system call.
+    pub fn signal_consumers(&self, messages: usize) {
+        // Pairs with the fence in `wait_for_data`.
+        fence(SeqCst);
+        // SAFETY: `metadata` points at a live channel entry for the life of this view.
+        let waiters = unsafe { &(*self.metadata).waiters }.load(Relaxed);
+        self.wake((messages as u64).min(waiters as u64) as u32);
+    }
+
+    fn wake(&self, consumers: u32) {
+        if consumers > 0 {
+            // SAFETY: as above.
+            let signal = unsafe { &(*self.metadata).signal };
+            // Release: a consumer that sees the new value also sees the messages.
             signal.fetch_add(1, Release);
-            crate::Core::futex::futex_wake(signal);
+            futex_wake(signal, consumers);
         }
     }
 
-    /// Wait for new data to be available
-    pub fn wait_for_data(&self) {
-        unsafe {
-            let signal = &(*self.metadata).signal;
-            let val = signal.load(Acquire);
-            crate::Core::futex::futex_wait(signal, val);
+    /// If a message is ready and someone sleeps, wake one more consumer.
+    ///
+    /// A wake can be spent on a consumer that can't use it: it looked while an earlier
+    /// slot was still being written, or it only peeked. So whoever finds a message
+    /// passes the wake on.
+    ///
+    /// No fence is needed. Whoever was woken has just changed `waiters`, so it sees every
+    /// waiter from before that. A later waiter sees, through that same change, what the
+    /// woken consumer saw, so it finds the message itself instead of sleeping.
+    pub(crate) fn pass_on_wake(&self) {
+        // SAFETY: as above.
+        let waiters = unsafe { &(*self.metadata).waiters }.load(Relaxed);
+        if waiters > 0 && self.has_message() {
+            self.wake(1);
         }
+    }
+
+    /// Whether a message is ready. It may be gone by the time the caller tries to take it.
+    #[inline]
+    pub(crate) fn has_message(&self) -> bool {
+        // SAFETY: as above.
+        let head = unsafe { &(*self.metadata).head }.load(Relaxed);
+        // More than 0 means `head` was stale, so it's worth another look.
+        self.sequence_distance(head, 1) >= 0
+    }
+
+    /// Sleep until there may be a message, for at most `timeout` or MAX_SLEEP.
+    /// May return early, so call it in a loop around `dequeue` or `peek`.
+    pub fn wait_for_data(&self, timeout: Duration) {
+        // SAFETY: as above.
+        let (signal, waiters) = unsafe { (&(*self.metadata).signal, &(*self.metadata).waiters) };
+        // Acquire: pairs with `wake`.
+        let seen = signal.load(Acquire);
+        // AcqRel, here and below: see `pass_on_wake`.
+        waiters.fetch_add(1, AcqRel);
+        // Pairs with the fence in `signal_consumers`.
+        fence(SeqCst);
+        if !self.has_message() {
+            futex_wait(signal, seen, timeout.min(MAX_SLEEP));
+        }
+        waiters.fetch_sub(1, AcqRel);
     }
 
     /// Copy the next message without consuming it. `None` if nothing is ready.
