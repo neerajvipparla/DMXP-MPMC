@@ -309,3 +309,25 @@ mod full_dev_shm {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn huge_page_hint_is_optional_and_leaves_the_memory_usable() {
+    use dmxp_mpmc::Core::SharedMemory::{advise_huge_pages, create_shared_memory};
+
+    let shm = create_shared_memory(4 << 20, None).unwrap();
+    let result = advise_huge_pages(shm.as_ref());
+    if cfg!(target_os = "linux") {
+        // EINVAL means the kernel was built without transparent huge pages.
+        if let Err(e) = result {
+            assert_eq!(e.raw_os_error(), Some(libc::EINVAL));
+        }
+    } else {
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+    }
+    // SAFETY: the mapping is 4 MiB.
+    unsafe {
+        shm.as_ptr().write_volatile(9);
+        assert_eq!(shm.as_ptr().read_volatile(), 9);
+    }
+}

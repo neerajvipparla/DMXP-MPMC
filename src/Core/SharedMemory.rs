@@ -114,6 +114,28 @@ pub fn unlink_shared_memory(name: &str) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+/// Asks Linux to back this mapping with transparent huge pages (`MADV_HUGEPAGE`).
+///
+/// Off unless you call it. It is only a hint: for shared memory the kernel also needs
+/// `/sys/kernel/mm/transparent_hugepage/shmem_enabled` set to `advise` or higher.
+/// Returns `Unsupported` on other platforms.
+pub fn advise_huge_pages(shm: &dyn SharedMemoryBackend) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: the backend keeps `as_ptr()..size()` mapped while borrowed, and this
+        // advice does not change the contents.
+        if unsafe { libc::madvise(shm.as_ptr().cast(), shm.size(), libc::MADV_HUGEPAGE) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = shm;
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 fn check_name(name: &str) -> io::Result<()> {
     if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
         return Err(io::Error::new(
