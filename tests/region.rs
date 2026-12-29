@@ -209,6 +209,27 @@ fn other_versions_are_refused_and_left_alone() {
 
 #[test]
 #[serial]
+fn damaged_ready_magic_preserves_the_region_and_store() {
+    let region = TestRegion::new("badmagic");
+    let payload = vec![42; 5000];
+    builder(&region).build_producer().unwrap().send(&payload).unwrap();
+    let shm = attach_shared_memory(&region.names().shm_name(), 0).unwrap();
+    let header = shm.as_ptr() as *mut GlobalHeader;
+    // SAFETY: the producer has closed and the entire header stays mapped.
+    let id = unsafe { (*header).region_id };
+    unsafe { (*header).magic = 0 };
+    for result in [Region::open(&region.0, MB), Region::attach(&region.0)] {
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidData);
+    }
+    assert_eq!(unsafe { (*header).magic }, 0);
+    unsafe { (*header).magic = MAGIC_NUMBER };
+    assert_eq!(Region::attach(&region.0).unwrap().id(), id);
+    let reader = builder(&region).build_consumer().unwrap();
+    assert_eq!(reader.receive().unwrap(), Some(payload));
+}
+
+#[test]
+#[serial]
 fn a_corrupt_header_is_an_error() {
     let region = TestRegion::new("header");
     drop(open(&region));

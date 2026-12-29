@@ -78,24 +78,37 @@ pub(super) fn inspect(name: &RegionName) -> io::Result<Found> {
 
     // SAFETY: the mapping is aligned and at least HEADER_FIELDS long, and each field read
     // here is within that. Any bit pattern is a valid integer.
-    let (magic, version, state, blank) = unsafe {
-        let magic = addr_of!((*header).magic).read_volatile();
-        let version = addr_of!((*header).version).read_volatile();
+    let (magic, version, state) = unsafe {
         // Acquire pairs with the release store of READY, so we see the finished header.
         let state = (*addr_of!((*header).state)).load(Ordering::Acquire);
-        let words = shm.as_ptr() as *const u64;
-        let blank = (0..HEADER_FIELDS / 8).all(|i| words.add(i).read_volatile() == 0);
-        (magic, version, state, blank)
+        let magic = addr_of!((*header).magic).read_volatile();
+        let version = addr_of!((*header).version).read_volatile();
+        (magic, version, state)
     };
-    // `initialise` writes the version first and the magic number last.
-    if blank || (magic == 0 && version == LAYOUT_VERSION) {
-        return Ok(Found::Unfinished);
+    // Before INITIALISING only the version may have been written.
+    if state == region_state::EMPTY && magic == 0 && matches!(version, 0 | LAYOUT_VERSION) {
+        // SAFETY: these are the remaining bytes of the checked header prefix.
+        let blank = unsafe { (12..HEADER_FIELDS).all(|i| shm.as_ptr().add(i).read_volatile() == 0) };
+        if blank {
+            return Ok(Found::Unfinished);
+        }
     }
-    if magic != MAGIC_NUMBER || version != LAYOUT_VERSION {
+    if version != LAYOUT_VERSION {
         return Err(incompatible(version));
     }
-    if state != region_state::READY {
+    // Magic is written after INITIALISING and before READY. Never turn
+    // damage to a published header into permission to destroy its store.
+    if magic == 0 && state == region_state::INITIALISING {
         return Ok(Found::Unfinished);
+    }
+    if magic != MAGIC_NUMBER {
+        return Err(corrupt(format!("region {:?} has invalid magic", name.as_str())));
+    }
+    match state {
+        region_state::READY => {}
+        // RETIRED means an explicit reset stopped before unlinking the object.
+        region_state::INITIALISING | region_state::RETIRED => return Ok(Found::Unfinished),
+        _ => return Err(corrupt(format!("invalid region state {state}"))),
     }
 
     let mapped = shm.size();
