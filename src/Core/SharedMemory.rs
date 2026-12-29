@@ -259,10 +259,10 @@ mod linux {
             .mode(0o600)
             .open(&path)
             .map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("Failed to create shared memory file at {}: {}", path, e),
-                )
+                io::Error::other(format!(
+                    "Failed to create shared memory file at {}: {}",
+                    path, e
+                ))
             })?;
         // The file is already truncated, so on failure remove it rather than leave a
         // sparse region that others could attach to.
