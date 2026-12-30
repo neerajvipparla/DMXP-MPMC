@@ -67,6 +67,13 @@ jobs:
       - name: Test
         run: cargo test --no-fail-fast -- --test-threads=1
 
+      # Real programs that start together, crash, fork and reset.
+      - name: Feature test
+        run: |
+          cargo build --release
+          cargo build --release --example reset_region
+          python3 -B tests_py/feature.py
+
       # Every interleaving of small models of the claim and wakeup protocols.
       - name: Model-check
         run: cargo test --release --features loom --test loom_model
@@ -75,6 +82,17 @@ jobs:
       - name: Clippy
         continue-on-error: true
         run: cargo clippy --workspace --all-targets
+
+      # The `rust-version` that each crate promises. Only the library: tests may need more.
+      - name: Check the oldest supported Rust
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          for crate in ../stable-fragmented-buffer .; do
+            version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' "$crate/Cargo.toml")
+            echo "$crate: Rust $version"
+            rustup toolchain install "$version" --profile minimal
+            (cd "$crate" && cargo "+$version" check --lib --locked)
+          done
 
       # Docker gives a small /dev/shm: creating a larger region must return an
       # error rather than crash with SIGBUS.

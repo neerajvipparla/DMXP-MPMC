@@ -7,7 +7,7 @@ Run `cargo build --release` first.
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests_py"))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python" / "src"))
 
 from dmxp import Consumer, Producer, channel_count, list_channels  # noqa: E402
 
@@ -19,7 +19,7 @@ def main():
         producer.send("Hello with metadata!")
         producer.send(b"x" * 100_000)
         for _ in range(2):
-            received = consumer.receive(timeout_ms=1000)
+            received = consumer.receive(timeout=1)
             if received is None:
                 sys.exit("timed out")
             data, meta = received

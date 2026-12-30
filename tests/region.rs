@@ -1066,3 +1066,28 @@ fn maintenance_runs_until_the_region_is_closed() {
     // Closing waits for the thread, which owned the task.
     assert_eq!(Arc::strong_count(&runs), 1);
 }
+
+#[test]
+#[serial]
+fn the_environment_sets_the_size_of_new_regions() {
+    let create = |region: &TestRegion, size: &str, explicit: Option<usize>| {
+        // Serialised with every other test that opens a region, so nobody else reads it now.
+        std::env::set_var("DMXP_REGION_SIZE", size);
+        let builder = ChannelBuilder::new().with_region(&region.0).with_capacity(16);
+        let producer = match explicit {
+            Some(size) => builder.with_buffer_size(size),
+            None => builder,
+        }
+        .build_producer();
+        std::env::remove_var("DMXP_REGION_SIZE");
+        producer.map(|_| Region::attach(&region.0).unwrap().size())
+    };
+    let region = TestRegion::new("env_size");
+    let err = create(&region, "64MB", None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("DMXP_REGION_SIZE"), "{err}");
+    assert_eq!(create(&region, "3M", None).unwrap(), 3 * MB);
+    assert_eq!(create(&region, "5M", None).unwrap(), 3 * MB, "it exists already");
+    let region = TestRegion::new("code_size");
+    assert_eq!(create(&region, "3M", Some(2 * MB)).unwrap(), 2 * MB, "the code decides");
+}

@@ -1,10 +1,12 @@
 mod common;
 
 use common::isolated_default_region;
+use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
+use dmxp_mpmc::Core::region::Region;
 use std::io;
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Test lock to prevent parallel test execution
 static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
@@ -38,8 +40,18 @@ fn test_mpmc_integration() -> io::Result<()> {
         .stderr(Stdio::piped())
         .spawn()?;
 
-    // Give producer time to create shared memory
-    thread::sleep(Duration::from_millis(500));
+    // The consumer gives up if there is no channel yet. The first start of a new program can
+    // take a second or more on macOS.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let has_channel = || {
+        let region = Region::attach(&region.0).ok()?;
+        let channels = SharedMemoryAllocator::from_region(region).list_channels().ok()?;
+        (!channels.is_empty()).then_some(())
+    };
+    while has_channel().is_none() {
+        assert!(Instant::now() < deadline, "the producer didn't create its channel");
+        thread::sleep(Duration::from_millis(20));
+    }
 
     // Start consumer process (it attaches to existing shared memory)
     let consumer = Command::new("cargo")

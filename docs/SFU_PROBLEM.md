@@ -1,3 +1,6 @@
+> **Historical note.** This file describes an old version of DMXP and is wrong about the
+> current code. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
 # SFU (Stable Fragmented Buffer) — Problem & Path Forward
 
 ## What is the SFU?

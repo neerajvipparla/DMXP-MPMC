@@ -1,0 +1,134 @@
+name: Python
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  wheel:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      # Built in the manylinux image, so the wheel runs on older distributions
+      # (glibc 2.28). auditwheel checks that and sets the platform tag.
+      - name: Build the wheel (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work/DMXP-MPMC \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            "quay.io/pypa/manylinux_2_28_$(uname -m)" bash -euo pipefail -c '
+              curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              . "$HOME/.cargo/env"
+              /opt/python/cp312-cp312/bin/pip wheel ./python --no-deps -w /tmp/wheel
+              auditwheel repair /tmp/wheel/*.whl -w /work/dist
+            '
+
+      - name: Build the wheel (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          python3 -m venv "$RUNNER_TEMP/build"
+          "$RUNNER_TEMP/build/bin/pip" wheel ./python --no-deps -w "$GITHUB_WORKSPACE/dist"
+
+      # The oldest and a recent Python: one wheel serves both. The tests run from outside
+      # the checkout, so that only the installed wheel is used.
+      - name: Test the installed wheel (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for version in 3.9 3.13; do
+            docker run --rm --shm-size=2g \
+              -v "$GITHUB_WORKSPACE/dist:/dist:ro" -v "$PWD/python/tests:/tests:ro" \
+              "python:$version-slim" sh -euc '
+                pip install --no-index /dist/*.whl
+                python -B -m unittest discover -s /tests -v
+              '
+          done
+
+      # Docker gives 64 MB of shared memory unless told otherwise.
+      - name: Use it in a container with default settings (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/dist:/dist:ro" python:3.13-slim sh -euc '
+            pip install --no-index /dist/*.whl
+            python - <<EOF
+          import dmxp
+          with dmxp.Producer(1) as producer, dmxp.Consumer(1) as consumer:
+              for message in (b"small", b"x" * 1_000_000):
+                  producer.send(message)
+                  assert consumer.receive(5)[0] == message
+          print("ok")
+          EOF
+            df -h /dev/shm
+          '
+
+      - uses: actions/setup-python@v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.13"
+
+      # GitHub has no Python 3.9 for this platform, but Xcode's is that old.
+      - name: Test the installed wheel (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cp -R python/tests "$RUNNER_TEMP/tests"
+          cd "$RUNNER_TEMP"
+          for python in /usr/bin/python3 python3.13; do
+            "$python" --version
+            rm -rf venv
+            "$python" -m venv venv
+            venv/bin/pip install --no-index "$GITHUB_WORKSPACE"/dist/*.whl
+            venv/bin/python -m unittest discover -s tests -v
+          done
+
+      # Release these, not wheels built on someone's machine, which contain its paths.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error

@@ -2,13 +2,14 @@
 name = "dmxp-tui"
 version = "0.1.0"
 edition = "2021"
+publish = false
 
 [[bin]]
 name = "tui"
 path = "src/main.rs"
 
 [dependencies]
-dmxp_mpmc = { path = "..", package = "DMXP-MPMC" }
+dmxp_mpmc = { path = "..", package = "dmxp-mpmc" }
 sfb = { package = "stable-fragmented-buffer", path = "../../stable-fragmented-buffer" }
 ratatui = "0.29"
 crossterm = "0.28"

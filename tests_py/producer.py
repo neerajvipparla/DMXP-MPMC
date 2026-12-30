@@ -7,6 +7,7 @@ Usage: python producer.py <num_channels> <messages_per_channel>
 import sys
 import time
 
+import _path  # noqa: F401
 from dmxp import DMXPError, ERROR_CHANNEL_FULL, Producer
 
 

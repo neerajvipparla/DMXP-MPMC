@@ -25,6 +25,7 @@ mod name;
 mod process;
 mod recovery;
 mod registry;
+mod size;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -49,6 +50,7 @@ pub use leftovers::StoreCounters;
 pub use locks::{AdminGuard, Liveness, ADMIN_LOCK_TIMEOUT};
 pub use name::{RegionName, DEFAULT_REGION, REGION_ENV};
 pub use process::{OwnerId, ProcessInfo, Role};
+pub use size::{default_region_size, REGION_SIZE_ENV};
 
 use channels::HandleCounts;
 use failpoint::failpoint;

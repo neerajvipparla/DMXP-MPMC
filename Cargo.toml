@@ -2,12 +2,27 @@
 members = [".", "tui"]
 
 [package]
-name = "DMXP-MPMC"
+name = "dmxp-mpmc"
 version = "0.1.0"
 edition = "2021"
-description = "A high-performance, persistent, in-memory key-value cache with an ordered keyspace."
-license = "MIT OR Apache-2.0" # Choose a license you prefer
-repository = "https://github.com/your-username/DMXP-KVCache" # Replace with your repo URL
+rust-version = "1.83"
+description = "Lock-free multi-producer, multi-consumer message queue in shared memory, for processes on one machine (beta)."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/neerajvipparla/DMXP-MPMC"
+readme = "README.md"
+keywords = ["message-queue", "mpmc", "shared-memory", "ipc", "lock-free"]
+categories = ["concurrency", "data-structures", "os::unix-apis"]
+include = [
+    "/src/**",
+    "!/src/main.rs", # a leftover hello-world that would install as a binary
+    "/include/**",
+    "/examples/**/*.rs",
+    "/benches/**/*.rs",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 
 [dev-dependencies]
 memoffset = "0.9"
@@ -16,15 +31,14 @@ dhat = "0.3"
 memory-stats = "1.0"
 fastrand = "2.3.0"
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+# Only for the examples.
+ctrlc = "3.2.2"
 
 [dependencies]
-lazy_static = "1.5.0"
 libc = "0.2"
-parking_lot = { version = "0.12.5", features = ["deadlock_detection"] }
-ctrlc = "3.2.2"
+parking_lot = "0.12.5"
 sha2 = "0.10"
-# sfb = { package = "stable-fragmented-buffer", git = "https://github.com/neerajchowdary889/stable-fragmented-buffer", branch = "main" }
-sfb = { package = "stable-fragmented-buffer", path = "../stable-fragmented-buffer" }
+sfb = { package = "stable-fragmented-buffer", version = "0.1.0", path = "../stable-fragmented-buffer" }
 
 # Only for tests/loom_model.rs.
 loom = { version = "0.7", optional = true }

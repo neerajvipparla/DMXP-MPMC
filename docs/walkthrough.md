@@ -1,3 +1,6 @@
+> **Historical note.** This file describes an old version of DMXP and is wrong about the
+> current code. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
 # Repository Walkthrough: DMXP-MPMC & stable-fragmented-buffer
 
 ## 1. DMXP-MPMC — Shared-Memory Message Queue
@@ -23,19 +26,19 @@ graph TD
 
 | Module | Location | Role |
 |---|---|---|
-| **SharedMemory** | [SharedMemory.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/SharedMemory.rs) | Cross-platform abstraction over [mmap](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/SharedMemory.rs#167-200)/`memfd_create`. Creates/attaches to `/dev/shm` regions. 128-byte aligned. |
-| **futex** | [futex.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/futex.rs) | Linux futex syscalls for [wait](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/futex.rs#41-46)/[wake](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/futex.rs#47-51) signaling; yields on non-Linux. |
-| **alloc** | [mod.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/alloc/mod.rs) | [SharedMemoryAllocator](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/alloc/mod.rs#26-32) — manages a global shared memory region with a `GlobalHeader`, channel table (`MAX_CHANNELS` entries), bump allocator. [ChannelPartition](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/alloc/mod.rs#16-24) wraps a single channel's ring buffer. |
-| **RingBuffer** | [Buffer_impl.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/Buffer/Buffer_impl.rs) | Lock-free MPMC ring buffer using atomic CAS on per-slot sequence numbers. Supports single [enqueue](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/Buffer/Buffer_impl.rs#135-184)/[dequeue](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/Buffer/Buffer_impl.rs#185-232) and batch operations. Each slot has inline payload space (`MSG_INLINE`). |
-| **Producer** | [producer.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/producer.rs) | [send()](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/producer.rs#92-154) / [send_batch()](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/producer.rs#39-91) — writes [MessageMeta](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/ffi.rs#29-39) + payload into ring buffer slots, signals consumer via futex. |
-| **Consumer** | [consumer.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/consumer.rs) | [receive()](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/consumer.rs#44-54) / [receive_blocking()](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/consumer.rs#77-82) / [receive_timeout()](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/consumer.rs#127-140) — dequeues from ring buffer. Supports blocking (futex wait) and timeout modes. |
-| **ChannelBuilder** | [builder.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/builder.rs) | Builder pattern: configure [buffer_size](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/builder.rs#25-29), [channel_id](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/producer.rs#155-159), [capacity](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/builder.rs#63-67) → build [Producer](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/producer.rs#11-19) or [Consumer](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/MPMC/consumer.rs#11-18). Auto-creates/attaches to shared memory. |
-| **FFI** | [ffi.rs](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/ffi.rs) | C ABI (`extern "C"`) — `dmxp_producer_new/send/send_batch/free`, `dmxp_consumer_new/receive/receive_ext/free`, `dmxp_channel_count/list_channels`. Used by Python, Go, C consumers. |
+| **SharedMemory** | SharedMemory.rs | Cross-platform abstraction over mmap/`memfd_create`. Creates/attaches to `/dev/shm` regions. 128-byte aligned. |
+| **futex** | futex.rs | Linux futex syscalls for wait/wake signaling; yields on non-Linux. |
+| **alloc** | mod.rs | SharedMemoryAllocator — manages a global shared memory region with a `GlobalHeader`, channel table (`MAX_CHANNELS` entries), bump allocator. ChannelPartition wraps a single channel's ring buffer. |
+| **RingBuffer** | Buffer_impl.rs | Lock-free MPMC ring buffer using atomic CAS on per-slot sequence numbers. Supports single enqueue/dequeue and batch operations. Each slot has inline payload space (`MSG_INLINE`). |
+| **Producer** | producer.rs | send() / send_batch() — writes MessageMeta + payload into ring buffer slots, signals consumer via futex. |
+| **Consumer** | consumer.rs | receive() / receive_blocking() / receive_timeout() — dequeues from ring buffer. Supports blocking (futex wait) and timeout modes. |
+| **ChannelBuilder** | builder.rs | Builder pattern: configure buffer_size, channel_id, capacity → build Producer or Consumer. Auto-creates/attaches to shared memory. |
+| **FFI** | ffi.rs | C ABI (`extern "C"`) — `dmxp_producer_new/send/send_batch/free`, `dmxp_consumer_new/receive/receive_ext/free`, `dmxp_channel_count/list_channels`. Used by Python, Go, C consumers. |
 
 ### Data Flow
 
 1. **Producer** calls `ChannelBuilder::build_producer()` → allocator creates/attaches SHM, creates channel
-2. `producer.send(msg)` → atomically reserves a ring buffer slot (CAS on `head`), writes [MessageMeta](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/ffi.rs#29-39) + payload, publishes via sequence number, calls [futex_wake](file:///Users/neeraj/Dev/DMXP/DMXP-MPMC/src/Core/futex.rs#47-51)
+2. `producer.send(msg)` → atomically reserves a ring buffer slot (CAS on `head`), writes MessageMeta + payload, publishes via sequence number, calls futex_wake
 3. **Consumer** calls `ChannelBuilder::build_consumer()` → attaches to existing SHM + channel
 4. `consumer.receive()` → atomically reads from `tail`, copies payload out, advances sequence number
 
@@ -71,11 +74,11 @@ graph TD
 
 | Module | Location | Role |
 |---|---|---|
-| **PinnedBlobStore** | [store.rs](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/store.rs) | Main API: [append()](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/store.rs#97-171) → [BlobHandle](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/types/types.rs#8-30), [get()](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/page.rs#156-167), [acknowledge()](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/store.rs#312-322), [cleanup_acknowledged()](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/store.rs#323-392). Manages active page, prefetching, free-page recycling (min-heap). |
-| **Page** | [page.rs](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/page.rs) | Fixed-size memory page. Lock-free [try_append()](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/page/page.rs#117-155) via `AtomicUsize` CAS. Tracks entries via `Vec<EntryMetadata>`. Supports partial append for multi-page writes. Decay logic (empty timestamp → timeout). |
-| **SegmentedBackend** | [segmented.rs](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/backend/segmented.rs) | `HashMap<u32, Page>` — heap-allocated pages. Implements `StorageBackend` trait. |
-| **LifecycleManager** | [lifecycle.rs](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/lifecycle/lifecycle.rs) | Background thread runs [maintenance_cycle()](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/lifecycle/lifecycle.rs#23-33) periodically; frees decayed pages. Uses `Weak<PinnedBlobStore>` to auto-stop when store is dropped. |
-| **Types** | [types.rs](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/types/types.rs) | [BlobHandle](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/types/types.rs#8-30) (32 bytes: page_id, offset, size, timestamp, generation, end_page_id, total_size), [Config](file:///Users/neeraj/Dev/DMXP/stable-fragmented-buffer/src/types/types.rs#138-151), `BlobError` enum. |
+| **PinnedBlobStore** | store.rs | Main API: append() → BlobHandle, get(), acknowledge(), cleanup_acknowledged(). Manages active page, prefetching, free-page recycling (min-heap). |
+| **Page** | page.rs | Fixed-size memory page. Lock-free try_append() via `AtomicUsize` CAS. Tracks entries via `Vec<EntryMetadata>`. Supports partial append for multi-page writes. Decay logic (empty timestamp → timeout). |
+| **SegmentedBackend** | segmented.rs | `HashMap<u32, Page>` — heap-allocated pages. Implements `StorageBackend` trait. |
+| **LifecycleManager** | lifecycle.rs | Background thread runs maintenance_cycle() periodically; frees decayed pages. Uses `Weak<PinnedBlobStore>` to auto-stop when store is dropped. |
+| **Types** | types.rs | BlobHandle (32 bytes: page_id, offset, size, timestamp, generation, end_page_id, total_size), Config, `BlobError` enum. |
 | **Profiler** | `src/profiling/` | Metrics collection for append/get latencies. |
 
 ### Data Flow

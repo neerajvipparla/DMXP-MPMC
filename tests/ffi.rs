@@ -560,8 +560,30 @@ fn c_program_built_against_the_header_runs() {
     }
 }
 
+#[test]
+#[serial]
+fn disconnected_once_the_producers_are_gone_and_the_channel_is_empty() {
+    let (_region, id, producer, consumer) = channel();
+    // SAFETY: the handles are live until freed below, and the data is valid.
+    unsafe {
+        assert_eq!(dmxp_consumer_disconnected(std::ptr::null_mut()), NULL_POINTER);
+        assert_eq!(dmxp_consumer_disconnected(consumer), 0, "there is a producer");
+        assert_eq!(dmxp_producer_send(producer, b"last".as_ptr(), 4), OK);
+        dmxp_producer_free(producer);
+        assert_eq!(dmxp_consumer_disconnected(consumer), 0, "a message is left");
+        // The handle now holds it.
+        assert_eq!(receive(consumer, 1).0, INVALID_ARG);
+        assert_eq!(dmxp_consumer_disconnected(consumer), 0, "a message is held");
+        assert_eq!(receive(consumer, 4).0, OK);
+        assert_eq!(dmxp_consumer_disconnected(consumer), 1);
+        let producer = dmxp_producer_new(id, 16);
+        assert_eq!(dmxp_consumer_disconnected(consumer), 0, "a producer is back");
+        close(producer, consumer);
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Python wrapper (tests_py/dmxp.py)
+// Python package (python/)
 // ---------------------------------------------------------------------------
 
 /// Rust sends, a Python process echoes each message back, Rust compares.

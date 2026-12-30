@@ -7,6 +7,7 @@ Usage: python consumer.py <num_channels> [messages_per_channel]
 import sys
 import time
 
+import _path  # noqa: F401
 from dmxp import Consumer, DMXPError
 
 
@@ -19,7 +20,7 @@ def drain(channel_id, limit):
     with consumer:
         count = 0
         while count < limit:
-            received = consumer.receive(timeout_ms=0)
+            received = consumer.receive(timeout=0)
             if received is None:
                 break
             if count < 5:

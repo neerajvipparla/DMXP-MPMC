@@ -90,6 +90,13 @@ impl Consumer {
         self.block_on(|| self.receive_with_meta())
     }
 
+    /// Whether the channel is empty and no live process has a producer for it. A new producer
+    /// may still come.
+    pub fn is_disconnected(&self) -> bool {
+        // In this order: the last producer may send something just before it closes.
+        !self.channel.region().has_producer(self.channel_id) && self.channel.buffer().is_empty()
+    }
+
     /// Call `attempt` until it returns something, or until the producers are gone.
     fn block_on<T>(
         &self,
