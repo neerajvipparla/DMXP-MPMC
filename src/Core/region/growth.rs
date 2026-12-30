@@ -40,7 +40,8 @@ impl RegionCore {
     /// reset. Fails with [`DmxpError::GrowthPending`] while messages from before the previous growth
     /// are unread or being received.
     ///
-    /// Senders wait while it happens: well under a millisecond for a few thousand slots.
+    /// Senders wait while the new slots are numbered: well under a millisecond for a few thousand.
+    /// If this process is stopped meanwhile, they fail with `TimedOut` after 10 seconds.
     pub fn grow_channel(
         &self,
         guard: &mut AdminGuard,
@@ -72,7 +73,7 @@ impl RegionCore {
             return Err(DmxpError::TableFull("growths of one channel").into());
         }
         let (offset, band) = self.map.free_band(guard, capacity)?;
-        // Also makes the system provide the memory now, while nobody waits.
+        // Also makes the system provide the memory now, while sends and receives go on.
         self.map.clear_band(band);
         failpoint!("grow.prepared");
         recovery::grow(&self.map, guard, channel, offset, capacity);

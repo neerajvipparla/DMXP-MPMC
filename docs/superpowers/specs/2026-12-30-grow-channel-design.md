@@ -45,7 +45,8 @@ A process keeps its own copy of where the rings are (a *view*). It must never us
 Growing, under `admin.lock`:
 
 1. Repair what dead processes left. Refuse if a slot of the old ring isn't released yet.
-2. Clear the new ring's slots. This is the slow part, and nobody waits for it.
+2. Clear the new ring's slots. This is the slow part. Sends and receives go on
+   meanwhile; only what needs `admin.lock` waits, such as opening a channel.
 3. Write the growth to the recovery log. From here on, whoever has the lock next finishes it.
 4. Seal `tail`. Its position becomes `band_start`.
 5. Give each new slot its sequence number.
@@ -62,6 +63,9 @@ Recovery, the search for leftovers and channel removal look at both rings.
 - The old ring's memory stays taken until the channel is removed or the region is reset.
 - The region itself doesn't grow.
 - The next growth has to wait until every message from before the last one was received.
+- A growing process that is stopped holds up senders, and receivers that found the channel empty.
+  They fail with `TimedOut` after 10 seconds, like everything that waits for `admin.lock`.
+- A process that is stopped while it uses a slot of the old ring prevents the next growth.
 - Layout version 3: all programs on a region must use the same version.
 
 ## Alternatives

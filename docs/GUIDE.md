@@ -786,10 +786,16 @@ The call gives the channel at least that many slots and returns the number it ha
 If it is large enough already, nothing changes.
 
 - A bigger channel only buys time if nobody receives. It fills up too.
-- The next growth has to wait until every message from before the last one was received. Until
-  then the call fails with `ERROR_BUSY` in C and Python, and `GrowthPending` in Rust.
+- The next growth has to wait until every message from before the last one was received, also
+  by a receiver that is paused in the middle of it. Until then the call fails with `ERROR_BUSY`
+  in C and Python, and `GrowthPending` in Rust.
 - The old slots' memory stays taken until the channel is removed or the region is reset.
 - The region does not grow. It needs room for the new slots.
+- Sends wait while the channel changes over, usually for less than a millisecond. If the program
+  that grows it is paused at that moment, even a send that normally never waits can take up to 10
+  seconds, and then fails with a timeout. Nothing was sent then, so it can be repeated. The same
+  can happen to a receive that finds the channel empty. If the program died, the next send or
+  receive that needs the new slots finishes the growth.
 
 ## Survive crashes
 
