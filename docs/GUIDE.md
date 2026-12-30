@@ -751,8 +751,8 @@ The capacity is the number of unread messages a channel can hold. It must be a p
 least 2. The default is 1024.
 
 It is set when the channel is created. A producer that opens an existing channel gets the
-capacity that the channel has, whatever it asked for. To change it, reset the region, or remove
-the channel from Rust.
+capacity that the channel has, whatever it asked for. To make it larger, [grow](#grow-a-channel)
+the channel. To make it smaller, reset the region, or remove the channel from Rust.
 
 - A small capacity makes senders see sooner that receivers are behind.
 - A large capacity takes longer bursts.
@@ -769,6 +769,33 @@ A large message takes one slot, and its data is in the store, so large messages 
 store before they fill the channel. See [Memory](OPERATIONS.md#memory) for region sizes.
 
 Rust: `ChannelBuilder::new().with_capacity(4096)`. Python: `Producer(1, capacity=4096)`.
+
+### Grow a channel
+
+A channel can get more slots while programs send and receive. No message is lost or reordered,
+and nobody has to open it again.
+
+```sh
+DMXP_REGION=myname cargo run --release --example grow_channel -- 1 4096
+```
+
+Python: `dmxp.grow_channel(1, 4096)`. C: `dmxp_channel_grow(1, 4096, &capacity)`. Rust:
+`SharedMemoryAllocator::attach(0)?.grow_channel(1, 4096)?`.
+
+The call gives the channel at least that many slots and returns the number it has afterwards.
+If it is large enough already, nothing changes.
+
+- A bigger channel only buys time if nobody receives. It fills up too.
+- The next growth has to wait until every message from before the last one was received, also
+  by a receiver that is paused in the middle of it. Until then the call fails with `ERROR_BUSY`
+  in C and Python, and `GrowthPending` in Rust.
+- The old slots' memory stays taken until the channel is removed or the region is reset.
+- The region does not grow. It needs room for the new slots.
+- Sends wait while the channel changes over, usually for less than a millisecond. If the program
+  that grows it is paused at that moment, even a send that normally never waits can take up to 10
+  seconds, and then fails with a timeout. Nothing was sent then, so it can be repeated. The same
+  can happen to a receive that finds the channel empty. If the program died, the next send or
+  receive that needs the new slots finishes the growth.
 
 ## Survive crashes
 

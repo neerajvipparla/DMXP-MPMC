@@ -36,6 +36,7 @@ const DMXP_ERROR_DISCONNECTED: i32 = -10;
 const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
 const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
 const DMXP_ERROR_NOT_FOUND: i32 = -13;
+const DMXP_ERROR_BUSY: i32 = -14;
 
 /// Handle to a producer instance (opaque pointer)
 pub struct ProducerHandle {
@@ -149,6 +150,7 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::IncompatibleVersion { .. } | E::IncompatibleStore) => DMXP_ERROR_INCOMPATIBLE_VERSION,
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
         Some(E::RegionNotFound(_) | E::ChannelNotFound { .. }) => DMXP_ERROR_NOT_FOUND,
+        Some(E::GrowthPending { .. }) => DMXP_ERROR_BUSY,
         Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
         Some(
             E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery | E::StoreUnusable(_),
@@ -266,6 +268,38 @@ pub unsafe extern "C" fn dmxp_list_channels(
             }
         }
         DMXP_SUCCESS
+    })
+}
+
+/// Make sure that a channel has at least `capacity` slots (a power of two, at least 2),
+/// while programs send and receive. Creates no region or channel. The channel is left as it
+/// is if it is large enough already.
+///
+/// On success, writes the capacity that the channel has now to `*capacity_out`, unless that
+/// is null. `DMXP_ERROR_BUSY` means that messages from before the last growth are still
+/// unread or being received.
+///
+/// # Safety
+/// `capacity_out` must be null or valid for writes.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_channel_grow(
+    channel_id: u32,
+    capacity: u32,
+    capacity_out: *mut u32,
+) -> i32 {
+    guard(DMXP_ERROR_INTERNAL, || {
+        let grown = SharedMemoryAllocator::attach(0)
+            .and_then(|allocator| allocator.grow_channel(channel_id, capacity as usize));
+        match grown {
+            Ok(now) => {
+                if !capacity_out.is_null() {
+                    // SAFETY: not null, and writable per this function's contract.
+                    unsafe { *capacity_out = now as u32 };
+                }
+                DMXP_SUCCESS
+            }
+            Err(e) => fail_io(&e),
+        }
     })
 }
 
@@ -697,7 +731,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 13);
+        assert_eq!(checked, 14);
     }
 
     #[test]
@@ -719,6 +753,7 @@ mod tests {
             ),
             (E::OutOfSharedMemory, -12),
             (E::TableFull("threads"), -12),
+            (E::GrowthPending { channel: 1 }, -14),
             (E::DeliveryModeMismatch, -2),
             (E::Busy("x"), -6),
             (E::UsedAfterFork, -6),

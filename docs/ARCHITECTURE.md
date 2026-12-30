@@ -34,9 +34,20 @@ taken on this path. A receiver on an empty channel polls for 2 microseconds and 
 A message of 921 bytes or less is stored in the slot. A larger one is written to the store,
 and the slot holds a 24-byte handle. The data is copied in by the sender and copied out by the receiver.
 
+## Growing a channel
+
+A channel can get more slots while it is in use. It gets a second, larger ring, and nothing is
+moved: new messages go into the new ring, and receivers empty the old one first.
+
+`tail` also counts how often the channel has grown, so a sender that only knows the old ring
+cannot claim a slot. A receiver that finds the channel empty compares that count before it believes
+it. Growing happens under `admin.lock` and is written to the recovery log first, so if the program
+that does it dies, the next one to take the lock finishes it. See
+[growth.rs](../src/Core/region/growth.rs).
+
 ## Opening a region
 
-Creating, opening, resetting, and creating or removing channels happen while holding
+Creating, opening, resetting, and creating, growing or removing channels happen while holding
 `admin.lock`. A region is marked `READY` last, so a half-made one is never used; the next
 opener replaces it. See [mod.rs](../src/Core/region/mod.rs).
 

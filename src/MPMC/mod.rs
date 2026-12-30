@@ -11,6 +11,7 @@ pub mod Buffer {
     pub mod Buffer_impl;
     pub mod layout;
     pub(crate) mod stall;
+    pub(crate) mod view;
     pub use Buffer::{RingBuffer, Slot, MSG_INLINE}; // re-export for stable path
 }
 

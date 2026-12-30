@@ -2,6 +2,7 @@
 
 use super::layout::ChannelEntry;
 use super::stall::Stall;
+use super::view::Views;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 
 use sfb::PinnedBlobStore;
@@ -49,15 +50,8 @@ pub struct RingBuffer {
     /// Pointer to the channel metadata in the control area.
     pub(crate) metadata: *const ChannelEntry,
 
-    /// Pointer to the start of this channel's data band (array of Slots).
-    pub(crate) buffer_base: *mut u8,
-
-    /// The capacity of the buffer (number of slots).
-    pub(crate) capacity: usize,
-
-    /// A bitmask used to wrap sequence numbers around the buffer.
-    /// Calculated as `capacity - 1`.
-    pub(crate) mask: usize,
+    /// Where the slots are. Shared by the clones, so that they look it up once per growth.
+    pub(crate) views: Arc<Views>,
 
     /// SFU Blob Store for overflow storage
     pub(crate) sfu: Arc<PinnedBlobStore>,

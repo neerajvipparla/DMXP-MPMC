@@ -48,6 +48,12 @@ int main(void) {
     CHECK(dmxp_producer_send(p, (const uint8_t *)"zero", 4) == DMXP_SUCCESS);
     CHECK(dmxp_producer_send_batch(p, parts, lens, 2) == DMXP_SUCCESS);
 
+    /* Growing keeps the three unread messages, which are received below. */
+    uint32_t capacity = 0;
+    CHECK(dmxp_channel_grow(channel + 1, 64, &capacity) == DMXP_ERROR_NOT_FOUND);
+    CHECK(dmxp_channel_grow(channel, 64, &capacity) == DMXP_SUCCESS && capacity == 64);
+    CHECK(dmxp_channel_grow(channel, 128, NULL) == DMXP_ERROR_BUSY);
+
     len = 1;
     CHECK(dmxp_consumer_receive(c, true, buf, &len) == DMXP_ERROR_INVALID_ARG && len == 4);
     len = sizeof buf;

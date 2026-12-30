@@ -12,6 +12,9 @@ const INVALID_ARG: i32 = -2;
 const EMPTY: i32 = -5;
 const INTERNAL: i32 = -6;
 const NOT_FOUND: i32 = -13;
+const FULL: i32 = -4;
+const OUT_OF_MEMORY: i32 = -12;
+const BUSY: i32 = -14;
 
 /// A producer and consumer on a channel no other test uses.
 fn channel() -> (TestRegion, u32, *mut ProducerHandle, *mut ConsumerHandle) {
@@ -475,6 +478,105 @@ fn a_message_too_large_for_the_store_is_refused() {
     assert_eq!(send(p, &vec![0u8; 40 << 20]), TOO_LARGE);
     assert_eq!(send(p, b"next"), OK);
     assert_eq!(receive(c, 8).2, b"next");
+    close(p, c);
+}
+
+// ---------------------------------------------------------------------------
+// Growing a channel
+// ---------------------------------------------------------------------------
+
+/// (code, capacity_out), which starts as `u32::MAX`.
+fn grow(channel: u32, capacity: u32) -> (i32, u32) {
+    let mut now = u32::MAX;
+    // SAFETY: `now` is writable.
+    let code = unsafe { dmxp_channel_grow(channel, capacity, &mut now) };
+    (code, now)
+}
+
+/// A producer and consumer on a channel of 4 slots.
+fn small_channel(id: u32) -> (TestRegion, *mut ProducerHandle, *mut ConsumerHandle) {
+    let region = isolated_default_region();
+    let producer = dmxp_producer_new(id, 4);
+    assert!(!producer.is_null(), "producer");
+    let consumer = dmxp_consumer_new(id);
+    assert!(!consumer.is_null(), "consumer");
+    (region, producer, consumer)
+}
+
+#[test]
+#[serial]
+fn growing_keeps_unread_messages_in_order_and_makes_room() {
+    let (_region, p, c) = small_channel(210);
+    for i in 0..4u8 {
+        assert_eq!(send(p, &[i]), OK);
+    }
+    assert_eq!(send(p, &[4]), FULL);
+
+    assert_eq!(grow(210, 16), (OK, 16));
+    for i in 4..16u8 {
+        assert_eq!(send(p, &[i]), OK, "message {i}");
+    }
+    for i in 0..16u8 {
+        assert_eq!(receive(c, 1).2, [i]);
+    }
+    assert_eq!(receive(c, 1).0, EMPTY);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn growing_to_no_more_than_the_capacity_changes_nothing() {
+    let (_region, p, c) = small_channel(211);
+    assert_eq!(grow(211, 4), (OK, 4));
+    assert_eq!(grow(211, 2), (OK, 4));
+    for i in 0..4u8 {
+        assert_eq!(send(p, &[i]), OK);
+    }
+    assert_eq!(send(p, &[4]), FULL);
+    // SAFETY: a null `capacity_out` is allowed.
+    assert_eq!(unsafe { dmxp_channel_grow(211, 4, ptr::null_mut()) }, OK);
+    // SAFETY: as above.
+    assert_eq!(unsafe { dmxp_channel_grow(211, 8, ptr::null_mut()) }, OK);
+    assert_eq!(send(p, &[4]), OK);
+    close(p, c);
+}
+
+#[test]
+#[serial]
+fn a_growth_that_is_refused_says_why_and_writes_nothing() {
+    let region = isolated_default_region();
+    assert_eq!(grow(212, 8), (NOT_FOUND, u32::MAX), "no region");
+    assert_eq!(dmxp_channel_count(), NOT_FOUND, "no region may have been created");
+
+    let (_region, p, c) = small_channel(212);
+    for bad in [0, 1, 3] {
+        assert_eq!(grow(212, bad), (INVALID_ARG, u32::MAX), "capacity {bad}");
+    }
+    assert_eq!(grow(213, 8), (NOT_FOUND, u32::MAX));
+    assert!(dmxp_consumer_new(213).is_null(), "no channel may have been created");
+    assert_eq!(grow(212, 1 << 30), (OUT_OF_MEMORY, u32::MAX));
+    assert_eq!(dmxp_last_error_code(), OUT_OF_MEMORY);
+    close(p, c);
+    drop(region);
+}
+
+#[test]
+#[serial]
+fn the_next_growth_waits_for_the_messages_from_before_the_last_one() {
+    let (_region, p, c) = small_channel(214);
+    for i in 0..3u8 {
+        assert_eq!(send(p, &[i]), OK);
+    }
+    assert_eq!(grow(214, 8), (OK, 8));
+    assert_eq!(grow(214, 16), (BUSY, u32::MAX));
+    assert!(last_error(256).1.contains("receive them"));
+    // Large enough already, so nothing has to be done.
+    assert_eq!(grow(214, 8), (OK, 8));
+
+    for i in 0..3u8 {
+        assert_eq!(receive(c, 1).2, [i]);
+    }
+    assert_eq!(grow(214, 16), (OK, 16));
     close(p, c);
 }
 

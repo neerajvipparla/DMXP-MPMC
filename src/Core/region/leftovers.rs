@@ -69,12 +69,12 @@ use sfb::{ChunkRef, OverflowHandle, PinnedBlobStore};
 use super::claims::{CellState, ClaimKind};
 use super::failpoint::failpoint;
 use super::locks::{AdminGuard, LockDir};
-use super::mapping::{Geometry, Mapping};
+use super::mapping::Mapping;
 use super::process::OwnerId;
 use super::recovery::Survey;
 use super::{monotonic_ns, RegionCore};
 use crate::MPMC::Buffer::layout::{MAX_CHANNELS, MAX_CLAIM_CELLS};
-use crate::MPMC::Buffer::Slot;
+use crate::MPMC::Buffer::view::Band;
 
 /// Time between searches by the maintenance threads of all processes together.
 const SEARCH_INTERVAL: Duration = Duration::from_secs(30);
@@ -163,7 +163,10 @@ impl Search {
         for channel in 0..MAX_CHANNELS {
             match map.geometry(guard, channel) {
                 Ok(Some(channel)) => {
-                    for handle in (0..channel.capacity).filter_map(|index| handle_in(&channel, index)) {
+                    let slots = channel.view.bands().flat_map(|band| {
+                        (0..band.capacity as u64).filter_map(move |index| handle_in(&band, index))
+                    });
+                    for handle in slots {
                         self.chunks.retain(|chunk| {
                             (chunk.id, chunk.generation) != (handle.page_id, handle.generation)
                         });
@@ -209,23 +212,22 @@ fn may_have_stored(kind: ClaimKind) -> bool {
     }
 }
 
-/// The large message that someone can still get out of slot `index`, if there is one: from
+/// The large message that someone can still get out of slot `index` of a ring, if there is one: from
 /// publishing until the slot is released, whoever has claimed it.
-fn handle_in(channel: &Geometry, index: usize) -> Option<OverflowHandle> {
-    let mask = channel.capacity - 1;
-    // SAFETY: the masked index is inside the band that `geometry` checked, and `admin.lock`
-    // keeps the channel from being removed.
-    let slot = unsafe { channel.band.cast::<Slot>().add(index & mask) };
-    // SAFETY: as above. No reference to the whole slot, because others may be writing to it.
-    let sequence = unsafe { &*addr_of!((*slot).sequence) };
+fn handle_in(band: &Band, index: u64) -> Option<OverflowHandle> {
+    let mask = band.capacity as u64 - 1;
+    // `geometry` checked that the band is mapped, and `admin.lock` keeps the channel from being
+    // removed.
+    let slot = band.slot(index);
+    let sequence = band.sequence(index);
     // Acquire: whoever sees a slot published also sees the message.
     let before = sequence.load(Ordering::Acquire);
     // Free slots have sequence `index` plus some laps, and so do claimed ones that aren't
     // published. Look at anything else, even if it makes no sense.
-    if before as usize & mask == index {
+    if before & mask == index {
         return None;
     }
-    // SAFETY: as above, and every bit pattern is valid for these types. The slot may be
+    // SAFETY: inside the band, and every bit pattern is valid for these types. The slot may be
     // released and refilled while we copy; a torn copy is thrown away below.
     let (meta, bytes) = unsafe {
         let payload = addr_of!((*slot).payload).cast::<[u8; size_of::<OverflowHandle>()]>();

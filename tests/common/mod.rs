@@ -6,13 +6,16 @@
 //! disturb each other or the default region.
 #![allow(dead_code)]
 
+use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::Core::region::{claims::ClaimKind, Region, RegionName};
 use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
 use dmxp_mpmc::DmxpError;
+use dmxp_mpmc::MPMC::Buffer::layout::{RecoveryLog, RECOVERY_LOG_OFFSET};
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -124,6 +127,11 @@ impl TestChild {
             .unwrap_or_else(|err| panic!("child {} didn't answer: {err}", self.pid()))
     }
 
+    /// The next answer, if it comes within `timeout`.
+    pub fn try_answer(&mut self, timeout: Duration) -> Option<String> {
+        self.answers.recv_timeout(timeout).ok()
+    }
+
     pub fn ask(&mut self, command: &str) -> String {
         self.send(command);
         self.answer()
@@ -160,7 +168,14 @@ impl TestChild {
 
     /// Wait for the child to die, and return the signal that killed it.
     pub fn killed_by(&mut self) -> Option<i32> {
-        self.process.wait().unwrap().signal()
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return status.signal();
+            }
+            assert!(Instant::now() < deadline, "child {} didn't die", self.pid());
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// Let it finish normally, running all destructors.
@@ -247,8 +262,18 @@ pub fn run_child() {
             // hold <channel>: receive a message through the C interface into a buffer that is
             // too small, so that the handle keeps it
             "hold" => Ok(hold_message(number(1) as u32)),
-            // flood <producer number> <file>: send until killed. See `stress_message`.
-            "flood" => flood(producer.as_ref().unwrap(), number(1) as u64, words[2]),
+            // flood <producer number> <file> [milliseconds]: send until killed, or for that
+            // long. See `stress_message`.
+            "flood" => {
+                let end = words.get(3).map(|_| Instant::now() + Duration::from_millis(number(3) as u64));
+                flood(producer.as_ref().unwrap(), number(1) as u64, words[2], end);
+                Ok("ok".into())
+            }
+            // grow <channel> <capacity>: answers with the capacity that the channel has now
+            "grow" => {
+                let allocator = SharedMemoryAllocator::from_region(Arc::clone(region.as_ref().unwrap()));
+                allocator.grow_channel(number(1) as u32, number(2)).map(|capacity| capacity.to_string())
+            }
             // drain <file>: receive until killed
             "drain" => drain(consumer.as_ref().unwrap(), words[1]),
             "receive" => consumer.as_ref().unwrap().receive().map(|message| match message {
@@ -323,18 +348,25 @@ fn log_file(path: &str) -> std::fs::File {
     std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap()
 }
 
-/// Writes the ID of each message to `path` once `send` has succeeded. Never returns.
-fn flood(producer: &Producer, number: u64, path: &str) -> ! {
+/// Writes the ID of each message to `path` once `send` has succeeded. Returns only if there
+/// is an `end`.
+fn flood(producer: &Producer, number: u64, path: &str, end: Option<Instant>) {
     let mut sent = log_file(path);
+    let over = || end.is_some_and(|end| Instant::now() >= end);
     for id in (number << 32).. {
         let message = stress_message(id);
         while let Err(err) = producer.send(&message) {
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+            if over() {
+                return;
+            }
             std::thread::yield_now();
         }
         sent.write_all(&id.to_le_bytes()).unwrap();
+        if over() {
+            return;
+        }
     }
-    unreachable!()
 }
 
 /// Writes the ID of each message to `path`, or `u64::MAX` if it is damaged. Never returns.
@@ -418,4 +450,69 @@ fn fork_and_report(region: &Arc<Region>, producer: &Producer, consumer: &Consume
     let mut report = String::new();
     BufReader::new(read_end).read_line(&mut report).unwrap();
     format!("{pid} {}", report.trim())
+}
+
+/// Far more than recovery needs, even on a busy machine.
+pub const PATIENCE: Duration = Duration::from_secs(10);
+
+/// Attempt again and again, until there is a result or `PATIENCE` is over.
+pub fn until<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// Keeps every maintenance thread from looking for dead processes, by pretending that another
+/// one just did. What still works then is due to the stuck senders and receivers themselves.
+pub struct NoSweeps(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
+
+impl NoSweeps {
+    pub fn new(region: &Arc<Region>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stopped, region) = (Arc::clone(&stop), Arc::clone(region));
+        let allocator = SharedMemoryAllocator::from_region(Arc::clone(&region));
+        let base = allocator.header_ptr() as *const u8 as usize;
+        let thread = std::thread::spawn(move || {
+            // SAFETY: inside the mapping, which `region` keeps alive.
+            let log = unsafe { &*((base + RECOVERY_LOG_OFFSET) as *const RecoveryLog) };
+            while !stopped.load(SeqCst) {
+                let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                // SAFETY: a valid destination.
+                unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+                log.last_sweep_ns.store(now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64, SeqCst);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            drop((region, allocator));
+        });
+        // Let a sweep that already started finish.
+        std::thread::sleep(Duration::from_millis(20));
+        Self(stop, Some(thread))
+    }
+}
+
+impl Drop for NoSweeps {
+    fn drop(&mut self) {
+        self.0.store(true, SeqCst);
+        self.1.take().unwrap().join().unwrap();
+    }
+}
+
+/// Every ID in a log of `flood` or `drain`, which is then removed. A last one that was cut off
+/// by a kill doesn't count.
+pub fn read_log(path: &std::path::Path) -> Vec<u64> {
+    let bytes = std::fs::read(path).unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    bytes.chunks_exact(8).map(|id| u64::from_le_bytes(id.try_into().unwrap())).collect()
+}
+
+/// The ID of a `stress_message`, which must be intact.
+pub fn checked_id(message: &[u8]) -> u64 {
+    let id = u64::from_le_bytes(message[..8].try_into().unwrap());
+    assert!(message == stress_message(id), "a damaged message");
+    id
 }

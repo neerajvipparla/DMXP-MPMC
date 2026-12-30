@@ -35,7 +35,12 @@ A new region is 128 MB unless the code or `DMXP_REGION_SIZE` says otherwise. On 
 holds about 120 such channels. Large messages use 32 MB chunks outside the region, at most 32
 chunks (1 GB) unless the Rust creator chose another limit. Unread messages never expire.
 
-Sizes are fixed when the region is created. To change one, reset the region.
+The region's size and the store's limit are fixed when the region is created. To change one,
+reset the region.
+
+A channel can be [grown](GUIDE.md#grow-a-channel) while it is in use. The region needs room for
+all the new slots. The space of the old ones stays taken until the channel is removed or the
+region is reset.
 
 ## Containers
 
@@ -79,8 +84,9 @@ region must run the same version.
 4. Reset the region with the version that was running.
 5. Start the new version.
 
-The current layout is version 2. It uses other shared-memory names than version 1, so old and
-new programs do not see each other's messages. A leftover version 1 queue
+The current layout is version 3. A version 2 region is refused (error -11): reset it. Versions 2
+and 3 use other shared-memory names than version 1, so version 1 programs and newer ones do not
+see each other's messages. A leftover version 1 queue
 (`dmxp_alloc`, `dmxp_ovf`) is not touched.
 
 ## Errors
@@ -98,7 +104,8 @@ In Rust, calls return `std::io::Error`; `DmxpError::from_io` gives the exact cau
 | `the large-message store has an incompatible layout version; ...` | -11 | Stop all programs, then reset with the newest version that used the region. |
 | `the large-message store doesn't match its region: ...` | -6 | Reset the region. |
 | `region ... doesn't exist yet` / `has no channel N yet` | -13 | Start a producer first, or check `DMXP_REGION` and the channel number. |
-| `out of shared memory` | -12 | Consume large messages, or give `/dev/shm` more room. |
+| `out of shared memory` | -12 | Consume large messages, or give `/dev/shm` more room. When growing a channel, ask for fewer slots, or reset the region and make it larger. |
+| `channel N still holds messages from before it last grew; ...` | -14 | Receive them, then grow again. |
 | `too many channels` / `processes ...` / `threads ...` | -12 | Limits are 256 channels, 128 processes, 1024 threads. Use fewer. |
 | `region is in use by a live process` | -6 | Stop that process before resetting, or force. |
 | `channel is in use by a live process` | -6 | Close its handles before removing it. |

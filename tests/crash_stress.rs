@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{stress_message, TestChild, TestRegion};
+use common::{checked_id, read_log, TestChild, TestRegion};
 use dmxp_mpmc::Core::region::Region;
 use dmxp_mpmc::MPMC::Buffer::layout::GlobalHeader;
 use dmxp_mpmc::MPMC::ChannelBuilder;
@@ -31,13 +31,6 @@ struct Worker {
     child: TestChild,
     log: PathBuf,
     sends: bool,
-}
-
-/// Every ID in a log. A last one that was cut off by the kill doesn't count.
-fn read_log(path: &PathBuf) -> Vec<u64> {
-    let bytes = std::fs::read(path).unwrap_or_default();
-    let _ = std::fs::remove_file(path);
-    bytes.chunks_exact(8).map(|id| u64::from_le_bytes(id.try_into().unwrap())).collect()
 }
 
 #[test]
@@ -168,10 +161,4 @@ fn random_kills_lose_only_what_is_counted() {
         total_killed[0], total_killed[1]
     );
     assert!(counters.recovered_slots > 0 || seconds < 10, "no kill hit a claimed slot");
-}
-
-fn checked_id(message: &[u8]) -> u64 {
-    let id = u64::from_le_bytes(message[..8].try_into().unwrap());
-    assert!(message == stress_message(id), "a damaged message");
-    id
 }

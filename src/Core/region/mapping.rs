@@ -12,6 +12,7 @@ use crate::Core::SharedMemory::{
 };
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::*;
+use crate::MPMC::Buffer::view::{Band, View};
 use crate::MPMC::Buffer::RingBuffer;
 
 /// Bytes of the header before the channel table. Enough to identify a region.
@@ -36,9 +37,8 @@ pub(super) enum Found {
 /// A channel's checked position in the region.
 pub(super) struct Geometry {
     pub(super) entry: *const ChannelEntry,
-    pub(super) band: *mut u8,
-    pub(super) capacity: usize,
-    /// Offset of the first byte after the band.
+    pub(super) view: View,
+    /// Offset of the first byte after both rings.
     pub(super) end: usize,
 }
 
@@ -300,30 +300,47 @@ impl Mapping {
             return Ok(None);
         }
         // SAFETY: the table is mapped, and admin.lock excludes every writer
-        // of these non-atomic fields, including during removal and reuse.
+        // of these non-atomic fields, including during removal, reuse and growth.
         let (capacity, offset) = unsafe { ((*entry).capacity, (*entry).band_offset) };
+        let growths = ext.growths.load(Ordering::Relaxed);
+        // SAFETY: as above, and the field is atomic.
+        let tail = unsafe { &(*entry).tail }.load(Ordering::Relaxed);
 
-        let checked = || {
-            let capacity = usize::try_from(capacity).ok()?;
-            let offset = usize::try_from(offset).ok()?;
-            let end = offset.checked_add(band_size(capacity)?)?;
-            let ok = capacity_is_valid(capacity)
-                && offset % 128 == 0
-                && offset >= DATA_OFFSET
-                && end <= self.size;
-            ok.then_some((capacity, offset, end))
+        let view = || {
+            let (current, end) = self.band(offset, capacity)?;
+            if tail_growths(tail) != growths {
+                return None;
+            }
+            if growths == 0 {
+                return Some((View::single(current), end));
+            }
+            let start = ext.band_start.load(Ordering::Relaxed);
+            let (old, old_end) = self.band(
+                ext.old_band_offset.load(Ordering::Relaxed),
+                ext.old_capacity.load(Ordering::Relaxed),
+            )?;
+            let ok = start <= tail_position(tail);
+            ok.then_some((View { growths, start, current, old }, end.max(old_end)))
         };
-        let Some((capacity, offset, end)) = checked() else {
+        let Some((view, end)) = view() else {
             return Err(corrupt(format!(
                 "channel {channel} has impossible metadata (capacity {capacity}, offset {offset})"
             )));
         };
-        Ok(Some(Geometry {
-            entry,
-            // SAFETY: `offset` is inside the mapping.
-            band: unsafe { self.shm.as_ptr().add(offset) },
-            capacity,
-            end,
-        }))
+        Ok(Some(Geometry { entry, view, end }))
+    }
+
+    /// The ring at `offset`, and the offset of the first byte after it. `None` if there can't be
+    /// such a ring in this region.
+    pub(super) fn band(&self, offset: u64, capacity: u64) -> Option<(Band, usize)> {
+        let capacity = usize::try_from(capacity).ok()?;
+        let offset = usize::try_from(offset).ok()?;
+        let end = offset.checked_add(band_size(capacity)?)?;
+        let ok = capacity_is_valid(capacity)
+            && offset % 128 == 0
+            && offset >= DATA_OFFSET
+            && end <= self.size;
+        // SAFETY: `offset` is inside the mapping, and aligned for slots.
+        ok.then(|| (Band { slots: unsafe { self.shm.as_ptr().add(offset) }.cast(), capacity }, end))
     }
 }
