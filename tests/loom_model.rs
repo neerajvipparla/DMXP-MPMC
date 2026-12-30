@@ -505,7 +505,7 @@ fn a_tail_that_does_not_count_growths_is_caught() {
 }
 
 #[test]
-#[should_panic(expected = "a position was given out twice")]
+#[should_panic(expected = "a message is in the wrong ring")]
 fn growing_without_a_seal_is_caught() {
     check_growing(Bug::NoSeal);
 }
