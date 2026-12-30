@@ -22,14 +22,14 @@ Do not use it when:
 
 ## Install
 
-The packages are not published yet. These commands work once the beta is published:
-
 ```sh
-cargo add dmxp-mpmc
-pip install dmxp
+cargo add dmxp-mpmc   # Rust
+pip install dmxp      # Python
 ```
 
-To build from source today, clone both repositories side by side:
+If pip finds no `dmxp` for your system, build it from source.
+
+To build from source, or to use DMXP from C, clone both repositories side by side:
 
 ```sh
 git clone https://github.com/neerajvipparla/DMXP-MPMC
