@@ -62,10 +62,15 @@ Messages stay in the queue after the producer exits, so these can run one after 
 | `consumer.peek(timeout=0)` | The same, leaving the message in the queue. |
 | `close()`, `with` | Releases the handle. |
 | `channel_count()`, `list_channels()` | What the region holds. |
+| `grow_channel(channel, capacity)` | Gives a channel at least `capacity` slots while it is in use, and returns the number it has. |
 
 Failures raise `DMXPError`, with the library's message and its code in `.code` (for example
 `dmxp.ERROR_CHANNEL_FULL`). `receive()` with no timeout raises `ERROR_DISCONNECTED` 5 seconds
 after the last producer is gone. Threads may share a producer or a consumer.
+
+`grow_channel` loses and reorders nothing, but a bigger channel only buys time if nobody
+receives. It raises `ERROR_BUSY` until every message from before the last growth is received.
+The old slots' memory stays taken until the region is reset.
 
 Set `DMXP_REGION` to give a group of programs a queue of their own, and `DMXP_REGION_SIZE` (for
 example `64M`) to choose the size of a new one. `DMXP_LIB` loads another build of the library.

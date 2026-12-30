@@ -39,13 +39,14 @@ you see.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Every send fails, `WouldBlock` or error -4 | The channel is full. Nobody receives, or too slowly. | Start more receivers, or [wait and retry](GUIDE.md#handle-a-full-channel). |
+| Every send fails, `WouldBlock` or error -4 | The channel is full. Nobody receives, or too slowly. | Start more receivers, or [wait and retry](GUIDE.md#handle-a-full-channel). For longer bursts, [grow the channel](GUIDE.md#grow-a-channel); if nobody receives, that only buys time. |
 | `out of shared memory` when sending a large message | Unread large messages use up the store, or `/dev/shm` is full. | Receive them. In containers, raise `--shm-size`. |
 | `receive` fails after 5 seconds with `channel is empty and has no live producer` | No program has a producer for the channel. | Start one, or call again. See [Notice that all senders are gone](GUIDE.md#notice-that-all-senders-are-gone). |
 | A blocking receive never gives up | Some program still has a producer, possibly the receiver itself. | Close that producer. |
-| `capacity` seems to be ignored | The channel already existed. | Reset the region, or remove the channel. |
-| `batch has more messages than the channel has slots` (error -2 in C and Python) | The batch can never fit. | Split it, or use a larger channel. |
+| `capacity` seems to be ignored | The channel already existed. | [Grow the channel](GUIDE.md#grow-a-channel). To make it smaller, reset the region, or remove the channel. |
+| `batch has more messages than the channel has slots` (error -2 in C and Python) | The batch can never fit. | Split it, or [grow the channel](GUIDE.md#grow-a-channel). |
 | `handle was created before fork()` | A child process uses the parent's handle. In Python this includes `multiprocessing` with fork. | Open the handle in the child. |
+| `still holds messages from before it last grew` (error -14) | The channel was grown, and messages sent before that are still unread. | Receive them, then grow again. |
 | `the region was reset; open it again` | Someone reset the region. | Open new handles, or restart the program. |
 
 ## Reset and cleanup

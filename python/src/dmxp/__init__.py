@@ -18,6 +18,7 @@ import time
 from typing import Iterable, List, Optional, Tuple, Union
 
 from ._ffi import (
+    ERROR_BUSY,
     ERROR_CHANNEL_FULL,
     ERROR_CORRUPT,
     ERROR_DISCONNECTED,
@@ -42,10 +43,11 @@ MAX_CHANNELS = 256  # channel IDs are 0 to 255
 
 __all__ = [
     "Producer", "Consumer", "Meta", "DMXPError", "channel_count", "list_channels",
+    "grow_channel",
     "last_error", "library", "MAX_CHANNELS", "SUCCESS", "ERROR_NULL_POINTER",
     "ERROR_INVALID_ARG", "ERROR_CHANNEL_FULL", "ERROR_EMPTY", "ERROR_INTERNAL",
     "ERROR_TIMEOUT", "ERROR_MESSAGE_TOO_LARGE", "ERROR_CORRUPT", "ERROR_DISCONNECTED",
-    "ERROR_INCOMPATIBLE_VERSION", "ERROR_OUT_OF_MEMORY", "ERROR_NOT_FOUND",
+    "ERROR_INCOMPATIBLE_VERSION", "ERROR_OUT_OF_MEMORY", "ERROR_NOT_FOUND", "ERROR_BUSY",
 ]
 
 Data = Union[str, bytes, bytearray, memoryview]
@@ -82,6 +84,19 @@ def list_channels() -> List[int]:
     count = c.c_size_t()
     _check(library().dmxp_list_channels(ids, MAX_CHANNELS, c.byref(count)))
     return list(ids[: count.value])
+
+
+def grow_channel(channel: int, capacity: int) -> int:
+    """Make sure that a channel has at least capacity slots (a power of two), while
+    programs use it, and return the capacity that it has now. The channel must exist.
+
+    Raises DMXPError with code ERROR_BUSY if messages from before the last growth are
+    still unread or being received.
+    """
+    now = c.c_uint32()
+    channel, capacity = _u32("channel", channel), _u32("capacity", capacity)
+    _check(library().dmxp_channel_grow(channel, capacity, c.byref(now)))
+    return now.value
 
 
 def _check(code: int) -> None:

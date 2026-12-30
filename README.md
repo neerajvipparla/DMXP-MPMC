@@ -79,7 +79,7 @@ More in [python/README.md](python/README.md).
 ## Concepts
 
 - **Region**: one block of shared memory with up to 256 channels. The default one is 128 MB, or less in a container with little shared memory. The environment variables `DMXP_REGION` and `DMXP_REGION_SIZE` choose another name and size.
-- **Channel**: a queue with a fixed number of slots, 1024 by default. Its ID is 0 to 255. Messages are taken in the order in which they were sent.
+- **Channel**: a queue with a number of slots, 1024 by default, which can be [grown](docs/GUIDE.md#grow-a-channel) while in use. Its ID is 0 to 255. Messages are taken in the order in which they were sent.
 - **Large messages**: a message over 921 bytes is kept in a separate shared-memory store.
 
 ## When a process crashes

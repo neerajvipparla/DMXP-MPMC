@@ -31,6 +31,7 @@ extern "C" {
 #define DMXP_ERROR_INCOMPATIBLE_VERSION (-11)
 #define DMXP_ERROR_OUT_OF_MEMORY       (-12) /* shared memory or table entries */
 #define DMXP_ERROR_NOT_FOUND           (-13) /* no such region or channel (yet) */
+#define DMXP_ERROR_BUSY                (-14) /* grow again once old messages are received */
 
 typedef struct ProducerHandle ProducerHandle;
 typedef struct ConsumerHandle ConsumerHandle;
@@ -68,6 +69,15 @@ int32_t dmxp_channel_count(void);
  * number of them to *out_count.
  */
 int32_t dmxp_list_channels(uint32_t *out_buf, size_t max_count, size_t *out_count);
+
+/*
+ * Make sure that a channel has at least capacity slots (a power of two, at least 2),
+ * while programs send and receive. Creates no region or channel. Writes the capacity
+ * that the channel has afterwards to *capacity_out (which may be null), on success
+ * only; a channel that is large enough is not changed. Returns DMXP_ERROR_BUSY if
+ * messages from before the last growth are still unread or being received.
+ */
+int32_t dmxp_channel_grow(uint32_t channel_id, uint32_t capacity, uint32_t *capacity_out);
 
 /* ---- Producer ---------------------------------------------------------- */
 
