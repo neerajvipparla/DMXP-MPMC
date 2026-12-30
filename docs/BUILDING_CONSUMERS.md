@@ -50,7 +50,7 @@ Rules that matter:
 - A negative timeout waits while there is a producer, and returns `DMXP_ERROR_DISCONNECTED`
   after 5 seconds without one.
 - `DMXP_ERROR_CORRUPT` means one message was lost. Keep receiving.
-- `dmxp_last_error` is per thread.
+- `dmxp_last_error` and `dmxp_last_error_code` are per thread.
 - Threads may share a handle, but no call may overlap its free.
 - After `fork()`, open new handles in the child.
 

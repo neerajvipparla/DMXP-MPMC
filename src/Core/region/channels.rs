@@ -366,6 +366,11 @@ impl Region {
         Ok(Some(ring))
     }
 
+    pub(crate) fn channel_not_found(&self, channel: u32) -> io::Error {
+        let region = self.name.as_str().to_owned();
+        DmxpError::ChannelNotFound { channel, region }.into()
+    }
+
     /// Mark an existing channel as open by this process.
     pub fn open_channel(
         self: &Arc<Self>,
@@ -376,10 +381,7 @@ impl Region {
         self.check_guard(guard)?;
         let index = channel as usize;
         if index >= MAX_CHANNELS || !self.map.is_active(index) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Channel {channel} not found"),
-            ));
+            return Err(self.channel_not_found(channel));
         }
         let mut counts = lock(&self.handles);
         let count = &mut counts.0[role as usize][index];

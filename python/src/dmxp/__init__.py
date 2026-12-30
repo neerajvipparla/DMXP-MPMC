@@ -26,6 +26,7 @@ from ._ffi import (
     ERROR_INTERNAL,
     ERROR_INVALID_ARG,
     ERROR_MESSAGE_TOO_LARGE,
+    ERROR_NOT_FOUND,
     ERROR_NULL_POINTER,
     ERROR_OUT_OF_MEMORY,
     ERROR_TIMEOUT,
@@ -44,7 +45,7 @@ __all__ = [
     "last_error", "library", "MAX_CHANNELS", "SUCCESS", "ERROR_NULL_POINTER",
     "ERROR_INVALID_ARG", "ERROR_CHANNEL_FULL", "ERROR_EMPTY", "ERROR_INTERNAL",
     "ERROR_TIMEOUT", "ERROR_MESSAGE_TOO_LARGE", "ERROR_CORRUPT", "ERROR_DISCONNECTED",
-    "ERROR_INCOMPATIBLE_VERSION", "ERROR_OUT_OF_MEMORY",
+    "ERROR_INCOMPATIBLE_VERSION", "ERROR_OUT_OF_MEMORY", "ERROR_NOT_FOUND",
 ]
 
 Data = Union[str, bytes, bytearray, memoryview]
@@ -116,7 +117,7 @@ class _Handle:
         self._generation = _fork_generation
         self._ptr = getattr(self._lib, f"dmxp_{self._kind}_new")(*args)
         if not self._ptr:
-            raise DMXPError(last_error())
+            raise DMXPError(last_error(), self._lib.dmxp_last_error_code())
 
     def _acquire(self) -> int:
         if self._generation != _fork_generation:

@@ -17,14 +17,13 @@ you see.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `Failed to open shared memory /dmxp_...: No such file or directory` | A consumer started before any producer created the region, or it uses another region. | Start a producer first, or [create the channel in the receiver](GUIDE.md#start-in-any-order). Check `DMXP_REGION`. |
-| `Channel 7 not found` | The region exists, but not this channel. | The same. Check the channel number. |
+| `region "..." doesn't exist yet` | A consumer started before any producer created the region, or it uses another region. | Start a producer first, or [create the channel in the receiver](GUIDE.md#start-in-any-order). Check `DMXP_REGION`. |
+| `region "..." has no channel 7 yet` | The region exists, but not this channel. | The same. Check the channel number. |
 | `channel capacity must be a power of two` | For example 1000. | Use 1024. |
 | `channel ID 256 is too high` | IDs are 0 to 255. | Use a lower one. |
 | `region name must be 1 to 40 bytes` | `DMXP_REGION` or the name in the code is too long. | Shorten it. |
 | `DMXP_REGION_SIZE must be at least 1M` | A form such as `64MB` or `1.5G`. | Write `64M`, `1G` or a number of bytes. |
 | `out of shared memory` when opening a producer | The region has no room for another channel. | Use a smaller capacity, or reset the region and make it larger. See [Memory](OPERATIONS.md#memory). |
-| Python's `DMXPError.code` is `None` | Opening a handle gives a message but no code. | Read the message. |
 
 ## Messages do not arrive
 
@@ -45,7 +44,7 @@ you see.
 | `receive` fails after 5 seconds with `channel is empty and has no live producer` | No program has a producer for the channel. | Start one, or call again. See [Notice that all senders are gone](GUIDE.md#notice-that-all-senders-are-gone). |
 | A blocking receive never gives up | Some program still has a producer, possibly the receiver itself. | Close that producer. |
 | `capacity` seems to be ignored | The channel already existed. | Reset the region, or remove the channel. |
-| `batch has more messages than the channel has slots` (error -6 in C and Python) | The batch can never fit. | Split it, or use a larger channel. |
+| `batch has more messages than the channel has slots` (error -2 in C and Python) | The batch can never fit. | Split it, or use a larger channel. |
 | `handle was created before fork()` | A child process uses the parent's handle. In Python this includes `multiprocessing` with fork. | Open the handle in the child. |
 | `the region was reset; open it again` | Someone reset the region. | Open new handles, or restart the program. |
 

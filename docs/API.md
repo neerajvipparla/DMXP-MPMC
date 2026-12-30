@@ -24,7 +24,7 @@ with `DmxpError::from_io(&error)`. Run `cargo doc --open` for more.
 | Call | Returns | Errors |
 |---|---|---|
 | `build_producer()` | `Producer`. Creates the region and channel if needed. | `InvalidInput` (region name, size, channel ID, capacity), `OutOfSharedMemory`, `TableFull`, `IncompatibleVersion`, `IncompatibleStore`, `StoreUnusable` |
-| `build_consumer()` | `Consumer` | `NotFound` if the region or channel does not exist, and the errors above that apply |
+| `build_consumer()` | `Consumer` | `RegionNotFound` or `ChannelNotFound`, both of kind `NotFound`, and the errors above that apply |
 
 ### Producer
 
@@ -63,7 +63,7 @@ receiving), `RegionReset`, `UsedAfterFork` or `TableFull`. Only the blocking cal
 ### Errors and metadata
 
 `dmxp_mpmc::DmxpError` variants: `MessageTooLarge { size, max }`, `CorruptMessage`,
-`PayloadMissing`, `Disconnected`, `IncompatibleVersion { found, expected }`,
+`PayloadMissing`, `Disconnected`, `RegionNotFound`, `ChannelNotFound { channel, region }`, `IncompatibleVersion { found, expected }`,
 `IncompatibleStore`, `StoreUnusable`, `OutOfSharedMemory`, `TableFull`, `Busy`,
 `UsedAfterFork`, `RegionReset`, `DeliveryModeMismatch`, `StaleDelivery`. The enum is
 non-exhaustive, so a `match` needs a `_` arm. A full channel is not a variant: check for
@@ -94,14 +94,14 @@ Module `dmxp`. A failed call raises `dmxp.DMXPError`.
 
 | Call | Returns | Errors |
 |---|---|---|
-| `Producer(channel_id, capacity=1024)` | A producer. Creates the region and channel if needed. | `DMXPError` with `code` `None` |
+| `Producer(channel_id, capacity=1024)` | A producer. Creates the region and channel if needed. | `ERROR_INVALID_ARG`, `ERROR_OUT_OF_MEMORY`, `ERROR_INCOMPATIBLE_VERSION`, `ERROR_INTERNAL` |
 | `producer.send(data)` | `None`. `data` is `str` (sent as UTF-8), `bytes`, `bytearray` or `memoryview`. Does not wait. | `ERROR_CHANNEL_FULL`, `ERROR_MESSAGE_TOO_LARGE`, `ERROR_OUT_OF_MEMORY` |
-| `producer.send_batch(messages)` | `None`. All or none. | As `send`. `ERROR_INTERNAL` if there are more messages than slots. |
-| `Consumer(channel_id)` | A consumer of an existing channel | `DMXPError` with `code` `None` |
+| `producer.send_batch(messages)` | `None`. All or none. | As `send`. `ERROR_INVALID_ARG` if there are more messages than slots. |
+| `Consumer(channel_id)` | A consumer of an existing channel | `ERROR_NOT_FOUND` if the region or channel does not exist, and the errors above that apply |
 | `consumer.receive(timeout=None)` | `(bytes, Meta)`, or `None` after `timeout` seconds. 0 does not wait. | `ERROR_DISCONNECTED` (only without a timeout), `ERROR_CORRUPT` |
 | `consumer.peek(timeout=0)` | The same. The message stays in the channel. | The same |
 | `close()`, `closed`, `with` | Close a producer or consumer. Safe to call twice. | |
-| `channel_count()` | Number of channels | `DMXPError` if the region does not exist |
+| `channel_count()` | Number of channels | `ERROR_NOT_FOUND` if the region does not exist |
 | `list_channels()` | List of channel IDs | The same |
 | `last_error()` | Text of this thread's last failure in the library | |
 
@@ -122,6 +122,7 @@ Header [include/dmxp.h](../include/dmxp.h). Link with `-ldmxp_mpmc`. Build and r
 
 ```c
 size_t dmxp_last_error(char *buf, size_t len);
+int32_t dmxp_last_error_code(void);
 int32_t dmxp_channel_count(void);
 int32_t dmxp_list_channels(uint32_t *out_buf, size_t max_count, size_t *out_count);
 
@@ -146,15 +147,16 @@ void dmxp_consumer_free(ConsumerHandle *handle);
 
 | Function | Returns |
 |---|---|
-| `dmxp_producer_new`, `dmxp_consumer_new` | A handle, or `NULL`. The reason is in `dmxp_last_error`; there is no code. |
-| `send`, `send_batch` | `SUCCESS`, `CHANNEL_FULL`, `MESSAGE_TOO_LARGE`, `OUT_OF_MEMORY`, `NULL_POINTER`, `INTERNAL` |
+| `dmxp_producer_new`, `dmxp_consumer_new` | A handle, or `NULL`. The reason is in `dmxp_last_error` and `dmxp_last_error_code`. |
+| `send`, `send_batch` | `SUCCESS`, `CHANNEL_FULL`, `MESSAGE_TOO_LARGE`, `OUT_OF_MEMORY`, `INVALID_ARG` (batch larger than the channel), `NULL_POINTER`, `INTERNAL` |
 | `receive_ext` | `SUCCESS`, `EMPTY` (timeout 0), `TIMEOUT`, `DISCONNECTED` (negative timeout), `INVALID_ARG` (buffer too small), `CORRUPT`, `NULL_POINTER`, `INTERNAL` |
 | `receive` | As `receive_ext` with timeout -1 (`blocking`) or 0 |
 | `peek`, `peek_timeout` | As `receive_ext`. A negative timeout waits. |
 | `consumer_disconnected` | 1, 0, or a negative code |
-| `channel_count` | The count, or a negative value |
+| `channel_count` | The count, or a negative code |
 | `list_channels` | `SUCCESS` or a negative code |
 | `last_error` | Length of the whole text |
+| `last_error_code` | Code of this thread's last failure, `SUCCESS` if there was none |
 
 The table leaves out the prefix: `CHANNEL_FULL` is `DMXP_ERROR_CHANNEL_FULL`, and `SUCCESS` is
 `DMXP_SUCCESS`.
@@ -175,3 +177,4 @@ The table leaves out the prefix: `CHANNEL_FULL` is `DMXP_ERROR_CHANNEL_FULL`, an
 | `DMXP_ERROR_DISCONNECTED` | -10 |
 | `DMXP_ERROR_INCOMPATIBLE_VERSION` | -11 |
 | `DMXP_ERROR_OUT_OF_MEMORY` | -12 |
+| `DMXP_ERROR_NOT_FOUND` | -13 |

@@ -139,15 +139,13 @@ impl Region {
             }
         }
 
-        let not_found = || {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("region {:?} doesn't exist", name.as_str()),
-            )
-        };
+        let not_found = || io::Error::from(DmxpError::RegionNotFound(name.as_str().to_owned()));
         // Lets a consumer poll for a region without creating lock files.
         if create_options.is_none() {
-            shared_memory_size(&name.shm_name())?;
+            shared_memory_size(&name.shm_name()).map_err(|err| match err.kind() {
+                io::ErrorKind::NotFound => not_found(),
+                _ => err,
+            })?;
         }
 
         let dir = LockDir::new(name.lock_dir()?);

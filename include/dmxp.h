@@ -30,6 +30,7 @@ extern "C" {
 #define DMXP_ERROR_DISCONNECTED        (-10) /* channel empty, no live producer */
 #define DMXP_ERROR_INCOMPATIBLE_VERSION (-11)
 #define DMXP_ERROR_OUT_OF_MEMORY       (-12) /* shared memory or table entries */
+#define DMXP_ERROR_NOT_FOUND           (-13) /* no such region or channel (yet) */
 
 typedef struct ProducerHandle ProducerHandle;
 typedef struct ConsumerHandle ConsumerHandle;
@@ -53,7 +54,13 @@ typedef struct FFIMessageMeta {
  */
 size_t dmxp_last_error(char *buf, size_t len);
 
-/* The number of channels, or a negative value on failure. */
+/*
+ * The code of this thread's last failure, for functions that return NULL.
+ * DMXP_SUCCESS if nothing has failed. Unchanged when dmxp_last_error's text is.
+ */
+int32_t dmxp_last_error_code(void);
+
+/* The number of channels, or a negative error code. */
 int32_t dmxp_channel_count(void);
 
 /*
@@ -66,7 +73,8 @@ int32_t dmxp_list_channels(uint32_t *out_buf, size_t max_count, size_t *out_coun
 
 /*
  * Open a producer, creating the region and channel if needed. capacity is in
- * messages and must be a power of two. Returns NULL on failure.
+ * messages and must be a power of two. Returns NULL on failure:
+ * see dmxp_last_error_code().
  */
 ProducerHandle *dmxp_producer_new(uint32_t channel_id, uint32_t capacity);
 
@@ -84,7 +92,10 @@ void dmxp_producer_free(ProducerHandle *handle);
 
 /* ---- Consumer ---------------------------------------------------------- */
 
-/* Open a consumer on an existing channel. Returns NULL on failure. */
+/*
+ * Open a consumer on an existing channel. Returns NULL on failure. The code is
+ * DMXP_ERROR_NOT_FOUND if no producer has created the region or channel yet.
+ */
 ConsumerHandle *dmxp_consumer_new(uint32_t channel_id);
 
 /*

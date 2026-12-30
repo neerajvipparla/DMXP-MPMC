@@ -11,6 +11,7 @@ const OK: i32 = 0;
 const INVALID_ARG: i32 = -2;
 const EMPTY: i32 = -5;
 const INTERNAL: i32 = -6;
+const NOT_FOUND: i32 = -13;
 
 /// A producer and consumer on a channel no other test uses.
 fn channel() -> (TestRegion, u32, *mut ProducerHandle, *mut ConsumerHandle) {
@@ -247,12 +248,38 @@ fn failed_constructors_set_the_last_error() {
 
     assert!(dmxp_consumer_new(250).is_null());
     let (need, text) = last_error(256);
-    assert!(text.contains("Channel 250 not found"), "{text}");
+    assert!(text.contains("no channel 250"), "{text}");
     assert_eq!(need, text.len());
+    assert_eq!(dmxp_last_error_code(), NOT_FOUND);
 
     assert!(dmxp_producer_new(251, 3).is_null());
     assert!(last_error(256).1.contains("power of two"));
+    assert_eq!(dmxp_last_error_code(), INVALID_ARG);
+
+    // Per thread, and unchanged by success.
+    assert_eq!(std::thread::spawn(|| dmxp_last_error_code()).join().unwrap(), OK);
+    assert_eq!(send(p, b"x"), OK);
+    assert_eq!(dmxp_last_error_code(), INVALID_ARG);
     close(p, c);
+}
+
+#[test]
+#[serial]
+fn a_missing_region_is_named_and_has_its_own_code() {
+    let region = isolated_default_region(); // only a name so far
+    let check = || {
+        let text = last_error(256).1;
+        assert!(text.contains(&region.0) && text.contains("producer"), "{text}");
+        assert_eq!(dmxp_last_error_code(), NOT_FOUND);
+    };
+    assert!(dmxp_consumer_new(1).is_null());
+    check();
+    assert_eq!(dmxp_channel_count(), NOT_FOUND);
+    check();
+    let mut count = 0;
+    // SAFETY: a null buffer is allowed.
+    assert_eq!(unsafe { dmxp_list_channels(ptr::null_mut(), 0, &mut count) }, NOT_FOUND);
+    check();
 }
 
 #[test]
