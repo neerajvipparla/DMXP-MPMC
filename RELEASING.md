@@ -1,6 +1,6 @@
 # Releasing
 
-Two crates, always in this order: `stable-fragmented-buffer` first, then `dmxp-mpmc`, which depends on it.
+Two crates and a Python package. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp-mpmc`, which depends on it.
 A published version can be yanked but never replaced or removed, so do the checks first.
 
 Run these from the folder that holds both repositories side by side.
@@ -61,7 +61,22 @@ cd ..
 
 `dmxp-tui` is marked `publish = false`.
 
-## 6. Check the result
+## 6. Publish the Python package
+
+Use the wheels that CI built for the tagged commit: they work on older systems, and contain no paths from
+your machine. There is no source package, because building needs both repositories. First check that
+https://pypi.org/project/dmxp/ says "not found", or is yours. Take the run ID from the Python workflow.
+
+```sh
+gh run download RUN_ID -R neerajvipparla/DMXP-MPMC -D wheels
+ls wheels/*/*.whl   # Linux x86_64, Linux arm64, macOS arm64
+python3 -m venv release-venv
+release-venv/bin/pip install twine
+release-venv/bin/twine check wheels/*/*.whl
+release-venv/bin/twine upload wheels/*/*.whl
+```
+
+## 7. Check the result
 
 In an empty folder outside both repositories:
 

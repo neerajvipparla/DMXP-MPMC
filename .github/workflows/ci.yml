@@ -67,6 +67,13 @@ jobs:
       - name: Test
         run: cargo test --no-fail-fast -- --test-threads=1
 
+      # Real programs that start together, crash, fork and reset.
+      - name: Feature test
+        run: |
+          cargo build --release
+          cargo build --release --example reset_region
+          python3 -B tests_py/feature.py
+
       # Every interleaving of small models of the claim and wakeup protocols.
       - name: Model-check
         run: cargo test --release --features loom --test loom_model

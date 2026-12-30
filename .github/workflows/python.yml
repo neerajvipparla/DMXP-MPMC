@@ -93,3 +93,10 @@ jobs:
             "venv$version/bin/pip" install --no-index "$GITHUB_WORKSPACE"/dist/*.whl
             "venv$version/bin/python" -m unittest discover -s tests -v
           done
+
+      # Release these, not wheels built on someone's machine, which contain its paths.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.os }}
+          path: dist/*.whl
+          if-no-files-found: error
