@@ -46,7 +46,10 @@ impl Band {
 }
 
 /// Both rings of a channel, at the time of one growth.
+///
+/// Every send and receive reads this, so it has a cache line that nobody writes to.
 #[derive(Clone, Copy, Debug)]
+#[repr(align(128))]
 pub(crate) struct View {
     /// How often the channel had grown.
     pub(crate) growths: u64,
@@ -119,6 +122,7 @@ impl View {
 }
 
 /// The newest view that this process knows of. Any thread may replace it while others use it.
+#[repr(align(128))]
 pub(crate) struct Views {
     newest: AtomicPtr<View>,
     /// All of them. Another thread may still be using an earlier one, and a channel can't grow
