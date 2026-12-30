@@ -121,6 +121,8 @@ fn peek_never_returns_a_torn_message_while_others_consume() {
 
 #[test]
 fn peek_copes_with_large_messages_being_freed_under_it() {
+    // Whoever has nothing to do yields. With fewer cores than threads, spinning would keep the
+    // others from running, and this would take minutes.
     within(60, || {
         // One message per chunk, and each chunk is freed right after it is received.
         let store = BlobStoreBuilder::new()
@@ -137,7 +139,7 @@ fn peek_copes_with_large_messages_being_freed_under_it() {
             s.spawn(|| {
                 for i in 0..20_000u32 {
                     while ring.enqueue(meta, &[i as u8; 5000]).is_err() {
-                        std::hint::spin_loop();
+                        std::thread::yield_now();
                     }
                 }
             });
@@ -147,6 +149,7 @@ fn peek_copes_with_large_messages_being_freed_under_it() {
                         if let Some((_, data)) = ring.peek().expect("no data is missing") {
                             assert!(data.len() == 5000 && data.iter().all(|b| *b == data[0]));
                         }
+                        std::thread::yield_now();
                     }
                 });
             }
@@ -155,7 +158,7 @@ fn peek_copes_with_large_messages_being_freed_under_it() {
                     if let Some(m) = ring.dequeue().unwrap() {
                         break m;
                     }
-                    std::hint::spin_loop();
+                    std::thread::yield_now();
                 };
                 assert!(data == [i as u8; 5000]);
                 store.cleanup_shared();
