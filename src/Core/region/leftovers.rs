@@ -144,14 +144,12 @@ impl Search {
         let mut survey = Survey::new(map, dir);
         self.sends.retain_mut(|send| {
             let same = match map.claim_cell(send.cell).read() {
-                CellState::Claimed(claim) if claim.owner == send.owner => match send.operation {
-                    Some(operation) => claim.operation == operation,
-                    // Maybe a later one already, but we can't tell.
-                    None => {
-                        send.operation = Some(claim.operation);
-                        may_have_stored(claim.kind)
-                    }
-                },
+                // A send never announces another kind. But if its thread has exited, the cell may
+                // hold messages for a C consumer now, still with the number of the send.
+                CellState::Claimed(claim) if claim.owner == send.owner && may_have_stored(claim.kind) => {
+                    // If we don't know the number, this may be a later send, but we can't tell.
+                    *send.operation.get_or_insert(claim.operation) == claim.operation
+                }
                 CellState::Changing { owner } => owner == send.owner,
                 _ => false,
             };
@@ -185,13 +183,16 @@ impl Search {
         self.chunks.retain(|chunk| stale.contains(chunk));
         let mut freed = 0;
         for chunk in self.chunks {
-            // False if it is gone, or if the store is busy. Then the next search finds it.
             if store.free_chunk(chunk) {
                 failpoint!("leftovers.freed");
                 // If we die before this, the count is one too low.
                 map.recovery_log().freed_chunks.fetch_add(1, Ordering::Relaxed);
                 failpoint!("leftovers.counted");
                 freed += 1;
+            } else if store.stale_chunks(0).contains(&chunk) {
+                // Someone keeps the store's lock, and each try would wait for it again while we
+                // have `admin.lock`. The next search finds the rest.
+                break;
             }
         }
         freed
@@ -335,7 +336,11 @@ impl RegionCore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Region, RegionName};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+
+    use super::super::claims::HeldMessages;
+    use super::super::{Region, RegionName, Role};
     use super::*;
 
     /// The maintenance thread gives up at a busy send, and goes on in a later round.
@@ -370,6 +375,86 @@ mod tests {
 
         drop(region);
         let name = RegionName::new(&tag).unwrap();
+        Region::reset_named(&name, false).unwrap();
+        std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
+    }
+
+    /// A cell that a send used can go to a C consumer, which keeps it until it closes.
+    #[test]
+    fn a_search_does_not_wait_for_the_next_user_of_a_cell() {
+        let tag = format!("reuse_{}_{:x}", std::process::id(), fastrand::u64(..));
+        let region = Region::open(&tag, 1024 * 1024).unwrap();
+        let big = vec![1; 20 * 1024 * 1024];
+        for _ in 0..2 {
+            region.store().append_shared(&big).unwrap();
+        }
+        let mut guard = region.lock_admin().unwrap();
+        let channel = region.create_channel(&mut guard, 2, None).unwrap();
+        let consumer = Arc::new(region.open_channel(&mut guard, channel, Role::Consumer).unwrap());
+        drop(guard);
+
+        let mut search = None;
+        let cell = std::thread::scope(|s| {
+            // A thread returns its cells when it exits.
+            s.spawn(|| {
+                let mut send = region.begin_operation().unwrap();
+                send.announce(ClaimKind::Storing, 0, 0, 0);
+                region.sweep_leftovers_every(Duration::ZERO, Duration::ZERO, &mut search);
+                send.cell_index()
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(search.is_some(), "the send was still going on");
+        let held = HeldMessages::new(consumer).unwrap();
+        assert!(
+            matches!(region.claim_cell(cell), CellState::Claimed(claim) if claim.kind == ClaimKind::Holding),
+            "the consumer got another cell, so this tests nothing"
+        );
+        region.sweep_leftovers_every(Duration::ZERO, Duration::ZERO, &mut search);
+        assert_eq!((search.is_some(), region.store_counters().freed_chunks), (false, 1));
+
+        drop(held);
+        drop(region);
+        let name = RegionName::new(&tag).unwrap();
+        Region::reset_named(&name, false).unwrap();
+        std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
+    }
+
+    /// Say, because the process that has the store's lock is frozen.
+    #[test]
+    fn a_busy_store_is_not_tried_once_per_chunk() {
+        const LEFTOVERS: usize = 8;
+        let tag = format!("busy_{}_{:x}", std::process::id(), fastrand::u64(..));
+        let region = Region::open(&tag, 1024 * 1024).unwrap();
+        let big = vec![1; 17 * 1024 * 1024];
+        for _ in 0..=LEFTOVERS {
+            region.store().append_shared(&big).unwrap();
+        }
+        let name = RegionName::new(&tag).unwrap();
+        // The same path as `lock_path` in the store.
+        let key = name.store_namespace().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+        });
+        let dir = if cfg!(target_os = "macos") {
+            let home = std::env::var_os("HOME").unwrap();
+            std::path::Path::new(&home).join("Library/Application Support/stable-fragmented-buffer")
+        } else {
+            "/dev/shm".into()
+        };
+        let lock = std::fs::File::open(dir.join(format!(".sfb-{key:016x}.lock"))).unwrap();
+        // SAFETY: the descriptor is open.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        let start = Instant::now();
+        region.make_room();
+        // Each try waits for 100 ms.
+        assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
+        assert_eq!(region.store_counters().freed_chunks, 0);
+        drop(lock);
+        assert_eq!(region.free_leftovers().unwrap(), LEFTOVERS);
+
+        drop(region);
         Region::reset_named(&name, false).unwrap();
         std::fs::remove_dir_all(name.lock_dir().unwrap()).unwrap();
     }
