@@ -1,165 +1,48 @@
-> **Historical note.** This file describes an old version of DMXP and is wrong about the
-> current code. See [ARCHITECTURE.md](ARCHITECTURE.md).
+# Why large messages have their own store
 
-# SFU (Stable Fragmented Buffer) — Problem & Path Forward
+A slot in a channel has room for 1024 bytes. Messages over 921 bytes (90% of that) are kept in a
+separate shared-memory store, and the slot holds a 24-byte handle. This page explains why it
+works that way. [SHARED_BACKEND_INTEGRATION.md](SHARED_BACKEND_INTEGRATION.md) explains how.
 
-## What is the SFU?
+The code calls the store `sfu`. It is the
+[stable-fragmented-buffer](https://github.com/neerajvipparla/stable-fragmented-buffer) crate,
+imported as `sfb`.
 
-The SFU (`PinnedBlobStore` from the `sfb` crate) is an overflow store for messages larger than the inline payload threshold. Every ring buffer slot holds up to `MSG_INLINE = 1024` bytes inline. Messages that exceed **90% of that (921 bytes)** are too large to be stored directly in the slot — instead:
+## What the store must do
 
-1. The actual bytes are stored in the SFU (a heap-allocated, page-based arena).
-2. A small `BlobHandle` (24 bytes) is written into the slot's payload field as a pointer/ticket.
-3. The consumer reads the `BlobHandle` and calls `sfu.get(&handle)` to retrieve the real data.
+1. Any process of the region can read what another one wrote.
+2. A crash at any moment leaves nothing that blocks the others or takes up memory for good.
+3. Memory use has a limit, and reaching it is an error, not a crash.
+4. Sending does not wait for a lock in the normal case.
 
-```
-Producer                          Ring Buffer Slot               Consumer
-────────                          ────────────────               ────────
-950-byte message                  meta.overflow = 1              reads slot
-      │                           payload = BlobHandle {         calls sfu.get(handle)
-      ▼                             page: 0, offset: 0,              │
-SFU.append(950 bytes)               len: 950 }                        ▼
-  returns BlobHandle ──────────►                          ◄────── retrieves data
-```
+## Choices
 
----
+| Choice | Why |
+|---|---|
+| A separate store, not larger slots | Every slot has the same size. With slots for 1 MB messages, a channel of 1024 would take 1 GB, even when empty. |
+| Shared memory, not the sender's own memory | A handle is useless in a process that can't see the data. |
+| No server that owns the data | It would add a round trip to every large message, and everyone would depend on it. |
+| Chunks outside the region, not a band inside it | The region has a fixed size. Chunks are added and freed as needed, so the memory is used only while there are large messages. |
+| Chunks of 32 MB, freed as a whole | Adding a message is one atomic step and a copy. There is no free list that a crash could damage. |
+| One store per region, with the region's random ID | A store left over from an earlier region is refused, so a handle can't lead to someone else's data. |
+| Unread messages never expire | A slow receiver must not lose messages. A full store refuses new large messages instead. |
+| At most 32 chunks (1 GB) unless the creator chooses otherwise | Without a limit, a stopped receiver would use up the machine's shared memory. |
 
-## Problem 1 — Multiple SFU instances per process (fixed)
+## What it costs
 
-### Root cause
+- **A chunk is freed only once everything in it was read.** One unread message keeps its whole
+  32 MB chunk.
+- **The data is copied twice**, in by the sender and out by the receiver.
+- **One message must fit in one chunk**: at most 32 MB minus 384 bytes.
+- **The first chunk is made with the region.** On Linux its 32 MB are reserved right away.
 
-`ChannelBuilder::build_producer()` and `build_consumer()` each called `SharedMemoryAllocator::new/attach()` independently. Each allocator constructed its own `BlobStoreBuilder::default().build()`, producing a **separate `Arc<PinnedBlobStore>`**.
+## Problems of the first version
 
-```
-ChannelBuilder::build_producer()
-  └─ SharedMemoryAllocator::new()
-       └─ sfu = BlobStoreBuilder::default().build()  ← SFU_A
-
-ChannelBuilder::build_consumer()
-  └─ SharedMemoryAllocator::attach()
-       └─ sfu = BlobStoreBuilder::default().build()  ← SFU_B (different object!)
-```
-
-Even within the same process, the producer's ring buffer used `SFU_A` and the consumer's ring buffer used `SFU_B`. A `BlobHandle` written by the producer into `SFU_A` was invisible to the consumer looking in `SFU_B`.
-
-### Symptom
-
-```
-Failed to get from SFU: handle expired or invalid
-```
-
-Printed repeatedly by the consumer for every overflow message, which was then returned as an empty payload.
-
-### Fix applied
-
-A process-level `OnceLock<Arc<PinnedBlobStore>>` in `src/Core/alloc/mod.rs`:
-
-```rust
-static PROCESS_SFU: OnceLock<Arc<PinnedBlobStore>> = OnceLock::new();
-
-fn process_sfu() -> Arc<PinnedBlobStore> {
-    PROCESS_SFU.get_or_init(|| {
-        BlobStoreBuilder::default().build().expect("...")
-    }).clone()
-}
-```
-
-Both `SharedMemoryAllocator::new()` and `::attach()` now call `process_sfu()`. All allocators, all channels, and all ring buffers within a process share the same `Arc<PinnedBlobStore>`.
-
-```
-After fix — same process:
-
-build_producer()  →  SharedMemoryAllocator  →  PROCESS_SFU ─┐
-                                                              │ same Arc
-build_consumer()  →  SharedMemoryAllocator  →  PROCESS_SFU ─┘
-```
-
-**Status: fixed for same-process producers and consumers.**
-
----
-
-## Problem 2 — Cross-process SFU (not fixed, by design)
-
-### Root cause
-
-The `PinnedBlobStore` allocates its pages on the **process heap** (regular RAM). Each process has its own isolated address space. Even with the `OnceLock` fix, two separate OS processes each have their own `PROCESS_SFU` static — they cannot see each other's heap.
-
-```
-Process A (producer)              /dev/shm                  Process B (consumer)
-────────────────────              ──────────                 ────────────────────
-Heap:                             Ring buffer:               Heap:
-┌──────────────┐                  ┌──────────┐              ┌──────────────┐
-│ PROCESS_SFU  │──writes──►  Slot │ handle H │──reads──►   │ PROCESS_SFU  │
-│  [950 bytes] │  handle H   only │          │             │  (empty)     │
-└──────────────┘                  └──────────┘             └──────────────┘
-      ▲                                                            │
-  actual data                                               get(H) → None ❌
-  lives here                                            data was never here
-```
-
-The shared memory only carries the **ticket** (`BlobHandle`). The actual bytes stay in Process A's private heap, which Process B has no access to.
-
-### Symptom
-
-Same error as Problem 1, but now in a cross-process scenario (separate producer and consumer binaries). The consumer silently returns an empty payload for every overflow message.
-
-### Why a background daemon does not help
-
-An intuitive idea: spin up a background DMXP daemon that owns the SFU heap. Producers and consumers IPC into it to store/retrieve overflow data.
-
-```
-Process A ──IPC──► Daemon (owns SFU heap) ◄──IPC── Process B
-```
-
-This works logically but creates a new problem: **every overflow message now requires two IPC round-trips** (one to store, one to retrieve). On a Unix socket or pipe, each round-trip costs 10–100 µs. For a system targeting sub-microsecond message latency, this is a 10–100× regression for overflow messages. The daemon also becomes a serialization bottleneck for all overflow traffic across all channels.
-
-The daemon's heap is still private memory. Other processes cannot touch it directly — they must go through IPC, which is the same isolation problem with extra overhead.
-
-### Correct fix — overflow band in `/dev/shm`
-
-Store overflow data directly in the shared memory region instead of the heap. All processes already map `/dev/shm/dmxp_alloc`; data written there is immediately visible to every attached process with zero IPC.
-
-**Proposed layout:**
-
-```
-/dev/shm/dmxp_alloc (current):
-┌─────────────────┬──────────────┬──────────────┬──────────────┐
-│  GlobalHeader   │  Channel 0   │  Channel 1   │  Channel N   │
-│  (98 KB)        │  ring slots  │  ring slots  │  ring slots  │
-└─────────────────┴──────────────┴──────────────┴──────────────┘
-
-/dev/shm/dmxp_alloc (proposed):
-┌─────────────────┬──────────────┬──────────────┬──────────────┬───────────────────┐
-│  GlobalHeader   │  Channel 0   │  Channel 1   │  Channel N   │  Overflow Band    │
-│  (98 KB)        │  ring slots  │  ring slots  │  ring slots  │  (lock-free arena)│
-└─────────────────┴──────────────┴──────────────┴──────────────┴───────────────────┘
-                                                                         ▲
-                                                           All processes read/write here
-                                                           directly via mmap pointer.
-                                                           No IPC. No daemon. ~0 ns overhead.
-```
-
-The `BlobHandle` becomes a simple `{ shm_offset: u64, len: u32 }` — an offset into the shared region. Any process can dereference it directly after mapping `/dev/shm/dmxp_alloc`.
-
----
-
-## Summary
-
-| Scenario                                      | Status             | Notes                                                        |
-| --------------------------------------------- | ------------------ | ------------------------------------------------------------ |
-| Same process, multiple channels               | ✅ Fixed           | `OnceLock` ensures one SFU per process                       |
-| Same process, multiple `ChannelBuilder` calls | ✅ Fixed           | All share `PROCESS_SFU`                                      |
-| Cross-process (separate binaries)             | ✅ Fixed           | Shared SFU via `/dev/shm/dmxp_ovf_*` chunked arena          |
-| Cross-process via daemon + IPC                | ❌ Wrong direction | Adds 10–100 µs latency per overflow message                  |
-| Cross-process via `/dev/shm` overflow band    | ✅ Fixed           | Zero-IPC; `SharedBackend` in `sfb` crate                     |
-
-## Relevant files
-
-| File                             | Role                                                                                      |
-| -------------------------------- | ----------------------------------------------------------------------------------------- |
-| `src/Core/alloc/mod.rs`          | `PROCESS_SFU` static; `process_sfu()` builds shared-mode store via `/dev/shm/dmxp_ovf_*` |
-| `src/Core/sfu/mod.rs`            | `BlobStoreBuilder` wrapping the `sfb` crate; `with_shared_mode()` / `with_shared_attach()`|
-| `src/MPMC/Buffer/Buffer_impl.rs` | `enqueue` writes overflow via `append_shared()`; `dequeue` reads via `resolve()`          |
-| `src/MPMC/producer.rs`           | `overflow_flag()` — 90% of `MSG_INLINE` threshold                                        |
-| `sfb::backend::shared`           | `SharedBackend` — lock-free `/dev/shm` chunked arena (control file + data chunks)         |
-| `sfb::types::overflow_handle`    | `OverflowHandle` — 24-byte `#[repr(C)]` cross-process handle                             |
-
+| Problem | Now |
+|---|---|
+| Each producer and consumer had a store of its own, so receivers got empty messages. | All handles to a region in a process share one store. |
+| The store was in the sender's own memory, so other processes could not read it. | The store is in shared memory. |
+| Missing data was delivered as an empty message. | `receive` returns the error `large message data is missing; message skipped` and counts it. |
+| A program that started could delete a store that others were using. | Only the creator of a region makes or replaces its store, while holding `admin.lock`. |
+| Unread messages disappeared after 30 seconds. | They never expire. |
+| Messages of crashed processes stayed forever. | DMXP finds them and frees their chunks. |

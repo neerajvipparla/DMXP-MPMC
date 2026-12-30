@@ -29,7 +29,7 @@ To send, a thread:
 
 Receiving is the same with `head`: claim, copy the message out, release the slot. No lock is
 taken on this path. A receiver on an empty channel polls for 2 microseconds and then sleeps
-(futex on Linux, `__ulock` on macOS).
+(futex on Linux, `os_sync_wait_on_address` on macOS, or `__ulock` before macOS 14.4).
 
 A message of 921 bytes or less is stored in the slot. A larger one is written to the store,
 and the slot holds a 24-byte handle. The data is copied in by the sender and copied out by the receiver.
