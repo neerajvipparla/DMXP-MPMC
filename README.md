@@ -118,6 +118,10 @@ To measure your machine: `cargo bench --bench queue`. It deletes the region it u
 
 ## Documentation
 
+- [Getting started](docs/GETTING_STARTED.md): from nothing to two programs that exchange messages
+- [Guide](docs/GUIDE.md): common tasks, with examples
+- [API reference](docs/API.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Operations](docs/OPERATIONS.md): settings, files, upgrading, errors, containers
 - [Using DMXP from C and other languages](docs/BUILDING_CONSUMERS.md)
 - [Architecture](docs/ARCHITECTURE.md)

@@ -4,6 +4,10 @@ Start with the [project README](../README.md).
 
 | File | Contents |
 |---|---|
+| [GETTING_STARTED.md](GETTING_STARTED.md) | Build from source and pass messages between two programs |
+| [GUIDE.md](GUIDE.md) | Common tasks, with examples |
+| [API.md](API.md) | The Rust, Python and C calls |
+| [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, causes and fixes |
 | [OPERATIONS.md](OPERATIONS.md) | Settings, files, upgrading, resetting, errors, containers |
 | [BUILDING_CONSUMERS.md](BUILDING_CONSUMERS.md) | Using DMXP from C, Go, Python and Rust |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How it works, including crash recovery |
