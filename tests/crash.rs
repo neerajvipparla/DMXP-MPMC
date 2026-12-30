@@ -3,15 +3,15 @@
 
 mod common;
 
-use common::{TestChild, TestRegion, MB};
+use common::{until, NoSweeps, TestChild, TestRegion, MB, PATIENCE};
 use dmxp_mpmc::Core::region::claims::ClaimKind;
 use dmxp_mpmc::Core::region::{ChannelCounters, Liveness, Region};
 use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader, RecoveryLog, RECOVERY_LOG_OFFSET};
+use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -23,8 +23,6 @@ fn child_process() {
 
 const CAPACITY: usize = 4;
 const LARGE: usize = 5000;
-/// Far more than recovery needs, even on a busy machine.
-const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A region with channel 0 open in this process.
 struct Setup {
@@ -109,17 +107,6 @@ fn builder(region: &TestRegion) -> ChannelBuilder {
     ChannelBuilder::new().with_region(&region.0).with_buffer_size(MB)
 }
 
-fn until<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
-    let start = Instant::now();
-    loop {
-        if let Some(value) = attempt() {
-            return value;
-        }
-        assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
-        std::thread::sleep(Duration::from_micros(200));
-    }
-}
-
 type Received = (io::Result<Vec<u8>>, Instant);
 
 /// Start a blocking receive. If it never ends, `finish` fails instead of hanging the test.
@@ -143,40 +130,6 @@ fn is_blocked(blocked: &mpsc::Receiver<Received>) -> bool {
 
 fn is_disconnected<T: std::fmt::Debug>(result: io::Result<T>) -> bool {
     matches!(result, Err(err) if DmxpError::from_io(&err) == Some(&DmxpError::Disconnected))
-}
-
-/// Keeps every maintenance thread from looking for dead processes, by pretending that another
-/// one just did. What still works then is due to the stuck senders and receivers themselves.
-struct NoSweeps(Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>);
-
-impl NoSweeps {
-    fn new(setup: &Setup) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (stopped, region) = (Arc::clone(&stop), Arc::clone(&setup.mine));
-        let base = setup.base() as usize;
-        let thread = std::thread::spawn(move || {
-            // SAFETY: inside the mapping, which `region` keeps alive.
-            let log = unsafe { &*((base + RECOVERY_LOG_OFFSET) as *const RecoveryLog) };
-            while !stopped.load(SeqCst) {
-                let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-                // SAFETY: a valid destination.
-                unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
-                log.last_sweep_ns.store(now.tv_sec as u64 * 1_000_000_000 + now.tv_nsec as u64, SeqCst);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            drop(region);
-        });
-        // Let a sweep that already started finish.
-        std::thread::sleep(Duration::from_millis(20));
-        Self(stop, Some(thread))
-    }
-}
-
-impl Drop for NoSweeps {
-    fn drop(&mut self) {
-        self.0.store(true, SeqCst);
-        self.1.take().unwrap().join().unwrap();
-    }
 }
 
 // ── Killed while sending ─────────────────────────────────────────────────────
@@ -259,7 +212,7 @@ fn a_batch_sender_killed_at_any_step_blocks_nobody() {
 #[serial]
 fn a_blocked_receiver_gets_past_a_dead_senders_slot() {
     let setup = Setup::new("blockedrx");
-    let _no_sweeps = NoSweeps::new(&setup);
+    let _no_sweeps = NoSweeps::new(&setup.mine);
     let mut child = setup.child("stop:send.claimed");
     child.send("send 7 10");
     until("the claim", || (setup.entry().tail.load(SeqCst) == 1).then_some(()));
@@ -324,7 +277,7 @@ fn a_receiver_killed_at_any_step_blocks_nobody() {
 #[serial]
 fn a_sender_gets_past_a_dead_receivers_slot() {
     let setup = Setup::new("blockedtx");
-    let _no_sweeps = NoSweeps::new(&setup);
+    let _no_sweeps = NoSweeps::new(&setup.mine);
     // One small message, a large one and a batch: each has its own check for room.
     let sends: [&dyn Fn() -> io::Result<()>; 3] = [
         &|| setup.producer.send([9]),
@@ -791,7 +744,7 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
 #[serial]
 fn a_dead_producer_counts_as_gone_before_it_is_recovered() {
     let setup = Setup::new("goneearly");
-    let _no_sweeps = NoSweeps::new(&setup);
+    let _no_sweeps = NoSweeps::new(&setup.mine);
     let mut child = TestChild::with_region(&setup.region, MB);
     child.ok("producer 0 4");
     let Setup { producer, mine, region, .. } = setup;
