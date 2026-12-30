@@ -304,7 +304,11 @@ fn a_message_sent_as_the_consumer_falls_asleep_wakes_it() {
     within(100, || {
         const PRODUCERS: u64 = 3;
         const TURNS: u64 = 150_000;
-        const MAX_LATE: u64 = 2;
+        // A consumer that was woken may still wait for a core. On a virtual Mac with 3 cores,
+        // up to 7 messages per run were over 20 ms late. No wake was missed: with a cap of 1 s
+        // instead of 100 ms, they weren't any later.
+        // This finds wakes that are missed often. `loom_model.rs` covers the rare ones.
+        const MAX_LATE: u64 = 20;
         let ch = Channel::new(8);
         let (received, late) = (AtomicU64::new(0), AtomicU64::new(0));
         std::thread::scope(|s| {
@@ -314,8 +318,9 @@ fn a_message_sent_as_the_consumer_falls_asleep_wakes_it() {
                     let p = ch.producer();
                     let mut random = fastrand::Rng::with_seed(id);
                     for turn in (id..TURNS).step_by(PRODUCERS as usize) {
+                        // The others' turns: leave the core to the consumer.
                         while received.load(Ordering::Acquire) < turn {
-                            std::hint::spin_loop();
+                            std::thread::yield_now();
                         }
                         let pause = Duration::from_nanos(random.u64(0..6000));
                         let start = Instant::now();
