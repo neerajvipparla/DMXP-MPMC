@@ -6,12 +6,10 @@
 // Run memory-stats test:
 //   cargo test --test allocation_test track_allocations_with_memory_stats -- --nocapture
 
-use crossbeam_utils::CachePadded;
-use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
+use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, Cursor};
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
 use dmxp_mpmc::MPMC::Structs::Buffer_Structs::MessageMeta;
 use std::alloc::{alloc, Layout};
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
 use sfb::PinnedBlobStore;
@@ -30,8 +28,10 @@ fn create_dummy_channel_entry(capacity: u64) -> ChannelEntry {
         capacity,
         band_offset: 0,
         signal: std::sync::atomic::AtomicU32::new(0),
-        tail: crossbeam_utils::CachePadded::new(std::sync::atomic::AtomicU64::new(0)),
-        head: CachePadded::new(AtomicU64::new(0)),
+        waiters: std::sync::atomic::AtomicU32::new(0),
+        ext: Default::default(),
+        tail: Cursor::new(0),
+        head: Cursor::new(0),
         _pad: [],
     }
 }
@@ -66,10 +66,10 @@ fn track_allocations_with_dhat() {
 
     // Test enqueue/dequeue operations
     for _ in 0..1000 {
-        while rb.enqueue(meta, &payload).is_none() {
+        while rb.enqueue(meta, &payload).is_err() {
             std::hint::spin_loop();
         }
-        while rb.dequeue().is_none() {
+        while rb.dequeue().unwrap().is_none() {
             std::hint::spin_loop();
         }
     }
@@ -101,7 +101,7 @@ fn track_allocations_with_memory_stats() {
     let meta = MessageMeta::default();
 
     for _ in 0..100 {
-        rb.enqueue(meta, &payload);
+        let _ = rb.enqueue(meta, &payload);
     }
 
     let after = memory_stats();
@@ -137,8 +137,8 @@ fn verify_zero_allocation_enqueue_dequeue() {
     // Now measure allocations during enqueue/dequeue operations
     // Note: dequeue now allocates a Vec for the payload, so this won't be zero allocation anymore
     for _ in 0..1000 {
-        rb.enqueue(meta, &payload);
-        if let Some((_meta, _data)) = rb.dequeue() {
+        let _ = rb.enqueue(meta, &payload);
+        if let Some((_meta, _data)) = rb.dequeue().unwrap() {
             // Successful dequeue
         }
     }

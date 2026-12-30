@@ -1,3 +1,6 @@
+mod common;
+
+use common::isolated_default_region;
 use std::io;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -10,14 +13,21 @@ static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 fn test_mpmc_integration() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
 
-    // Clean up any existing shared memory
-    cleanup_shared_memory();
+    let region = isolated_default_region();
 
     // Number of messages to send
     const NUM_MESSAGES: usize = 1000;
 
+    // Otherwise `cargo run` may compile them first, and the consumer could start as early as
+    // the producer. It gives up if the region doesn't exist yet.
+    let built = Command::new("cargo")
+        .args(["build", "--example", "producer", "--example", "consumer"])
+        .status()?;
+    assert!(built.success());
+
     // Start producer process FIRST (it creates the shared memory)
     let producer = Command::new("cargo")
+        .env("DMXP_REGION", &region.0)
         .arg("run")
         .arg("--example")
         .arg("producer")
@@ -33,6 +43,7 @@ fn test_mpmc_integration() -> io::Result<()> {
 
     // Start consumer process (it attaches to existing shared memory)
     let consumer = Command::new("cargo")
+        .env("DMXP_REGION", &region.0)
         .arg("run")
         .arg("--example")
         .arg("consumer")
@@ -69,41 +80,9 @@ fn test_mpmc_integration() -> io::Result<()> {
     let consumer_stdout = String::from_utf8_lossy(&consumer_output.stdout);
     assert!(
         consumer_stdout.contains("All messages received successfully"),
-        "Consumer did not receive all messages"
+        "Consumer did not receive all messages: {}",
+        String::from_utf8_lossy(&consumer_output.stderr)
     );
 
     Ok(())
-}
-
-// Clean up shared memory
-fn cleanup_shared_memory() {
-    // Implementation depends on your platform
-    #[cfg(target_os = "linux")]
-    {
-        use std::fs;
-        use std::path::Path;
-
-        let shm_dir = Path::new("/dev/shm");
-        if let Ok(entries) = fs::read_dir(shm_dir) {
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                    if name.starts_with("dmxp") {
-                        let _ = fs::remove_file(path);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_cleanup_shared_memory() {
-        // Just verify the cleanup function doesn't panic
-        cleanup_shared_memory();
-    }
 }

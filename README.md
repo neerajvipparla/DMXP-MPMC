@@ -43,6 +43,15 @@ This project shines where **latency** and **throughput** are critical, and **cro
 - **Cross-Language FFI**: First-class support for Python, C, Go, etc.
 - **Persistence**: Channels survive process restarts (until SHM is cleared).
 - **Batching**: Supports Atomic Batch Commits for bulk operations.
+- **Large Message Support**: Overflow messages (>1KB) automatically stored in cross-process shared memory (up to 50MB+). See [Large Payload Testing](docs/LARGE_PAYLOAD_TESTING.md).
+
+## Upgrading the default region
+
+Layout v2 uses `dmxp_alloc_v2` and the overflow namespace `dmxp_ovf_v2`.
+The logical name remains `default`. Older binaries ignore the layout version,
+so v2 opens a separate queue and leaves `dmxp_alloc` and `dmxp_ovf` untouched.
+Drain the old queue with the old tools before switching all producers and
+consumers together. Resetting the v2 default only affects the new objects.
 
 ## 🛠️ Quick Start
 

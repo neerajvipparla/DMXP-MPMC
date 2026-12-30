@@ -1,6 +1,7 @@
 // This is the shared round buffer for MPMC - divided by the channels
 
 use super::layout::ChannelEntry;
+use super::stall::Stall;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 
 use sfb::PinnedBlobStore;
@@ -60,6 +61,15 @@ pub struct RingBuffer {
 
     /// SFU Blob Store for overflow storage
     pub(crate) sfu: Arc<PinnedBlobStore>,
+
+    /// Pins both the mapping and the channel band, even if a clone escapes its partition.
+    /// Only rings constructed directly through the unsafe raw-pointer API lack a handle.
+    /// Without one, claims aren't announced and nothing is recovered.
+    pub(crate) handle: Option<Arc<crate::Core::region::ChannelHandle>>,
+
+    /// When to suspect that whoever claimed the next slot is dead.
+    pub(crate) receive_stall: Arc<Stall>,
+    pub(crate) send_stall: Arc<Stall>,
 }
 
 unsafe impl Send for RingBuffer {}

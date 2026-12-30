@@ -1,7 +1,7 @@
 // In src/MPMC/producer.rs
 use crate::MPMC::Buffer::MSG_INLINE;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,7 +12,9 @@ pub struct Producer {
     _allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
     channel: crate::Core::alloc::ChannelPartition,
     channel_id: u32,
-    keep_alive: Arc<AtomicBool>,
+    /// Asking the system each time can cost a system call. It can't change: after a fork the
+    /// child may not use this producer.
+    pid: u32,
     sequence_counter: Arc<AtomicU64>,
 }
 
@@ -22,7 +24,7 @@ impl Clone for Producer {
             _allocator: self._allocator.clone(),
             channel: self.channel.clone(),
             channel_id: self.channel_id,
-            keep_alive: self.keep_alive.clone(),
+            pid: self.pid,
             sequence_counter: self.sequence_counter.clone(),
         }
     }
@@ -38,34 +40,19 @@ impl Producer {
             _allocator: allocator,
             channel,
             channel_id,
-            keep_alive: Arc::new(AtomicBool::new(true)),
-            sequence_counter: Arc::new(AtomicU64::new(0)),
-        }
-    }
-
-    /// Create a producer with a shared lifecycle flag.
-    /// The `alive_flag` should be the same Arc shared with the Consumer
-    /// so the consumer can detect when the producer terminates.
-    pub(crate) fn new_with_lifecycle(
-        allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-        channel: crate::Core::alloc::ChannelPartition,
-        channel_id: u32,
-        alive_flag: Arc<AtomicBool>,
-    ) -> Self {
-        Self {
-            _allocator: allocator,
-            channel,
-            channel_id,
-            keep_alive: alive_flag,
+            pid: std::process::id(),
             sequence_counter: Arc::new(AtomicU64::new(0)),
         }
     }
 
     /// Send a batch of messages.
-    /// Returns Ok(()) on success, or WouldBlock if the channel is full.
+    ///
+    /// Either every message is sent or none is, unless this process is killed on the way: then
+    /// a first part of the batch can still arrive. Errors are as for [`send`](Self::send),
+    /// plus `InvalidInput` if the batch has more messages than the channel has slots.
     pub fn send_batch(&self, messages: &[&[u8]]) -> std::io::Result<()> {
         if messages.is_empty() {
-            return Ok(());
+            return self.channel.region().check_usable();
         }
 
         let batch_size = messages.len();
@@ -88,7 +75,7 @@ impl Producer {
                 timestamp_ns: now,
                 channel_id: self.channel_id,
                 message_type: 1,
-                sender_pid: std::process::id(),
+                sender_pid: self.pid,
                 sender_runtime: 1,
                 overflow: self.overflow_flag(msg),
                 flags: 0,
@@ -103,16 +90,9 @@ impl Producer {
             .map(|(i, msg)| (&meta_storage[i], *msg))
             .collect();
 
-        // Attempt enqueue
-        if self.channel.buffer().enqueue_batch(&batch_args).is_some() {
-            self.channel.buffer().signal_consumer();
-            Ok(())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "Channel full or contended",
-            ))
-        }
+        self.channel.buffer().enqueue_batch(&batch_args)?;
+        self.channel.buffer().signal_consumers(batch_size);
+        Ok(())
     }
 
     /// Sends a message through the channel.
@@ -125,7 +105,9 @@ impl Producer {
     ///
     /// # Returns
     /// * `Ok(())` if the message was sent successfully
-    /// * `Err(io::Error)` if the buffer is full
+    /// * `WouldBlock` if the channel is full; try again later
+    /// * [`DmxpError::MessageTooLarge`](crate::DmxpError) if it can never be sent
+    /// * [`DmxpError::OutOfSharedMemory`](crate::DmxpError) if the large-message store is full
     pub fn send<T: AsRef<[u8]>>(&self, message: T) -> std::io::Result<()> {
         let message = message.as_ref();
 
@@ -144,32 +126,16 @@ impl Producer {
             timestamp_ns: now,
             channel_id: self.channel_id,
             message_type: 1,
-            sender_pid: std::process::id(),
+            sender_pid: self.pid,
             sender_runtime: 1,
             overflow,
             flags: 0,
             payload_len: message.len() as u32,
         };
 
-        match buffer.enqueue(meta, message) {
-            Some(_) => {
-                buffer.signal_consumer();
-                Ok(())
-            }
-            None => {
-                if !self.keep_alive.load(Ordering::Acquire) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "Consumer has terminated",
-                    ));
-                }
-
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "Failed to enqueue message - buffer full",
-                ))
-            }
-        }
+        buffer.enqueue(meta, message)?;
+        buffer.signal_consumers(1);
+        Ok(())
     }
 
     /// Returns the overflow flag as u8: 1 if the message should be overflowed to SFB, 0 otherwise.
@@ -186,22 +152,5 @@ impl Producer {
     /// Returns the channel ID for this producer
     pub fn channel_id(&self) -> u32 {
         self.channel_id
-    }
-
-    /// Returns a reference to the keep-alive flag
-    ///
-    /// This can be used to check if the consumer is still alive.
-    /// When the consumer drops, this flag will be set to false.
-    pub fn keep_alive(&self) -> &Arc<AtomicBool> {
-        &self.keep_alive
-    }
-}
-
-impl Drop for Producer {
-    fn drop(&mut self) {
-        // Signal that this producer is terminating
-        self.keep_alive.store(false, Ordering::Release);
-        // Wake any blocked consumers so they can detect producer death
-        self.channel.buffer().signal_consumer();
     }
 }

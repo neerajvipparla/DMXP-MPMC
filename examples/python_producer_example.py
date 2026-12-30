@@ -1,27 +1,15 @@
 #!/usr/bin/env python3
-"""
-Simple example: Using Python Producer
-"""
+"""Single and batched sends from Python. Run `cargo build --release` first."""
 
-from tests_py.producer import PythonProducer
+import sys
+from pathlib import Path
 
-# Create producer
-producer = PythonProducer()
-producer.attach()
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests_py"))
 
-# Send a single message
-producer.send(0, "Hello from Python!")
-print("✓ Sent message to channel 0")
+from dmxp import Producer  # noqa: E402
 
-# Send multiple messages
-messages = [f"Message {i}" for i in range(10)]
-sent = producer.send_batch(0, messages)
-print(f"✓ Sent {sent} messages to channel 0")
-
-# Send to different channels
 for channel_id in range(4):
-    producer.send(channel_id, f"Hello to channel {channel_id}")
-print("✓ Sent messages to channels 0-3")
-
-producer.close()
-print("✓ Done!")
+    with Producer(channel_id) as producer:
+        producer.send(f"Hello to channel {channel_id}")
+        producer.send_batch([f"Message {i}" for i in range(10)])
+    print(f"Sent 11 messages to channel {channel_id}")

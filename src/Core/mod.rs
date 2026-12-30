@@ -1,6 +1,7 @@
 pub mod SharedMemory;
 pub mod alloc;
 pub mod futex;
+pub mod region;
 pub mod sfu;
 
 pub use SharedMemory::{

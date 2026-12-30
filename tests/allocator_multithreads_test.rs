@@ -1,8 +1,10 @@
+mod common;
+
+use common::isolated_default_region;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::Buffer::layout::GlobalHeader;
+use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
 use dmxp_mpmc::MPMC::Buffer::RingBuffer;
 use serial_test::serial;
-use std::fs;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,13 +17,14 @@ static TEST_LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
 #[serial]
 fn test_shared_memory_creation() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
 
     // Get the exact minimum required size (aligned)
-    let min_required = (std::mem::size_of::<GlobalHeader>() + 127) & !127;
+    let min_required = (DATA_OFFSET + 127) & !127;
     let test_sizes = &[min_required, min_required * 2, 1024 * 1024]; // 1MB
 
     for &size in test_sizes {
+        // An existing region would keep its size.
+        let _region = isolated_default_region();
         let allocator = SharedMemoryAllocator::new(size)?;
 
         //debugging
@@ -36,7 +39,8 @@ fn test_shared_memory_creation() -> io::Result<()> {
 
     // Test with size smaller than header (should fail)
     // We need to ensure the size is small enough that even after alignment it's still too small
-    let too_small = std::mem::size_of::<GlobalHeader>() - 128; // Subtract a full alignment to be safe
+    let too_small = DATA_OFFSET - 128; // Subtract a full alignment to be safe
+    let _region = isolated_default_region();
     assert!(
         SharedMemoryAllocator::new(too_small).is_err(),
         "Should fail with size smaller than header"
@@ -49,7 +53,7 @@ fn test_shared_memory_creation() -> io::Result<()> {
 #[serial]
 fn test_channel_management() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    let _region = isolated_default_region();
 
     // Create allocator with enough space
     let allocator = SharedMemoryAllocator::new(1024 * 1024 * 10)?; // 10MB
@@ -65,6 +69,8 @@ fn test_channel_management() -> io::Result<()> {
     let student_channel_id = student_channel.id();
     let teacher_channel_id = teacher_channel.id();
 
+    drop((student_channel, teacher_channel));
+
     // Test retrieving channels by their specific IDs
     let student_channel = allocator
         .get_channel(student_channel_id)
@@ -77,6 +83,12 @@ fn test_channel_management() -> io::Result<()> {
     println!("Student Channel Struct: {:#?}", student_channel);
     println!("Teacher Channel Struct: {:#?}", teacher_channel);
 
+    // A monitoring view also pins the band until it is dropped.
+    assert_eq!(
+        allocator.remove_channel(student_channel_id).unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    drop(student_channel);
     // Test removing a channel
     assert!(allocator.remove_channel(student_channel_id).is_ok());
     assert!(
@@ -102,7 +114,7 @@ fn test_channel_management() -> io::Result<()> {
 #[serial]
 fn test_concurrent_channel_operations() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    let _region = isolated_default_region();
 
     let total_threads = 4; // Reduced threads to reduce contention
     let ops_per_thread = 10; // Further reduced operations per thread
@@ -268,10 +280,10 @@ fn test_concurrent_channel_operations() -> io::Result<()> {
 #[serial]
 fn test_memory_management() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    let _region = isolated_default_region();
 
     // Calculate required sizes more accurately
-    let header_size = std::mem::size_of::<GlobalHeader>();
+    let header_size = DATA_OFFSET;
     let slot_stride = RingBuffer::slot_stride();
     println!("Slot stride: {} bytes", slot_stride);
     println!("Header size: {} bytes", header_size);
@@ -324,8 +336,14 @@ fn test_memory_management() -> io::Result<()> {
 
     // Remove first channel
     println!("Removing first channel (ID: {})", channel1.id());
-    allocator.remove_channel(channel1.id())?;
-    println!("Successfully removed channel {}", channel1.id());
+    let first_id = channel1.id();
+    assert_eq!(
+        allocator.remove_channel(first_id).unwrap_err().kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    drop(channel1);
+    allocator.remove_channel(first_id)?;
+    println!("Successfully removed channel {}", first_id);
 
     // Now we should be able to create a new channel
     // Note: Since our allocator doesn't reuse memory (bump pointer), this will append.
@@ -344,7 +362,7 @@ fn test_memory_management() -> io::Result<()> {
 #[serial]
 fn test_persistence() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    let _region = isolated_default_region();
 
     // Create and populate shared memory
     {
@@ -369,7 +387,7 @@ fn test_persistence() -> io::Result<()> {
 #[serial]
 fn test_error_conditions() -> io::Result<()> {
     let _guard = TEST_LOCK.lock();
-    cleanup_shared_memory();
+    let _region = isolated_default_region();
 
     // 64MB should be enough for 256 channels of 16 slots
     let allocator = SharedMemoryAllocator::new(64 * 1024 * 1024)?;
@@ -395,18 +413,4 @@ fn test_error_conditions() -> io::Result<()> {
     assert!(allocator.remove_channel(999).is_err());
 
     Ok(())
-}
-
-fn cleanup_shared_memory() {
-    // Clean up any existing shared memory files
-    if let Ok(entries) = fs::read_dir("/dev/shm") {
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("dmxp_") {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-    }
 }

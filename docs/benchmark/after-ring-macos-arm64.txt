@@ -1,0 +1,20 @@
+commit: 14e012f
+os:     Darwin 27.0.0 arm64
+cpu:    Apple M5, 10 cores
+runs:   3 (each cell is: median (min-max))
+note:   After the queue and wakeup fixes. Other agents were working on this machine, so figures are noisy.
+
+case               Mmsg/s                 p50 us                 p99 us                   p99.9 us
+64B/1p1c-threads   9.69 (9.29-12.50)      0.21 (0.21-0.25)       0.58 (0.46-0.58)         20.38 (14.67-28.67)
+64B/4p4c-threads   6.56 (6.39-6.90)       0.54 (0.46-0.58)       2.38 (0.96-2.46)         8.33 (2.75-37.83)
+64B/1p1c-procs     9.86 (9.29-12.74)      0.21 (0.17-0.21)       0.54 (0.25-0.67)         12.79 (5.75-48.33)
+4KB/1p1c-threads   1.75 (1.55-1.91)       0.92 (0.92-0.92)       4.42 (4.29-4.42)         7.17 (6.83-11.75)
+4KB/4p4c-threads   1.39 (1.38-1.41)       1.88 (1.79-2.12)       4.75 (4.58-4.88)         12.75 (9.58-18.50)
+4KB/1p1c-procs     2.37 (2.32-2.44)       0.79 (0.79-1.00)       4.96 (4.46-5.00)         8.96 (7.00-12.00)
+
+uncontended send+receive, 64B, ns: 81.72 (74.11-83.21)
+
+Old (d7bd967, original queue code) and new (14e012f) run alternately, 5 runs each, Mmsg/s median (min-max):
+64B/1p1c-threads  old 5.44 (4.97-5.46)  new 12.49 (12.25-12.59)
+64B/1p1c-procs    old 5.40 (4.63-5.44)  new 12.36 (12.27-12.52)
+64B/4p4c-threads  old 7.01 (6.65-7.07)  new 6.77 (6.71-6.88)

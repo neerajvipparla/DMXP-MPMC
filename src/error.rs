@@ -1,0 +1,121 @@
+//! Error type shared by every layer.
+//!
+//! Public APIs keep returning `std::io::Result`. A `DmxpError` travels inside the
+//! `io::Error`, so callers that need the exact cause use [`DmxpError::from_io`].
+
+use std::fmt;
+use std::io;
+
+/// The specific reason an operation failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DmxpError {
+    /// The message can never fit, however empty the store is.
+    MessageTooLarge { size: usize, max: usize },
+    /// A slot held impossible metadata. The slot was released; keep receiving.
+    CorruptMessage(&'static str),
+    /// A large message's data is gone. The slot was released; keep receiving.
+    PayloadMissing,
+    /// The channel is empty and has had no live producer for the grace period.
+    Disconnected,
+    /// The shared memory was written by an incompatible version.
+    IncompatibleVersion { found: u32, expected: u32 },
+    /// The region's large-message store has another layout version.
+    IncompatibleStore,
+    /// The region's large-message store is missing, damaged or from another generation.
+    StoreUnusable(&'static str),
+    /// `/dev/shm`, the region or the large-message store is full.
+    OutOfSharedMemory,
+    /// A fixed-size shared table (processes, threads, channels) is full.
+    TableFull(&'static str),
+    /// Other live processes are still using this.
+    Busy(&'static str),
+    /// The handle was created before `fork()`; open a new one in the child.
+    UsedAfterFork,
+    /// The region was retired by a reset. Open a new handle.
+    RegionReset,
+    /// The channel exists with a different delivery mode, or the call doesn't suit its mode.
+    DeliveryModeMismatch,
+    /// This delivery was already settled or was handed to another consumer.
+    StaleDelivery,
+}
+
+impl DmxpError {
+    /// The closest standard error kind.
+    pub fn kind(&self) -> io::ErrorKind {
+        use io::ErrorKind as K;
+        match self {
+            Self::MessageTooLarge { .. } | Self::DeliveryModeMismatch => K::InvalidInput,
+            Self::CorruptMessage(_) | Self::PayloadMissing | Self::StoreUnusable(_) => {
+                K::InvalidData
+            }
+            Self::Disconnected | Self::RegionReset => K::BrokenPipe,
+            Self::IncompatibleVersion { .. } | Self::IncompatibleStore => K::Unsupported,
+            Self::OutOfSharedMemory | Self::TableFull(_) => K::OutOfMemory,
+            Self::Busy(_) => K::ResourceBusy,
+            Self::UsedAfterFork | Self::StaleDelivery => K::Other,
+        }
+    }
+
+    /// Recover the specific cause from an `io::Error`, if it has one.
+    pub fn from_io(err: &io::Error) -> Option<&DmxpError> {
+        err.get_ref()?.downcast_ref::<DmxpError>()
+    }
+}
+
+impl fmt::Display for DmxpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MessageTooLarge { size, max } => {
+                write!(f, "message is {size} bytes; the maximum is {max}")
+            }
+            Self::CorruptMessage(why) => write!(f, "corrupt message skipped: {why}"),
+            Self::PayloadMissing => write!(f, "large message data is missing; message skipped"),
+            Self::Disconnected => write!(f, "channel is empty and has no live producer"),
+            Self::IncompatibleVersion { found, expected } => write!(
+                f,
+                "shared memory has layout version {found}, this build needs {expected}; \
+                 stop all processes using it, then reset the region"
+            ),
+            Self::IncompatibleStore => write!(
+                f,
+                "the large-message store has an incompatible layout version; \
+                 stop all processes using it, then reset the region with the newest \
+                 DMXP version that used it"
+            ),
+            Self::StoreUnusable(why) => write!(
+                f,
+                "the large-message store doesn't match its region: {why}; reset the region"
+            ),
+            Self::OutOfSharedMemory => write!(f, "out of shared memory"),
+            Self::TableFull(what) => write!(f, "too many {what}"),
+            Self::Busy(what) => write!(f, "{what} is in use by a live process"),
+            Self::UsedAfterFork => write!(f, "handle was created before fork(); open a new one"),
+            Self::RegionReset => write!(f, "the region was reset; open it again"),
+            Self::DeliveryModeMismatch => write!(f, "wrong delivery mode for this channel"),
+            Self::StaleDelivery => write!(f, "delivery was already settled or reassigned"),
+        }
+    }
+}
+
+impl std::error::Error for DmxpError {}
+
+impl From<DmxpError> for io::Error {
+    fn from(err: DmxpError) -> Self {
+        io::Error::new(err.kind(), err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn survives_a_round_trip_through_io_error() {
+        let err = DmxpError::MessageTooLarge { size: 9, max: 5 };
+        let io_err: io::Error = err.clone().into();
+        assert_eq!(io_err.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(DmxpError::from_io(&io_err), Some(&err));
+        assert_eq!(DmxpError::from_io(&io::Error::from(io::ErrorKind::NotFound)), None);
+    }
+}

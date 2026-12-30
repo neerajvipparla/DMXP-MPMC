@@ -12,4 +12,7 @@ pub mod Debug {
 #[allow(non_snake_case)]
 pub mod Core;
 
+pub mod error;
 pub mod ffi;
+
+pub use error::DmxpError;
