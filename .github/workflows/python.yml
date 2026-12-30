@@ -76,22 +76,37 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/build"
           "$RUNNER_TEMP/build/bin/pip" wheel ./python --no-deps -w "$GITHUB_WORKSPACE/dist"
 
-      # The oldest and a recent Python: one wheel serves both.
-      - uses: actions/setup-python@v6
-        with:
-          python-version: |
-            3.9
-            3.13
+      # The oldest and a recent Python: one wheel serves both. The tests run from outside
+      # the checkout, so that only the installed wheel is used.
+      - name: Test the installed wheel (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          for version in 3.9 3.13; do
+            docker run --rm --shm-size=2g \
+              -v "$GITHUB_WORKSPACE/dist:/dist:ro" -v "$PWD/python/tests:/tests:ro" \
+              "python:$version-slim" sh -euc '
+                pip install --no-index /dist/*.whl
+                python -B -m unittest discover -s /tests -v
+              '
+          done
 
-      # Run from outside the checkout, so that only the installed wheel is used.
-      - name: Test the installed wheel
+      - uses: actions/setup-python@v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: "3.13"
+
+      # GitHub has no Python 3.9 for this platform, but Xcode's is that old.
+      - name: Test the installed wheel (macOS)
+        if: runner.os == 'macOS'
         run: |
           cp -R python/tests "$RUNNER_TEMP/tests"
           cd "$RUNNER_TEMP"
-          for version in 3.9 3.13; do
-            "python$version" -m venv "venv$version"
-            "venv$version/bin/pip" install --no-index "$GITHUB_WORKSPACE"/dist/*.whl
-            "venv$version/bin/python" -m unittest discover -s tests -v
+          for python in /usr/bin/python3 python3.13; do
+            "$python" --version
+            rm -rf venv
+            "$python" -m venv venv
+            venv/bin/pip install --no-index "$GITHUB_WORKSPACE"/dist/*.whl
+            venv/bin/python -m unittest discover -s tests -v
           done
 
       # Release these, not wheels built on someone's machine, which contain its paths.
