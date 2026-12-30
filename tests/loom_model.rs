@@ -7,6 +7,7 @@
 //!   `repair_channel`
 //! - `RingBuffer::wait_for_data` and `signal_consumers`
 //! - `Operation::wait_step` and `Mapping::leaked_waiters`
+//! - `RingBuffer::claim_tail`, `update_view`, `has_message` and `Mapping::finish_growth`
 //! - `Claims::announce_storing`, the store's `reserve` and `seal`, and `Core::region::leftovers`
 //!
 //! The `should_panic` tests break one step each, to show that the model would notice.
@@ -33,6 +34,9 @@ enum Bug {
     OnePass,
     NoStoringFence,
     SearchBeforeNoting,
+    NoGrowthsInTail,
+    NoSeal,
+    NoGrowthCheck,
 }
 
 // ── Claims ───────────────────────────────────────────────────────────────────
@@ -422,4 +426,137 @@ fn searching_before_noting_the_sends_is_caught() {
 #[should_panic(expected = "freed a message that was sent")]
 fn ending_a_send_before_publishing_is_caught() {
     check_leftovers(Bug::IdleBeforePublishing);
+}
+
+// ── Growing ──────────────────────────────────────────────────────────────────
+
+const GROWN: u64 = 1 << 8;
+const GROWING: u64 = 1 << 16;
+const POSITION: u64 = GROWN - 1;
+
+/// While the channel grows, one sender sends two messages. Each must be in the ring where receivers
+/// will look for it. Receivers take everything at once, so there is always room.
+fn check_growing(bug: Bug) {
+    loom::model(move || {
+        struct Shared {
+            tail: AtomicU64,
+            /// Stands for `admin.lock`. Holds where the current ring starts, once it has grown.
+            admin: Mutex<Option<u64>>,
+            old: [AtomicU64; 2],
+            new: [AtomicU64; 2],
+        }
+        let zeros = || [AtomicU64::new(0), AtomicU64::new(0)];
+        let shared = Arc::new(Shared {
+            tail: AtomicU64::new(0),
+            admin: Mutex::new(None),
+            old: zeros(),
+            new: zeros(),
+        });
+        let sender = {
+            let shared = Arc::clone(&shared);
+            thread::spawn(move || {
+                let mut view = None;
+                for _ in 0..2 {
+                    let position = loop {
+                        let tail = shared.tail.load(Relaxed);
+                        if tail & !POSITION != if view.is_some() { GROWN } else { 0 } {
+                            view = *shared.admin.lock().unwrap();
+                            continue;
+                        }
+                        if shared.tail.compare_exchange(tail, tail + 1, AcqRel, Relaxed).is_ok() {
+                            break tail & POSITION;
+                        }
+                    };
+                    let ring = if view.is_some() { &shared.new } else { &shared.old };
+                    ring[position as usize].store(1, Release);
+                }
+            })
+        };
+        {
+            let mut view = shared.admin.lock().unwrap();
+            let tail = match bug {
+                Bug::NoSeal => shared.tail.load(Acquire),
+                _ => shared.tail.fetch_or(GROWING, AcqRel),
+            };
+            *view = Some(tail & POSITION);
+            let grown = if bug == Bug::NoGrowthsInTail { 0 } else { GROWN };
+            shared.tail.store(tail | grown, Release);
+        }
+        sender.join().unwrap();
+        let start = shared.admin.lock().unwrap().unwrap();
+        assert_eq!(shared.tail.load(Relaxed) & POSITION, 2, "a position was given out twice");
+        for position in 0..2 {
+            let ring = if position < start { &shared.old } else { &shared.new };
+            assert_eq!(ring[position as usize].load(Relaxed), 1, "a message is in the wrong ring");
+        }
+    });
+}
+
+#[test]
+fn a_message_is_always_in_the_right_ring() {
+    check_growing(Bug::None);
+}
+
+#[test]
+#[should_panic(expected = "a message is in the wrong ring")]
+fn a_tail_that_does_not_count_growths_is_caught() {
+    check_growing(Bug::NoGrowthsInTail);
+}
+
+#[test]
+#[should_panic(expected = "a position was given out twice")]
+fn growing_without_a_seal_is_caught() {
+    check_growing(Bug::NoSeal);
+}
+
+/// The channel grows and gets a message in the new ring, while a receiver that only knows the old
+/// one goes to sleep. As in `check_wakeup`, a missed wakeup is a deadlock.
+fn check_wakeup_after_growth(bug: Bug) {
+    loom::model(move || {
+        let channel = Arc::new(Channel {
+            published: AtomicU32::new(0), // `growths`; the message itself is in the new ring
+            signal: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+            kernel: Mutex::new(()),
+            sleepers: Condvar::new(),
+        });
+        let message = Arc::new(AtomicU32::new(0));
+        let producer = {
+            let (channel, message) = (Arc::clone(&channel), Arc::clone(&message));
+            thread::spawn(move || {
+                channel.published.store(1, Release);
+                message.store(1, Release);
+                fence(SeqCst);
+                if channel.waiters.load(Relaxed) > 0 {
+                    channel.signal.fetch_add(1, Release);
+                    let _kernel = channel.kernel.lock().unwrap();
+                    channel.sleepers.notify_one();
+                }
+            })
+        };
+        let seen = channel.signal.load(Acquire);
+        channel.waiters.fetch_add(1, AcqRel);
+        fence(SeqCst);
+        // It finds nothing in the old ring, whatever happens.
+        if bug == Bug::NoGrowthCheck || channel.published.load(Acquire) == 0 {
+            let kernel = channel.kernel.lock().unwrap();
+            if channel.signal.load(Acquire) == seen {
+                drop(channel.sleepers.wait(kernel).unwrap());
+            }
+            assert_eq!(message.load(Acquire), 1, "woken for nothing");
+        }
+        channel.waiters.fetch_sub(1, AcqRel);
+        producer.join().unwrap();
+    });
+}
+
+#[test]
+fn no_wakeup_is_missed_when_the_channel_grows() {
+    check_wakeup_after_growth(Bug::None);
+}
+
+#[test]
+#[should_panic(expected = "deadlock")]
+fn sleeping_without_looking_at_growths_is_caught() {
+    check_wakeup_after_growth(Bug::NoGrowthCheck);
 }
