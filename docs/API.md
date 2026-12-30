@@ -65,7 +65,7 @@ receiving), `RegionReset`, `UsedAfterFork` or `TableFull`. Only the blocking cal
 `dmxp_mpmc::DmxpError` variants: `MessageTooLarge { size, max }`, `CorruptMessage`,
 `PayloadMissing`, `Disconnected`, `RegionNotFound`, `ChannelNotFound { channel, region }`, `IncompatibleVersion { found, expected }`,
 `IncompatibleStore`, `StoreUnusable`, `OutOfSharedMemory`, `TableFull`, `Busy`,
-`UsedAfterFork`, `RegionReset`, `DeliveryModeMismatch`, `StaleDelivery`. The enum is
+`GrowthPending { channel }`, `UsedAfterFork`, `RegionReset`, `DeliveryModeMismatch`, `StaleDelivery`. The enum is
 non-exhaustive, so a `match` needs a `_` arm. A full channel is not a variant: check for
 `ErrorKind::WouldBlock`.
 
@@ -87,6 +87,7 @@ It can have gaps, and it is not unique between producers.
 | `Core::alloc::SharedMemoryAllocator::attach(0)` | Access to the channels of the region in `DMXP_REGION` |
 | `allocator.list_channels()` | For each channel: `id`, `capacity`, `head`, `tail` |
 | `allocator.remove_channel(id)` | Removes a channel and its messages. `Busy` if it is open. |
+| `allocator.grow_channel(id, capacity)` | [Grows](GUIDE.md#grow-a-channel) a channel to at least `capacity` slots while it is in use, and returns the capacity it has now. `InvalidInput`, `ChannelNotFound`, `OutOfSharedMemory`, `GrowthPending`. |
 
 ## Python
 
@@ -103,9 +104,10 @@ Module `dmxp`. A failed call raises `dmxp.DMXPError`.
 | `close()`, `closed`, `with` | Close a producer or consumer. Safe to call twice. | |
 | `channel_count()` | Number of channels | `ERROR_NOT_FOUND` if the region does not exist |
 | `list_channels()` | List of channel IDs | The same |
+| `grow_channel(channel, capacity)` | The capacity the channel has now, at least `capacity`. See [Grow a channel](GUIDE.md#grow-a-channel). | `ERROR_INVALID_ARG`, `ERROR_NOT_FOUND`, `ERROR_OUT_OF_MEMORY`, `ERROR_BUSY` |
 | `last_error()` | Text of this thread's last failure in the library | |
 
-A negative number for `channel_id`, `capacity` or `timeout` raises `ValueError`. Other types of
+A negative number for `channel_id`, `channel`, `capacity` or `timeout` raises `ValueError`. Other types of
 `data` raise `TypeError`. A call on a closed handle raises `DMXPError`.
 
 `DMXPError.code` is one of the `ERROR_*` constants, or `None`. The constants have the values of
@@ -125,6 +127,7 @@ size_t dmxp_last_error(char *buf, size_t len);
 int32_t dmxp_last_error_code(void);
 int32_t dmxp_channel_count(void);
 int32_t dmxp_list_channels(uint32_t *out_buf, size_t max_count, size_t *out_count);
+int32_t dmxp_channel_grow(uint32_t channel_id, uint32_t capacity, uint32_t *capacity_out);
 
 ProducerHandle *dmxp_producer_new(uint32_t channel_id, uint32_t capacity);
 int32_t dmxp_producer_send(ProducerHandle *handle, const uint8_t *data, size_t len);
@@ -155,6 +158,7 @@ void dmxp_consumer_free(ConsumerHandle *handle);
 | `consumer_disconnected` | 1, 0, or a negative code |
 | `channel_count` | The count, or a negative code |
 | `list_channels` | `SUCCESS` or a negative code |
+| `channel_grow` | `SUCCESS`, `INVALID_ARG` (capacity), `NOT_FOUND`, `OUT_OF_MEMORY`, `BUSY`, `INCOMPATIBLE_VERSION`, `INTERNAL`. `capacity_out` may be `NULL`, and is written only on success. |
 | `last_error` | Length of the whole text |
 | `last_error_code` | Code of this thread's last failure, `SUCCESS` if there was none |
 
@@ -178,3 +182,4 @@ The table leaves out the prefix: `CHANNEL_FULL` is `DMXP_ERROR_CHANNEL_FULL`, an
 | `DMXP_ERROR_INCOMPATIBLE_VERSION` | -11 |
 | `DMXP_ERROR_OUT_OF_MEMORY` | -12 |
 | `DMXP_ERROR_NOT_FOUND` | -13 |
+| `DMXP_ERROR_BUSY` | -14 |
