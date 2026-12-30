@@ -35,6 +35,7 @@ const DMXP_ERROR_CORRUPT: i32 = -9;
 const DMXP_ERROR_DISCONNECTED: i32 = -10;
 const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
 const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
+const DMXP_ERROR_NOT_FOUND: i32 = -13;
 
 /// Handle to a producer instance (opaque pointer)
 pub struct ProducerHandle {
@@ -111,17 +112,15 @@ impl From<&MessageMeta> for FFIMessageMeta {
 // -----------------------------------------------------------------------------
 
 thread_local! {
-    static LAST_ERROR: RefCell<Cow<'static, str>> = const { RefCell::new(Cow::Borrowed("")) };
-}
-
-fn set_last_error(text: impl Into<Cow<'static, str>>) {
-    // try_with: may run while the thread is exiting.
-    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = text.into());
+    /// Code and text.
+    static LAST_ERROR: RefCell<(i32, Cow<'static, str>)> =
+        const { RefCell::new((DMXP_SUCCESS, Cow::Borrowed(""))) };
 }
 
 /// Record why a call failed and return its code.
 fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
-    set_last_error(text);
+    // try_with: may run while the thread is exiting.
+    let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = (code, text.into()));
     code
 }
 
@@ -149,6 +148,7 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::Disconnected) => DMXP_ERROR_DISCONNECTED,
         Some(E::IncompatibleVersion { .. } | E::IncompatibleStore) => DMXP_ERROR_INCOMPATIBLE_VERSION,
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
+        Some(E::RegionNotFound(_) | E::ChannelNotFound { .. }) => DMXP_ERROR_NOT_FOUND,
         Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
         Some(
             E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery | E::StoreUnusable(_),
@@ -156,6 +156,8 @@ fn error_code(err: &io::Error) -> i32 {
         None => match err.kind() {
             io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
             io::ErrorKind::OutOfMemory => DMXP_ERROR_OUT_OF_MEMORY,
+            // Ours, about an argument. The system's EINVAL has the same kind.
+            io::ErrorKind::InvalidInput if err.raw_os_error().is_none() => DMXP_ERROR_INVALID_ARG,
             _ => DMXP_ERROR_INTERNAL,
         },
     }
@@ -170,7 +172,7 @@ fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
             .copied()
             .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("unknown cause");
-        set_last_error(format!("internal panic: {text}"));
+        fail(DMXP_ERROR_INTERNAL, format!("internal panic: {text}"));
         on_panic
     })
 }
@@ -187,7 +189,7 @@ pub unsafe extern "C" fn dmxp_last_error(buf: *mut c_char, len: usize) -> usize 
     guard(0, || {
         LAST_ERROR
             .try_with(|last| {
-                let text = last.borrow();
+                let (_, text) = &*last.borrow();
                 if !buf.is_null() && len > 0 {
                     let mut n = text.len().min(len - 1);
                     while !text.is_char_boundary(n) {
@@ -205,6 +207,13 @@ pub unsafe extern "C" fn dmxp_last_error(buf: *mut c_char, len: usize) -> usize 
     })
 }
 
+/// The code of this thread's last failure, for functions that return a null pointer.
+/// `DMXP_SUCCESS` if nothing has failed on this thread. Unchanged by success.
+#[no_mangle]
+pub extern "C" fn dmxp_last_error_code() -> i32 {
+    LAST_ERROR.try_with(|last| last.borrow().0).unwrap_or(DMXP_SUCCESS)
+}
+
 // -----------------------------------------------------------------------------
 // Allocator / Utils
 // -----------------------------------------------------------------------------
@@ -215,11 +224,7 @@ pub extern "C" fn dmxp_channel_count() -> i32 {
     guard(DMXP_ERROR_INTERNAL, || {
         match SharedMemoryAllocator::attach(0) {
             Ok(allocator) => allocator.channel_count() as i32,
-            // -1 predates the error codes; keep it unless the cause is specific.
-            Err(e) => {
-                let code = fail_io(&e);
-                DmxpError::from_io(&e).map_or(-1, |_| code)
-            }
+            Err(e) => fail_io(&e),
         }
     })
 }
@@ -303,7 +308,7 @@ pub extern "C" fn dmxp_producer_new(channel_id: u32, capacity: u32) -> *mut Prod
         {
             Ok(inner) => Box::into_raw(Box::new(ProducerHandle { inner })),
             Err(e) => {
-                set_last_error(format!("failed to build producer: {e}"));
+                fail(error_code(&e), format!("failed to build producer: {e}"));
                 ptr::null_mut()
             }
         }
@@ -494,7 +499,7 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
                 pending_len: AtomicUsize::new(0),
             })),
             Err(e) => {
-                set_last_error(format!("failed to build consumer: {e}"));
+                fail(error_code(&e), format!("failed to build consumer: {e}"));
                 ptr::null_mut()
             }
         }
@@ -655,7 +660,7 @@ pub unsafe extern "C" fn dmxp_consumer_free(handle: *mut ConsumerHandle) {
             let handle = unsafe { Box::from_raw(handle) };
             let lost = handle.pending_len.load(Ordering::Acquire);
             if lost > 0 {
-                set_last_error(format!("discarded {lost} undelivered message(s)"));
+                fail(DMXP_ERROR_INTERNAL, format!("discarded {lost} undelivered message(s)"));
             }
         }
     })
@@ -669,7 +674,8 @@ mod tests {
     fn a_panic_becomes_an_error_instead_of_unwinding() {
         let code = guard(DMXP_ERROR_INTERNAL, || -> i32 { panic!("boom {}", 7) });
         assert_eq!(code, DMXP_ERROR_INTERNAL);
-        LAST_ERROR.with(|e| assert_eq!(*e.borrow(), "internal panic: boom 7"));
+        LAST_ERROR.with(|e| assert_eq!(e.borrow().1, "internal panic: boom 7"));
+        assert_eq!(dmxp_last_error_code(), code);
     }
 
     #[test]
@@ -691,7 +697,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 12);
+        assert_eq!(checked, 13);
     }
 
     #[test]
@@ -702,6 +708,8 @@ mod tests {
             (E::CorruptMessage("x"), -9),
             (E::PayloadMissing, -9),
             (E::Disconnected, -10),
+            (E::RegionNotFound("r".into()), -13),
+            (E::ChannelNotFound { channel: 1, region: "r".into() }, -13),
             (
                 E::IncompatibleVersion {
                     found: 1,

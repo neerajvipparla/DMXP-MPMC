@@ -18,6 +18,10 @@ pub enum DmxpError {
     PayloadMissing,
     /// The channel is empty and has had no live producer for the grace period.
     Disconnected,
+    /// No region has this name. A producer creates it.
+    RegionNotFound(String),
+    /// The region exists, but has no such channel. A producer creates it.
+    ChannelNotFound { channel: u32, region: String },
     /// The shared memory was written by an incompatible version.
     IncompatibleVersion { found: u32, expected: u32 },
     /// The region's large-message store has another layout version.
@@ -50,6 +54,7 @@ impl DmxpError {
                 K::InvalidData
             }
             Self::Disconnected | Self::RegionReset => K::BrokenPipe,
+            Self::RegionNotFound(_) | Self::ChannelNotFound { .. } => K::NotFound,
             Self::IncompatibleVersion { .. } | Self::IncompatibleStore => K::Unsupported,
             Self::OutOfSharedMemory | Self::TableFull(_) => K::OutOfMemory,
             Self::Busy(_) => K::ResourceBusy,
@@ -72,6 +77,15 @@ impl fmt::Display for DmxpError {
             Self::CorruptMessage(why) => write!(f, "corrupt message skipped: {why}"),
             Self::PayloadMissing => write!(f, "large message data is missing; message skipped"),
             Self::Disconnected => write!(f, "channel is empty and has no live producer"),
+            Self::RegionNotFound(region) => write!(
+                f,
+                "region {region:?} doesn't exist yet; start a producer first, or check DMXP_REGION"
+            ),
+            Self::ChannelNotFound { channel, region } => write!(
+                f,
+                "region {region:?} has no channel {channel} yet; start its producer first, \
+                 or check the channel number"
+            ),
             Self::IncompatibleVersion { found, expected } => write!(
                 f,
                 "shared memory has layout version {found}, this build needs {expected}; \

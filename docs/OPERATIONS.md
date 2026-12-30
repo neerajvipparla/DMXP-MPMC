@@ -97,6 +97,7 @@ In Rust, calls return `std::io::Error`; `DmxpError::from_io` gives the exact cau
 | `shared memory has layout version ...` | -11 | Stop all programs on the region, reset it, start one version. |
 | `the large-message store has an incompatible layout version; ...` | -11 | Stop all programs, then reset with the newest version that used the region. |
 | `the large-message store doesn't match its region: ...` | -6 | Reset the region. |
+| `region ... doesn't exist yet` / `has no channel N yet` | -13 | Start a producer first, or check `DMXP_REGION` and the channel number. |
 | `out of shared memory` | -12 | Consume large messages, or give `/dev/shm` more room. |
 | `too many channels` / `processes ...` / `threads ...` | -12 | Limits are 256 channels, 128 processes, 1024 threads. Use fewer. |
 | `region is in use by a live process` | -6 | Stop that process before resetting, or force. |

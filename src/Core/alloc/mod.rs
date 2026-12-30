@@ -69,7 +69,7 @@ impl SharedMemoryAllocator {
         let mut guard = self.region.lock_admin()?;
         let channel_id = self.region.create_channel(&mut guard, capacity, requested_id)?;
         self.partition(&mut guard, channel_id, Role::Consumer)?
-            .ok_or_else(|| channel_not_found(channel_id))
+            .ok_or_else(|| self.region.channel_not_found(channel_id))
     }
 
     /// Open a channel for sending or receiving. With `create_capacity`, creates it if missing.
@@ -85,7 +85,7 @@ impl SharedMemoryAllocator {
             self.region.create_channel(&mut guard, capacity, Some(channel_id))?;
         }
         self.partition(&mut guard, channel_id, role)?
-            .ok_or_else(|| channel_not_found(channel_id))
+            .ok_or_else(|| self.region.channel_not_found(channel_id))
     }
 
     fn partition(
@@ -148,13 +148,6 @@ impl SharedMemoryAllocator {
     pub fn channel_count(&self) -> u32 {
         self.region.channel_count() as u32
     }
-}
-
-fn channel_not_found(channel_id: u32) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::NotFound,
-        format!("Channel {channel_id} not found"),
-    )
 }
 
 impl ChannelPartition {

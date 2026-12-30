@@ -122,6 +122,8 @@ fn attaching_never_creates() {
     let region = TestRegion::new("attach");
     let err = Region::attach(&region.0).err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    let missing = DmxpError::RegionNotFound(region.0.clone());
+    assert_eq!(DmxpError::from_io(&err), Some(&missing));
     let err = builder(&region).build_consumer().err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
     let err = attach_shared_memory(&region.names().shm_name(), 0).unwrap_err();

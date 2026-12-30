@@ -24,6 +24,7 @@ ERROR_CORRUPT = -9
 ERROR_DISCONNECTED = -10
 ERROR_INCOMPATIBLE_VERSION = -11
 ERROR_OUT_OF_MEMORY = -12
+ERROR_NOT_FOUND = -13
 
 
 class DMXPError(Exception):
@@ -84,6 +85,7 @@ def library() -> c.CDLL:
     code = c.c_int32
     for name, restype, argtypes in [
         ("dmxp_last_error", size, [c.c_char_p, size]),
+        ("dmxp_last_error_code", code, []),
         ("dmxp_channel_count", code, []),
         ("dmxp_list_channels", code, [c.POINTER(c.c_uint32), size, psize]),
         ("dmxp_producer_new", handle, [c.c_uint32, c.c_uint32]),

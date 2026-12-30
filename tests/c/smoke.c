@@ -28,6 +28,7 @@ int main(void) {
 
     CHECK(dmxp_consumer_new(channel + 1) == NULL);
     CHECK(dmxp_last_error(NULL, 0) > 0);
+    CHECK(dmxp_last_error_code() == DMXP_ERROR_NOT_FOUND);
 
     ProducerHandle *p = dmxp_producer_new(channel, 16);
     CHECK(p != NULL);

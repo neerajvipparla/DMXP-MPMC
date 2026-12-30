@@ -155,6 +155,27 @@ class Errors(Case):
         with self.assertRaisesRegex(DMXPError, "failed to build producer: .+"):
             Producer(5, capacity=3)
 
+    def test_opening_has_a_code(self):
+        with self.assertRaisesRegex(DMXPError, "no channel 200") as raised:
+            Consumer(200)
+        self.assertEqual(raised.exception.code, dmxp.ERROR_NOT_FOUND)
+        with self.assertRaises(DMXPError) as raised:
+            Producer(5, capacity=3)
+        self.assertEqual(raised.exception.code, dmxp.ERROR_INVALID_ARG)
+
+    def test_a_missing_region_is_named(self):
+        # A new process, because the region is chosen when the first handle opens.
+        code = ("import dmxp\n"
+                "for call in (lambda: dmxp.Consumer(1), dmxp.channel_count, dmxp.list_channels):\n"
+                "    try: call()\n"
+                "    except dmxp.DMXPError as e: print(e.code, e)\n")
+        env = {**os.environ, "DMXP_REGION": "dmxp-tests-missing"}
+        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True,
+                             text=True, timeout=20).stdout.splitlines()
+        self.assertEqual(len(out), 3, out)
+        for line in out:
+            self.assertRegex(line, r"^-13 .*dmxp-tests-missing.*producer")
+
     def test_arguments(self):
         for bad in (-1, 2**32 + 1):
             with self.assertRaises(ValueError):
