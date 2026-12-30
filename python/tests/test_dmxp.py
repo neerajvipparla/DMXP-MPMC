@@ -6,13 +6,19 @@ Prefix PYTHONPATH=python/src to test the checkout instead.
 """
 
 import faulthandler
+import hashlib
 import os
+import pwd
+import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
 import unittest
+from pathlib import Path
+
+import _posixshmem
 
 os.environ.setdefault("DMXP_REGION", "dmxp-tests")
 
@@ -289,6 +295,86 @@ class Threads(Case):
             thread.join(5)
         self.assertEqual(errors, [])
         self.assertEqual((len(got), len(set(got))), (4 * count, 4 * count))
+
+
+def remove_region(name):
+    """Delete a region that nothing has open. There is no call for this in Python."""
+    digest = hashlib.sha256(name.encode()).hexdigest()[:10]
+    mac = sys.platform == "darwin"
+    for shm in (f"/{'dmxp_' if mac else ''}dmxp_r_{digest}", f"/dmxp{digest}_ctrl"):
+        try:
+            _posixshmem.shm_unlink(shm)
+        except FileNotFoundError:
+            pass
+    if mac:
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        locks = home / "Library/Application Support/dmxp" / f"dmxp_r_{digest}"
+    else:
+        locks = Path(f"/dev/shm/dmxp_r_{digest}.locks")
+    shutil.rmtree(locks, ignore_errors=True)
+
+
+class Growing(unittest.TestCase):
+    def setUp(self):
+        faulthandler.dump_traceback_later(LIMIT, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        # A channel never shrinks, so each test needs a region that is new.
+        name = f"dmxp-grow-{os.getpid()}"
+        old = os.environ["DMXP_REGION"]
+        remove_region(name)
+        os.environ["DMXP_REGION"] = name
+        self.addCleanup(os.environ.__setitem__, "DMXP_REGION", old)
+        self.addCleanup(remove_region, name)
+        self.producer = Producer(1, capacity=4)
+        self.consumer = Consumer(1)
+        self.addCleanup(self.producer.close)
+        self.addCleanup(self.consumer.close)
+
+    def assert_refused(self, code, channel, capacity):
+        with self.assertRaises(DMXPError) as raised:
+            dmxp.grow_channel(channel, capacity)
+        self.assertEqual(raised.exception.code, code)
+
+    def send(self, numbers):
+        for number in numbers:
+            self.producer.send(bytes([number]))
+
+    def assert_receives(self, numbers):
+        for number in numbers:
+            self.assertEqual(self.consumer.receive(1)[0], bytes([number]))
+
+    def test_unread_messages_stay_and_more_fit(self):
+        self.send(range(4))
+        with self.assertRaises(DMXPError):
+            self.producer.send(b"full")
+        self.assertEqual(dmxp.grow_channel(1, 16), 16)
+        self.send(range(4, 16))
+        self.assert_receives(range(16))
+        self.assertIsNone(self.consumer.receive(0))
+
+    def test_large_enough_already(self):
+        self.assertEqual(dmxp.grow_channel(1, 4), 4)
+        self.assertEqual(dmxp.grow_channel(1, 2), 4)
+        self.send(range(4))
+        with self.assertRaises(DMXPError):
+            self.producer.send(b"full")
+
+    def test_refused(self):
+        for capacity in (0, 1, 3):
+            self.assert_refused(dmxp.ERROR_INVALID_ARG, 1, capacity)
+        self.assert_refused(dmxp.ERROR_NOT_FOUND, 2, 8)
+        self.assertNotIn(2, dmxp.list_channels())
+        self.assert_refused(dmxp.ERROR_OUT_OF_MEMORY, 1, 2**30)
+        for channel, capacity in ((-1, 8), (1, 2**32)):
+            with self.assertRaises(ValueError):
+                dmxp.grow_channel(channel, capacity)
+
+    def test_old_messages_are_received_before_the_next_growth(self):
+        self.send(range(3))
+        self.assertEqual(dmxp.grow_channel(1, 8), 8)
+        self.assert_refused(dmxp.ERROR_BUSY, 1, 16)
+        self.assert_receives(range(3))
+        self.assertEqual(dmxp.grow_channel(1, 16), 16)
 
 
 CHILD = """

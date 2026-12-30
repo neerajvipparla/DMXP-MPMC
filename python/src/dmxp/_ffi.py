@@ -25,6 +25,7 @@ ERROR_DISCONNECTED = -10
 ERROR_INCOMPATIBLE_VERSION = -11
 ERROR_OUT_OF_MEMORY = -12
 ERROR_NOT_FOUND = -13
+ERROR_BUSY = -14
 
 
 class DMXPError(Exception):
@@ -88,6 +89,7 @@ def library() -> c.CDLL:
         ("dmxp_last_error_code", code, []),
         ("dmxp_channel_count", code, []),
         ("dmxp_list_channels", code, [c.POINTER(c.c_uint32), size, psize]),
+        ("dmxp_channel_grow", code, [c.c_uint32, c.c_uint32, c.POINTER(c.c_uint32)]),
         ("dmxp_producer_new", handle, [c.c_uint32, c.c_uint32]),
         ("dmxp_producer_send", code, [handle, c.c_char_p, size]),
         ("dmxp_producer_send_batch", code, [handle, c.POINTER(c.c_char_p), psize, size]),
