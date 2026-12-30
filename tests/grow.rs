@@ -1047,6 +1047,8 @@ fn senders_and_receivers_that_die_in_the_new_ring_block_nobody() {
         assert_eq!(victim.killed_by(), Some(libc::SIGKILL), "{step}");
         setup.producer.send([8; 10]).unwrap();
         assert_eq!(setup.receive_byte(), (8, 10), "{step}");
+        // A dead receiver is in nobody's way, so nothing made anyone look for it yet.
+        setup.mine.recover().unwrap();
         let expected = ChannelCounters {
             lost_messages: receives as u64,
             recovered_slots: 1,
