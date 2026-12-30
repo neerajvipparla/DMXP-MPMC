@@ -8,7 +8,7 @@
 ///   0 — small messages (100 bytes), high rate
 ///   1 — medium messages (5 MB), medium rate → triggers SFU overflow
 ///   2 — large messages (20 MB), slower rate → heavy SFU usage
-///   3 — huge messages (50 MB), low rate → maximum SFU stress
+///   3 — huge messages (30 MB), low rate → maximum SFU stress
 use dmxp_mpmc::MPMC::ChannelBuilder;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -21,7 +21,16 @@ const SHM_SIZE: usize = 256 * 1024 * 1024; // 256MB for large messages
 const SMALL_SIZE: usize = 100;
 const MEDIUM_SIZE: usize = 5 * 1024 * 1024;   // 5 MB
 const LARGE_SIZE: usize = 20 * 1024 * 1024;   // 20 MB
-const HUGE_SIZE: usize = 50 * 1024 * 1024;    // 50 MB
+const HUGE_SIZE: usize = 30 * 1024 * 1024;    // 30 MB; the maximum is just under 32 MB
+
+/// Whether it was sent. A full channel is normal here; anything else is worth knowing.
+fn sent<T>(channel: u32, result: std::io::Result<T>) -> bool {
+    match &result {
+        Err(e) if e.kind() != std::io::ErrorKind::WouldBlock => eprintln!("[Ch{channel}] {e}"),
+        _ => {}
+    }
+    result.is_ok()
+}
 
 fn format_bytes(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
@@ -117,7 +126,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let msg = vec![0x01u8; SMALL_SIZE];
         while !s0.load(Ordering::Relaxed) {
-            if p0.send(&msg).is_ok() {
+            if sent(0, p0.send(&msg)) {
                 counter0.fetch_add(1, Ordering::Relaxed);
             }
             thread::sleep(Duration::from_millis(10));
@@ -131,7 +140,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s1.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if p1.send(&msg).is_ok() {
+            if sent(1, p1.send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter1.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch1] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -148,7 +157,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s2.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if p2.send(&msg).is_ok() {
+            if sent(2, p2.send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter2.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch2] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -165,7 +174,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s3.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if p3.send(&msg).is_ok() {
+            if sent(3, p3.send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter3.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch3] Sent message #{} ({}) in {:?} | Runtime: {:?}",
