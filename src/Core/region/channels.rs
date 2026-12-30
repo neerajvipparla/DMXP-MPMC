@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use super::failpoint::failpoint;
 use super::locks::{AdminGuard, Liveness};
-use super::mapping::{band_size, capacity_is_valid, Geometry, Mapping};
+use super::mapping::{capacity_is_valid, Geometry, Mapping};
 use super::process::Role;
 use super::recovery;
 use super::registry::lock;
 use super::{Region, RegionCore};
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::*;
+use crate::MPMC::Buffer::view::{Band, View};
 use crate::MPMC::Buffer::{RingBuffer, Slot};
 
 /// How many handles this process has open, per channel and role. The shared bitmap has one
@@ -31,7 +32,8 @@ impl Default for HandleCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelInfo {
     pub id: u32,
-    /// In slots.
+    /// In slots. After a growth, there can be more unread messages than this for a while: those
+    /// from before it are still in the old, smaller ring.
     pub capacity: usize,
     /// Positions of the next message to receive and to send, counted since the channel was
     /// created. They are read one after the other while others send and receive.
@@ -84,6 +86,13 @@ impl Drop for ChannelHandle {
 
 fn invalid(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.into())
+}
+
+/// Make every slot of a ring free, for positions from `start` on.
+pub(super) fn number_slots(band: &Band, start: u64) {
+    for position in start..start + band.capacity as u64 {
+        band.sequence(position).store(position, Ordering::Relaxed);
+    }
 }
 
 impl Mapping {
@@ -150,19 +159,33 @@ impl Mapping {
         Ok(used)
     }
 
+    /// Unused memory for a ring, and its offset. It stays unused until a channel refers to it.
+    pub(super) fn free_band(&self, guard: &AdminGuard, capacity: usize) -> io::Result<(u64, Band)> {
+        let offset = self.used(guard)? as u64;
+        let (band, _) = self.band(offset, capacity as u64).ok_or(DmxpError::OutOfSharedMemory)?;
+        Ok((offset, band))
+    }
+
+    /// The ring may have belonged to a removed channel, so clear the old message headers and the
+    /// two delivery words. The payloads don't matter. Nobody else may be using it.
+    pub(super) fn clear_band(&self, band: Band) {
+        for index in 0..band.capacity {
+            // SAFETY: inside the band, which `Mapping::band` checked.
+            unsafe {
+                let slot = band.slots.add(index).cast::<u8>();
+                slot.write_bytes(0, std::mem::offset_of!(Slot, payload));
+                slot.add(SLOT_OWNER_OFFSET).write_bytes(0, size_of::<Slot>() - SLOT_OWNER_OFFSET);
+            }
+        }
+    }
+
     fn create_channel(&self, guard: &AdminGuard, channel: usize, capacity: usize) -> io::Result<()> {
         if !capacity_is_valid(capacity) {
             return Err(invalid(format!(
                 "channel capacity must be a power of two and at least 2, not {capacity}"
             )));
         }
-        let offset = self.used(guard)?;
-        let fits = band_size(capacity)
-            .and_then(|size| offset.checked_add(size))
-            .is_some_and(|end| end <= self.size());
-        if !fits {
-            return Err(DmxpError::OutOfSharedMemory.into());
-        }
+        let (offset, band) = self.free_band(guard, capacity)?;
 
         let entry = self.channel_ptr(channel);
         let ext = self.channel_ext(channel);
@@ -181,17 +204,9 @@ impl Mapping {
             (*entry).tail.store(0, Ordering::Relaxed);
             (*entry).head.store(0, Ordering::Relaxed);
 
-            let band = self.shm().as_ptr().add(offset);
-            for index in 0..capacity {
-                let slot = band.add(index * size_of::<Slot>());
-                // The band may have belonged to a removed channel, so clear the old message
-                // header and the two delivery words. The payload doesn't matter.
-                slot.write_bytes(0, std::mem::offset_of!(Slot, payload));
-                slot.add(SLOT_OWNER_OFFSET)
-                    .write_bytes(0, size_of::<Slot>() - SLOT_OWNER_OFFSET);
-                (*(slot as *const Slot)).sequence.store(index as u64, Ordering::Relaxed);
-            }
         }
+        self.clear_band(band);
+        number_slots(&band, 0);
         let defaults = ChannelExt::default();
         for (field, default) in [
             (&ext.delivery_mode, defaults.delivery_mode),
@@ -207,6 +222,10 @@ impl Mapping {
             &ext.recovered_slots,
             &ext.corrupt_messages,
             &ext.dead_lettered,
+            &ext.growths,
+            &ext.band_start,
+            &ext.old_band_offset,
+            &ext.old_capacity,
         ] {
             field.store(0, Ordering::Relaxed);
         }
@@ -222,7 +241,7 @@ impl Mapping {
 }
 
 impl RegionCore {
-    fn check_guard(&self, guard: &AdminGuard) -> io::Result<()> {
+    pub(super) fn check_guard(&self, guard: &AdminGuard) -> io::Result<()> {
         self.check_usable()?;
         let Some((fork, id)) = guard.region else {
             return Err(invalid("unbound admin guard"));
@@ -263,18 +282,30 @@ impl RegionCore {
         Ok(channel as u32)
     }
 
+    pub(crate) fn channel_not_found(&self, channel: u32) -> io::Error {
+        let region = self.name.as_str().to_owned();
+        DmxpError::ChannelNotFound { channel, region }.into()
+    }
+
+    /// Where the slots of a channel are now, which only changes when it grows.
+    pub(crate) fn view_of(&self, channel: u32) -> io::Result<View> {
+        let guard = self.lock_admin()?;
+        let geometry = self.map.geometry(&guard, channel as usize)?;
+        Ok(geometry.ok_or_else(|| self.channel_not_found(channel))?.view)
+    }
+
     /// Every channel, in order of ID, without opening any. Leaves out channels whose
     /// metadata is corrupt.
     pub fn list_channels(&self) -> io::Result<Vec<ChannelInfo>> {
         let guard = self.lock_admin()?;
         let channels = (0..MAX_CHANNELS).filter_map(|channel| {
-            let Geometry { entry, capacity, .. } = self.map.geometry(&guard, channel).ok()??;
+            let Geometry { entry, view, .. } = self.map.geometry(&guard, channel).ok()??;
             // SAFETY: geometry checked the entry, and the table stays mapped.
             let entry = unsafe { &*entry };
             // Head first: it never passes the tail, so head <= tail in what we return.
             let head = entry.head.load(Ordering::Acquire);
-            let tail = entry.tail.load(Ordering::Acquire);
-            Some(ChannelInfo { id: channel as u32, capacity, head, tail })
+            let tail = tail_position(entry.tail.load(Ordering::Acquire));
+            Some(ChannelInfo { id: channel as u32, capacity: view.current.capacity, head, tail })
         });
         Ok(channels.collect())
     }
@@ -286,7 +317,7 @@ impl RegionCore {
     pub fn remove_channel(&self, guard: &mut AdminGuard, channel: u32) -> io::Result<()> {
         self.check_guard(guard)?;
         let index = channel as usize;
-        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(guard, index)? else {
+        let Some(Geometry { entry, view, .. }) = self.map.geometry(guard, index)? else {
             return Err(invalid(format!("channel {channel} doesn't exist")));
         };
         for process in 0..MAX_PROCESSES {
@@ -307,19 +338,17 @@ impl RegionCore {
         // admin.lock prevents opening the channel or reusing its slots.
         let entry = unsafe { &*entry };
         let head = entry.head.load(Ordering::Acquire);
-        let unread = entry.tail.load(Ordering::Acquire).wrapping_sub(head);
-        if unread > capacity as u64 {
+        let tail = tail_position(entry.tail.load(Ordering::Acquire));
+        if !view.can_hold(head, tail) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid channel cursors"));
         }
 
         // Retire before acknowledging anything. A retry after an interrupted
         // removal must never acknowledge the same chunk entries twice.
         entry.ext.state.store(channel_state::FREE, Ordering::Release);
-        for i in 0..unread {
-            let position = head.wrapping_add(i);
-            let slot_index = position as usize & (capacity - 1);
-            // SAFETY: the masked index lies in the still exclusively held band.
-            let slot = unsafe { &*band.cast::<Slot>().add(slot_index) };
+        for position in head..tail {
+            // SAFETY: the slot lies in one of the still exclusively held rings.
+            let slot = unsafe { &*view.slot(position) };
             // Skip unpublished reservations, including holes before later messages.
             if slot.sequence.load(Ordering::Acquire) != position.wrapping_add(1)
                 || slot.meta.overflow != 1
@@ -353,22 +382,17 @@ impl Region {
         role: Role,
     ) -> io::Result<Option<RingBuffer>> {
         self.check_guard(guard)?;
-        let Some(Geometry { entry, band, capacity, .. }) = self.map.geometry(guard, channel as usize)?
+        let Some(Geometry { entry, view, .. }) = self.map.geometry(guard, channel as usize)?
         else {
             return Ok(None);
         };
         let handle = self.open_channel(guard, channel, role)?;
-        // SAFETY: geometry checked the entire band under admin.lock. The handle keeps
-        // the region mapped and prevents reuse of the band after we release that lock.
+        // SAFETY: geometry checked both rings under admin.lock. The handle keeps the region
+        // mapped and prevents reuse of the rings after we release that lock.
         let ring = unsafe {
-            RingBuffer::from_parts(entry, band, capacity, Arc::clone(self.store()), Some(Arc::new(handle)))
+            RingBuffer::from_parts(entry, view, Arc::clone(self.store()), Some(Arc::new(handle)))
         };
         Ok(Some(ring))
-    }
-
-    pub(crate) fn channel_not_found(&self, channel: u32) -> io::Error {
-        let region = self.name.as_str().to_owned();
-        DmxpError::ChannelNotFound { channel, region }.into()
     }
 
     /// Mark an existing channel as open by this process.

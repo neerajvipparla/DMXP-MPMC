@@ -12,6 +12,8 @@
 //!
 //! The rules for telling an abandoned slot from a busy one are in [`super::claims`].
 //!
+//! The log is also used for growing a channel, see [`super::growth`].
+//!
 //! The recovering process can be killed too. Every repair is therefore first written to the
 //! region's `RecoveryLog`, including the resulting counter values. Whoever takes `admin.lock`
 //! next finishes a logged repair before doing anything else, and doing it twice is the same as
@@ -22,11 +24,11 @@ use std::sync::atomic::{fence, Ordering};
 use super::claims::{CellState, Claim, ClaimKind};
 use super::failpoint::failpoint;
 use super::locks::{AdminGuard, LockDir, Liveness};
-use super::mapping::{Geometry, Mapping};
+use super::mapping::Mapping;
 use super::process::OwnerId;
 use crate::Core::futex::futex_wake;
-use crate::MPMC::Buffer::layout::{ChannelEntry, MAX_CHANNELS, MAX_CLAIM_CELLS};
-use crate::MPMC::Buffer::Slot;
+use crate::MPMC::Buffer::layout::{tail_position, ChannelEntry, MAX_CHANNELS, MAX_CLAIM_CELLS};
+use crate::MPMC::Buffer::view::View;
 use crate::MPMC::Structs::Buffer_Structs::{MessageMeta, ABANDONED};
 
 /// Values of `RecoveryLog::action`.
@@ -35,6 +37,7 @@ mod action {
     pub const SKIP_SLOT: u32 = 1;
     pub const RELEASE_SLOT: u32 = 2;
     pub const FORGET_HELD: u32 = 3;
+    pub const GROW: u32 = 4;
 }
 
 /// Remembers which owners are alive, because asking means opening a file. An owner that dies
@@ -109,25 +112,25 @@ pub(super) fn repair_channel(
     };
     // SAFETY: `geometry` checked the entry, and it stays mapped as long as `map`.
     let entry = unsafe { &*geometry.entry };
-    let capacity = geometry.capacity as u64;
 
     // Step 1 of the checking rules: find claims. Acquire makes the announcement of every claim
     // below these cursors visible to step 2. `head` first, so that it can't pass `tail`.
     let head = entry.head.load(Ordering::Acquire);
-    let tail = entry.tail.load(Ordering::Acquire);
-    if tail.wrapping_sub(head) > capacity {
+    let tail = tail_position(entry.tail.load(Ordering::Acquire));
+    let view = geometry.view;
+    if !view.can_hold(head, tail) {
         return 0; // Damaged. Don't guess.
     }
-    // Nothing older can be unfinished: its slot was needed for the claims below `tail`.
-    let mut abandoned: Vec<(ClaimKind, u64)> = (1..=capacity)
-        .rev()
-        .map(|back| tail.wrapping_sub(back))
+    // Nothing older can be unfinished: its slot was needed for the claims below `tail`, or the
+    // channel couldn't have grown.
+    let mut abandoned: Vec<(ClaimKind, u64)> = view
+        .old_positions()
+        .chain(view.current_positions(tail))
         .filter_map(|position| {
-            let sequence = slot(&geometry, position).sequence.load(Ordering::Acquire);
-            let taken = head.wrapping_sub(position).wrapping_sub(1) < capacity;
+            let sequence = view.band(position).sequence(position).load(Ordering::Acquire);
             if sequence == position {
                 Some((ClaimKind::Producing, position))
-            } else if sequence == position.wrapping_add(1) && taken {
+            } else if sequence == position + 1 && position < head {
                 Some((ClaimKind::Consuming, position))
             } else {
                 None
@@ -156,12 +159,13 @@ pub(super) fn repair_channel(
 
     // Step 3: if the sequence moved, the owner finished before we read its cell.
     abandoned.retain(|&(kind, position)| {
-        let sequence = slot(&geometry, position).sequence.load(Ordering::Acquire);
+        let sequence = view.band(position).sequence(position).load(Ordering::Acquire);
         sequence == unfinished_sequence(kind, position)
     });
     for &(kind, position) in &abandoned {
         // The consumer may have died on a slot without a message.
-        let lost = kind == ClaimKind::Consuming && !slot(&geometry, position).meta.is_abandoned();
+        // SAFETY: inside the checked ring, and nobody else can be using the slot.
+        let lost = kind == ClaimKind::Consuming && !unsafe { &(*view.slot(position)).meta }.is_abandoned();
         let action = match kind {
             ClaimKind::Consuming => action::RELEASE_SLOT,
             _ => action::SKIP_SLOT,
@@ -176,13 +180,6 @@ pub(super) fn repair_channel(
 
 fn unfinished_sequence(kind: ClaimKind, position: u64) -> u64 {
     position.wrapping_add((kind == ClaimKind::Consuming) as u64)
-}
-
-fn slot(geometry: &Geometry, position: u64) -> &Slot {
-    let index = position as usize & (geometry.capacity - 1);
-    // SAFETY: the masked index is inside the band that `geometry` checked. Its non-atomic
-    // fields are only read or written here once nobody else can be using the slot.
-    unsafe { &*geometry.band.cast::<Slot>().add(index) }
 }
 
 /// Messages that the dead process had received but its application never got.
@@ -229,6 +226,18 @@ fn repair(map: &Mapping, guard: &AdminGuard, repair: Repair) {
     finish_repair(map, guard);
 }
 
+/// Log that `channel` gets the ring at `offset`, then do it.
+pub(super) fn grow(map: &Mapping, guard: &AdminGuard, channel: u32, offset: u64, capacity: usize) {
+    let log = map.recovery_log();
+    log.channel.store(channel, Ordering::Relaxed);
+    log.target.store(offset, Ordering::Relaxed);
+    log.owner.store(capacity as u64, Ordering::Relaxed);
+    // Release: as in `repair`.
+    log.action.store(action::GROW, Ordering::Release);
+    failpoint!("grow.logged");
+    finish_repair(map, guard);
+}
+
 /// Do the logged repair, if there is one. Safe to repeat from any point.
 pub(super) fn finish_repair(map: &Mapping, guard: &AdminGuard) {
     let log = map.recovery_log();
@@ -238,14 +247,22 @@ pub(super) fn finish_repair(map: &Mapping, guard: &AdminGuard) {
     }
     let channel = log.channel.load(Ordering::Relaxed);
     let target = log.target.load(Ordering::Relaxed);
+    if action == action::GROW {
+        // Not below, because `geometry` doesn't accept a channel that is halfway.
+        map.finish_growth(guard, channel, target, log.owner.load(Ordering::Relaxed));
+        log.action.store(action::NONE, Ordering::Release);
+        failpoint!("grow.finished");
+        return;
+    }
     // Channels only change under admin.lock, whose next holder comes here first. So a channel
     // that doesn't exist means that the log is damaged.
     if let Ok(Some(geometry)) = map.geometry(guard, channel as usize) {
+        let view = geometry.view;
         match action {
-            action::SKIP_SLOT => publish_marker(&geometry, target),
+            action::SKIP_SLOT => publish_marker(&view, target),
             action::RELEASE_SLOT => {
-                let released = target.wrapping_add(geometry.capacity as u64);
-                move_sequence(&geometry, target, target.wrapping_add(1), released);
+                let released = view.band(target).released(target);
+                move_sequence(&view, target, target.wrapping_add(1), released);
             }
             action::FORGET_HELD => {
                 let owner = OwnerId::from_raw(log.owner.load(Ordering::Relaxed));
@@ -266,26 +283,25 @@ pub(super) fn finish_repair(map: &Mapping, guard: &AdminGuard) {
     failpoint!("recover.cleared");
 }
 
-fn publish_marker(geometry: &Geometry, position: u64) {
-    let index = position as usize & (geometry.capacity - 1);
+fn publish_marker(view: &View, position: u64) {
     // Once the marker is out, the slot belongs to consumers, so a repeat must not write to it.
-    if slot(geometry, position).sequence.load(Ordering::Acquire) != position {
+    if view.band(position).sequence(position).load(Ordering::Acquire) != position {
         return;
     }
     // Replaces all of it: an old large-message handle must not look valid.
-    // SAFETY: inside the checked band. The slot is claimed but unpublished and its owner is
+    // SAFETY: inside the checked ring. The slot is claimed but unpublished and its owner is
     // dead, so nobody else reads or writes its contents.
     unsafe {
-        let meta = std::ptr::addr_of_mut!((*geometry.band.cast::<Slot>().add(index)).meta);
+        let meta = std::ptr::addr_of_mut!((*view.slot(position)).meta);
         meta.write_volatile(MessageMeta { overflow: ABANDONED, ..Default::default() });
     }
     failpoint!("recover.marked");
-    move_sequence(geometry, position, position, position.wrapping_add(1));
+    move_sequence(view, position, position, position.wrapping_add(1));
 }
 
 /// Like the owner's own store. A compare-and-swap, so that repeating it does nothing.
-fn move_sequence(geometry: &Geometry, position: u64, from: u64, to: u64) {
-    let sequence = &slot(geometry, position).sequence;
+fn move_sequence(view: &View, position: u64, from: u64, to: u64) {
+    let sequence = view.band(position).sequence(position);
     // Release: hands the slot over, as `publish` and `release` do.
     let _ = sequence.compare_exchange(from, to, Ordering::Release, Ordering::Relaxed);
 }

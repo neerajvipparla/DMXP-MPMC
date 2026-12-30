@@ -35,7 +35,7 @@ pub fn debug_channel_partition(
         .field("channel_id", &partition.channel_id)
         .field(
             "buffer",
-            &format_args!("RingBuffer(0x{:x})", partition.buffer.buffer_base as usize),
+            &format_args!("RingBuffer(0x{:x})", partition.buffer.views.newest().current.slots as usize),
         )
         .finish()
 }
@@ -47,9 +47,9 @@ pub fn debug_ring_buffer(buffer: &RingBuffer, f: &mut fmt::Formatter<'_>) -> fmt
     f.debug_struct("RingBuffer")
         .field(
             "buffer_base",
-            &format_args!("0x{:x}", buffer.buffer_base as usize),
+            &format_args!("0x{:x}", buffer.views.newest().current.slots as usize),
         )
-        .field("capacity", &buffer.capacity)
+        .field("capacity", &buffer.capacity())
         .finish_non_exhaustive()
 }
 

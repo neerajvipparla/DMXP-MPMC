@@ -1,4 +1,4 @@
-//! Layout version 2 of the shared-memory region.
+//! Layout version 3 of the shared-memory region.
 //!
 //! ```text
 //! [GlobalHeader]        98,432 B   header fields, then 256 ChannelEntry
@@ -20,7 +20,7 @@ use super::Buffer::Slot;
 pub const MAGIC_NUMBER: u64 = 0x444D58505F4D454D;
 
 /// Version of the layout in this file.
-pub const LAYOUT_VERSION: u32 = 2;
+pub const LAYOUT_VERSION: u32 = 3;
 
 /// The maximum number of channels that can be configured in the shared memory region.
 /// This must be a constant to allow for a fixed-size array in the GlobalHeader.
@@ -105,8 +105,37 @@ pub struct ChannelExt {
     pub corrupt_messages: AtomicU64,
     /// 88: messages moved to the dead-letter channel.
     pub dead_lettered: AtomicU64,
-    /// 96
-    pub _reserved: [u64; 4],
+    /// 96: how often the channel has grown. The other three fields only count if it has.
+    pub growths: AtomicU64,
+    /// 104: the first position in the current ring. Earlier ones are in the old ring.
+    pub band_start: AtomicU64,
+    /// 112: like `band_offset` and `capacity`, for the ring from before the latest growth.
+    pub old_band_offset: AtomicU64,
+    /// 120
+    pub old_capacity: AtomicU64,
+}
+
+/// `ChannelEntry::tail` has the position in its low 56 bits, enough for 200 years at 10 million
+/// messages per second. Above it are the low 7 bits of `growths`, and [`TAIL_SEALED`]. Senders
+/// claim with a compare-and-swap of the whole word, so nobody can claim a slot in the wrong ring.
+pub const TAIL_GROWTHS_SHIFT: u32 = 56;
+
+/// Set in `tail` while the channel is growing: nobody can send.
+pub const TAIL_SEALED: u64 = 1 << 63;
+
+/// What 7 bits can count. Each growth at least doubles the channel, so no region has room for
+/// more than a few dozen.
+pub const MAX_GROWTHS: u64 = 127;
+
+#[inline]
+pub fn tail_position(tail: u64) -> u64 {
+    tail & ((1 << TAIL_GROWTHS_SHIFT) - 1)
+}
+
+/// `growths`, or more than [`MAX_GROWTHS`] if the tail is sealed.
+#[inline]
+pub fn tail_growths(tail: u64) -> u64 {
+    tail >> TAIL_GROWTHS_SHIFT
 }
 
 /// `ChannelExt::dead_letter_channel` when there is none.
@@ -126,7 +155,10 @@ impl Default for ChannelExt {
             recovered_slots: AtomicU64::new(0),
             corrupt_messages: AtomicU64::new(0),
             dead_lettered: AtomicU64::new(0),
-            _reserved: [0; 4],
+            growths: AtomicU64::new(0),
+            band_start: AtomicU64::new(0),
+            old_band_offset: AtomicU64::new(0),
+            old_capacity: AtomicU64::new(0),
         }
     }
 }
@@ -184,6 +216,7 @@ pub struct ChannelEntry {
     pub ext: ChannelExt,
 
     /// The "tail" cursor for producers. Atomically incremented to claim a slot for writing.
+    /// Not only a position: see [`tail_position`].
     /// Padded to prevent false sharing with adjacent channel metadata.
     pub tail: Cursor,
 
@@ -305,7 +338,7 @@ pub struct RecoveryLog {
     pub channel: AtomicU32,
     /// The slot's position, or the index of a claim cell.
     pub target: AtomicU64,
-    /// Owner of that claim cell.
+    /// Owner of that claim cell. For a growth, the new capacity; `target` is the new ring's offset.
     pub owner: AtomicU64,
     /// Values of the channel's counters once this repair is done.
     pub lost_messages: AtomicU64,
@@ -357,7 +390,10 @@ const _: () = {
     assert!(offset_of!(ChannelExt, recovered_slots) == 40);
     assert!(offset_of!(ChannelExt, corrupt_messages) == 48);
     assert!(offset_of!(ChannelExt, dead_lettered) == 56);
-    assert!(offset_of!(ChannelExt, _reserved) == 64);
+    assert!(offset_of!(ChannelExt, growths) == 64);
+    assert!(offset_of!(ChannelExt, band_start) == 72);
+    assert!(offset_of!(ChannelExt, old_band_offset) == 80);
+    assert!(offset_of!(ChannelExt, old_capacity) == 88);
 
     assert!(size_of::<GlobalHeader>() == 98_432);
     assert!(offset_of!(GlobalHeader, magic) == 0);
