@@ -1,0 +1,313 @@
+"""Tests of the dmxp package. They use the region DMXP_REGION (default "dmxp-tests").
+
+    python3 -m unittest discover -s python/tests      # with dmxp installed
+
+Prefix PYTHONPATH=python/src to test the checkout instead.
+"""
+
+import faulthandler
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+
+os.environ.setdefault("DMXP_REGION", "dmxp-tests")
+
+import dmxp
+from dmxp import Consumer, DMXPError, Producer
+
+LIMIT = 30  # seconds; a test that takes longer ends the whole run with a traceback
+
+
+class Case(unittest.TestCase):
+    channel = 1
+
+    def setUp(self):
+        faulthandler.dump_traceback_later(LIMIT, exit=True)
+        self.addCleanup(faulthandler.cancel_dump_traceback_later)
+        self.producer = Producer(self.channel)
+        self.consumer = Consumer(self.channel)
+        self.addCleanup(self.producer.close)
+        self.addCleanup(self.consumer.close)
+        while self.consumer.receive(0) is not None:  # left over from an earlier run
+            pass
+
+    def payload(self, timeout=5):
+        received = self.consumer.receive(timeout)
+        self.assertIsNotNone(received)
+        return received[0]
+
+
+class Messages(Case):
+    def test_small(self):
+        for data, expected in [(b"a\0b", b"a\0b"), ("é", "é".encode()), (b"", b""),
+                               (bytearray(b"xy"), b"xy"), (memoryview(b"mv"), b"mv")]:
+            self.producer.send(data)
+            self.assertEqual(self.payload(), expected)
+
+    def test_metadata(self):
+        self.producer.send(b"abc")
+        _, meta = self.consumer.receive(1)
+        self.assertEqual((meta.channel_id, meta.payload_len, meta.sender_pid),
+                         (self.channel, 3, os.getpid()))
+
+    def test_large(self):
+        for size in (4096, 4097, 1_000_000, 8_000_000, 100):
+            data = os.urandom(size)
+            self.producer.send(data)
+            self.assertEqual(self.consumer.peek()[0], data)
+            self.assertEqual(self.payload(), data)
+
+    def test_batch(self):
+        messages = [b"one", b"", b"x" * 100_000, "four"]
+        self.producer.send_batch(iter(messages))
+        self.producer.send_batch([])
+        self.assertEqual([self.payload() for _ in messages],
+                         [b"one", b"", b"x" * 100_000, b"four"])
+        self.assertIsNone(self.consumer.receive(0))
+
+    def test_peek_leaves_the_message(self):
+        self.assertIsNone(self.consumer.peek())
+        self.producer.send(b"p")
+        self.assertEqual(self.consumer.peek(1)[0], b"p")
+        self.assertEqual(self.payload(), b"p")
+
+    def test_channels(self):
+        self.assertIn(self.channel, dmxp.list_channels())
+        self.assertGreaterEqual(dmxp.channel_count(), 1)
+
+
+class Timeouts(Case):
+    channel = 2
+
+    def test_seconds(self):
+        for read in (self.consumer.receive, self.consumer.peek):
+            start = time.monotonic()
+            self.assertIsNone(read(0.35))
+            self.assertTrue(0.34 <= time.monotonic() - start < 3)
+
+    def test_zero_does_not_wait(self):
+        start = time.monotonic()
+        self.assertIsNone(self.consumer.receive(0))
+        self.assertLess(time.monotonic() - start, 0.1)
+
+    def test_message_ends_the_wait(self):
+        timer = threading.Timer(0.3, self.producer.send, [b"late"])
+        timer.start()
+        self.addCleanup(timer.join, 5)
+        self.assertEqual(self.payload(10), b"late")
+
+    def test_bad_timeouts(self):
+        for timeout in (-1, float("nan")):
+            with self.assertRaises(ValueError):
+                self.consumer.receive(timeout)
+
+    def test_disconnected(self):
+        self.producer.close()
+        with self.assertRaises(DMXPError) as raised:
+            self.consumer.receive()
+        self.assertEqual(raised.exception.code, dmxp.ERROR_DISCONNECTED)
+
+
+class Errors(Case):
+    channel = 3
+
+    def test_channel_full(self):
+        with Producer(4, capacity=4) as producer, Consumer(4) as consumer:
+            while consumer.receive(0) is not None:
+                pass
+            with self.assertRaises(DMXPError) as raised:
+                for _ in range(10):
+                    producer.send(b"m")
+            self.assertEqual(raised.exception.code, dmxp.ERROR_CHANNEL_FULL)
+            while consumer.receive(0) is not None:
+                pass
+
+    def test_too_large(self):
+        with self.assertRaises(DMXPError) as raised:
+            self.producer.send(bytes(200 * 1024 * 1024))
+        self.assertEqual(raised.exception.code, dmxp.ERROR_MESSAGE_TOO_LARGE)
+
+    def test_carries_the_library_message(self):
+        with self.assertRaisesRegex(DMXPError, "failed to build consumer: .+"):
+            Consumer(200)
+        with self.assertRaisesRegex(DMXPError, "failed to build producer: .+"):
+            Producer(5, capacity=3)
+
+    def test_arguments(self):
+        for bad in (-1, 2**32 + 1):
+            with self.assertRaises(ValueError):
+                Producer(bad)
+            with self.assertRaises(ValueError):
+                Consumer(bad)
+        with self.assertRaises(TypeError):
+            self.producer.send(5)
+
+
+class Closing(Case):
+    channel = 6
+
+    def test_use_after_close(self):
+        with self.producer:
+            pass
+        self.producer.close()
+        self.consumer.close()
+        self.assertTrue(self.producer.closed and self.consumer.closed)
+        for call in (lambda: self.producer.send(b"x"), lambda: self.producer.send_batch([b"x"]),
+                     lambda: self.consumer.receive(0), self.consumer.peek,
+                     self.producer.__enter__):
+            with self.assertRaisesRegex(DMXPError, "closed"):
+                call()
+
+    def test_freed_once_and_after_an_error(self):
+        with self.assertRaises(KeyError):
+            with Producer(self.channel) as producer:
+                raise KeyError
+        self.assertTrue(producer.closed)
+        with self.assertRaises(TypeError):
+            self.producer.send_batch([1])
+        freed = []
+        real = self.consumer._lib
+
+        class Counting:
+            def __getattr__(self, name):
+                function = getattr(real, name)
+                if not name.endswith("_free"):
+                    return function
+                return lambda ptr: (freed.append(ptr), function(ptr))
+
+        self.consumer._lib = Counting()
+        self.consumer.close()
+        self.consumer.close()
+        self.consumer.__del__()
+        self.assertEqual(len(freed), 1)
+
+    def test_close_from_another_thread(self):
+        for timeout in (60, None):
+            consumer, outcome = Consumer(self.channel), []
+
+            def wait():
+                try:
+                    outcome.append(consumer.receive(timeout))
+                except DMXPError as e:
+                    outcome.append(e)
+
+            thread = threading.Thread(target=wait, daemon=True)
+            thread.start()
+            time.sleep(0.3)
+            consumer.close()
+            if timeout is None:
+                # The call keeps the handle until a message ends it.
+                self.assertIsNotNone(consumer._ptr)
+                self.producer.send(b"wake")
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNone(consumer._ptr)
+            if timeout is None:
+                self.assertEqual(outcome[0][0], b"wake")
+            else:
+                self.assertIn("closed", str(outcome[0]))
+
+
+class Threads(Case):
+    channel = 7
+
+    def test_shared_handles(self):
+        count, got, errors = 200, [], []
+        stop = threading.Event()
+
+        def send(k):
+            try:
+                for i in range(count):
+                    data = f"{k}:{i}:".encode().ljust(6000 if i % 7 == 0 else 20, b".")
+                    while True:
+                        try:
+                            self.producer.send(data)
+                            break
+                        except DMXPError as e:
+                            if e.code != dmxp.ERROR_CHANNEL_FULL:
+                                raise
+                            time.sleep(0.001)
+            except BaseException as e:
+                errors.append(e)
+
+        def receive():
+            try:
+                while not stop.is_set():
+                    received = self.consumer.receive(0.05)
+                    if received:
+                        got.append(received[0])
+            except BaseException as e:
+                errors.append(e)
+
+        senders = [threading.Thread(target=send, args=(k,), daemon=True) for k in range(4)]
+        receivers = [threading.Thread(target=receive, daemon=True) for _ in range(4)]
+        for thread in senders + receivers:
+            thread.start()
+        for thread in senders:
+            thread.join(20)
+        deadline = time.monotonic() + 5
+        while len(got) < 4 * count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stop.set()
+        for thread in receivers:
+            thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual((len(got), len(set(got))), (4 * count, 4 * count))
+
+
+CHILD = """
+import sys, dmxp
+with dmxp.Consumer(int(sys.argv[1])) as requests, dmxp.Producer(int(sys.argv[2])) as replies:
+    print("ready", flush=True)
+    for _ in range(3):
+        replies.send(requests.receive(10)[0].upper())
+"""
+
+
+class Processes(Case):
+    channel = 8
+
+    def test_two_processes(self):
+        with Producer(9) as replies_keepalive, Consumer(9) as replies:
+            while replies.receive(0) is not None:
+                pass
+            child = subprocess.Popen(
+                [sys.executable, "-c", CHILD, str(self.channel), "9"],
+                stdout=subprocess.PIPE, text=True,
+            )
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(child.kill)
+            self.assertEqual(child.stdout.readline(), "ready\n")
+            for data in (b"a", b"b" * 100_000, b"c"):
+                self.producer.send(data)
+                self.assertEqual(replies.receive(10)[0], data.upper())
+            self.assertEqual(child.wait(10), 0)
+
+    def test_fork(self):
+        read, write = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                try:
+                    self.producer.send(b"x")
+                    result = "sent"
+                except DMXPError as e:
+                    result = str(e)
+                self.producer.close()
+                with Producer(self.channel) as fresh:
+                    fresh.send(b"from child")
+                os.write(write, result.encode())
+            finally:
+                os._exit(0)
+        os.close(write)
+        self.addCleanup(os.close, read)
+        os.waitpid(pid, 0)
+        self.assertIn("fork", os.read(read, 500).decode())
+        self.assertEqual(self.payload(), b"from child")
+
+
+if __name__ == "__main__":
+    unittest.main()

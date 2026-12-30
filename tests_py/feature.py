@@ -7,6 +7,7 @@ Works in a region of its own, unless DMXP_REGION is set. **It deletes that regio
 """
 import os, subprocess as sp, sys, time, random
 os.environ.setdefault("DMXP_REGION", "featuretest")
+import _path  # noqa: F401
 from dmxp import Producer, Consumer, DMXPError
 ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ME=[sys.executable, "-B", os.path.abspath(__file__)]
@@ -28,7 +29,7 @@ def child(cmd,*a):
             try: p.send(m)
             except DMXPError as e:
                 if e.code!=-4: raise
-def drain(c,quiet=300):
+def drain(c,quiet=0.3):
     out=[]
     while (m:=c.receive(quiet)) is not None: out.append(m[0])
     return out
@@ -62,9 +63,9 @@ def main():
             ch=10+i+(100 if size>64 else 0); f=spawn("flood",ch,size); f.stdout.readline(); c=Consumer(ch)
             end=time.time()+random.uniform(0.02,0.08)
             while time.time()<end: c.receive(0)
-            f.kill(); f.wait(); drain(c,50)
+            f.kill(); f.wait(); drain(c,0.05)
             with Producer(ch) as p: p.send("marker")
-            m=c.receive(500); stuck+=(m is None or m[0]!=b"marker"); c.close()
+            m=c.receive(0.5); stuck+=(m is None or m[0]!=b"marker"); c.close()
         report(f"channel still works after kill -9 while sending {size} B",stuck==0,f"{stuck}/{n} channels stuck")
 
     ctl("force"); p=Producer(1); p.send("a"); r,w=os.pipe()

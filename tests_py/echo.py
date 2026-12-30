@@ -3,6 +3,7 @@
 
 import sys
 
+import _path  # noqa: F401
 from dmxp import Consumer, Producer
 
 
@@ -10,7 +11,7 @@ def main():
     source, sink, count = map(int, sys.argv[1:4])
     with Consumer(source) as consumer, Producer(sink) as producer:
         for _ in range(count):
-            received = consumer.receive(timeout_ms=10_000)
+            received = consumer.receive(timeout=10)
             if received is None:
                 sys.exit("echo: timed out")
             payload, meta = received

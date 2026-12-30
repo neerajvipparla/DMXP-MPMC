@@ -6,6 +6,7 @@ Usage: python blocking_consumer.py <channel_id>
 
 import sys
 
+import _path  # noqa: F401
 from dmxp import Consumer
 
 
@@ -19,7 +20,7 @@ def main():
         try:
             while True:
                 # a timed wait, so that Ctrl-C is noticed
-                received = consumer.receive(timeout_ms=200)
+                received = consumer.receive(timeout=0.2)
                 if received is not None:
                     print(f"Received: {received[0].decode('utf-8', 'replace')}", flush=True)
         except KeyboardInterrupt:

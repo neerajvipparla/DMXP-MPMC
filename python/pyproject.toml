@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "dmxp"
+version = "0.1.0"
+description = "Lock-free shared-memory message queue for processes on one machine."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.9"
+dependencies = []
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Repository = "https://github.com/neerajvipparla/DMXP-MPMC"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/dmxp"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+path = "hatch_build.py"

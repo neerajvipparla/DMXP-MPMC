@@ -3,6 +3,7 @@
 
 import ctypes as c
 
+import _path  # noqa: F401
 from dmxp import Meta
 
 
