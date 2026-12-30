@@ -1,118 +1,103 @@
-> **Historical note.** This file describes an old version of DMXP and is wrong about the
-> current code. See [ARCHITECTURE.md](ARCHITECTURE.md).
+# Code tour
 
-# Repository Walkthrough: DMXP-MPMC & stable-fragmented-buffer
+Where to find things, and what happens when a program sends or receives.
+[ARCHITECTURE.md](ARCHITECTURE.md) explains the design; read that first.
 
-## 1. DMXP-MPMC — Shared-Memory Message Queue
+## The two repositories
 
-**Purpose:** Ultra-low-latency, cross-language, multi-producer multi-consumer (MPMC) message queue using Linux shared memory (`/dev/shm`). Designed for HFT, AI/ML pipelines, robotics, and localhost microservices.
+| Repository | What it does |
+|---|---|
+| DMXP-MPMC | The queue: regions, channels, crash recovery, and the C and Python interfaces |
+| [stable-fragmented-buffer](https://github.com/neerajvipparla/stable-fragmented-buffer) | The store for messages over 921 bytes. It also works without DMXP. |
 
-### Architecture
+DMXP expects the second one in a folder next to it.
 
-```mermaid
-graph TD
-    A["ChannelBuilder"] --> B["SharedMemoryAllocator"]
-    B --> C["LinuxSharedMemory (mmap)"]
-    B --> D["ChannelPartition"]
-    D --> E["RingBuffer (lock-free)"]
-    F["Producer"] -->|"send / send_batch"| E
-    E -->|"dequeue"| G["Consumer"]
-    E -->|"futex_wake / futex_wait"| H["Futex Signaling"]
-    I["FFI Layer (C ABI)"] --> F
-    I --> G
-```
+## Where things are
 
-### Key Modules
+| Path | Contents |
+|---|---|
+| [src/MPMC/builder.rs](../src/MPMC/builder.rs) | `ChannelBuilder`, where most programs start |
+| [src/MPMC/producer.rs](../src/MPMC/producer.rs), [consumer.rs](../src/MPMC/consumer.rs) | `Producer` and `Consumer`: sending, waiting, noticing that all producers are gone |
+| [src/MPMC/Buffer/Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs) | The queue itself: claiming, publishing, releasing, sleeping and waking |
+| [src/MPMC/Buffer/layout.rs](../src/MPMC/Buffer/layout.rs) | Every shared structure, byte by byte |
+| [src/MPMC/Buffer/stall.rs](../src/MPMC/Buffer/stall.rs) | Noticing that a slot has been stuck for too long |
+| [src/Core/region/](../src/Core/region/mod.rs) | Opening regions, locks, who is alive, claim cells, recovery, leftovers |
+| [src/Core/sfu/mod.rs](../src/Core/sfu/mod.rs) | Opening the large-message store |
+| [src/Core/futex.rs](../src/Core/futex.rs) | Sleeping and waking across processes, on Linux and macOS |
+| [src/Core/SharedMemory.rs](../src/Core/SharedMemory.rs) | Creating and mapping shared memory |
+| [src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs) | `SharedMemoryAllocator`, a thin layer over `Region` |
+| [src/error.rs](../src/error.rs) | `DmxpError` |
+| [src/ffi.rs](../src/ffi.rs), [include/dmxp.h](../include/dmxp.h) | The C interface |
+| [python/](../python/README.md) | The Python package, on top of the C interface |
+| [tui/](TUI_DEMO_GUIDE.md) | The terminal monitor |
 
-| Module | Location | Role |
-|---|---|---|
-| **SharedMemory** | SharedMemory.rs | Cross-platform abstraction over mmap/`memfd_create`. Creates/attaches to `/dev/shm` regions. 128-byte aligned. |
-| **futex** | futex.rs | Linux futex syscalls for wait/wake signaling; yields on non-Linux. |
-| **alloc** | mod.rs | SharedMemoryAllocator — manages a global shared memory region with a `GlobalHeader`, channel table (`MAX_CHANNELS` entries), bump allocator. ChannelPartition wraps a single channel's ring buffer. |
-| **RingBuffer** | Buffer_impl.rs | Lock-free MPMC ring buffer using atomic CAS on per-slot sequence numbers. Supports single enqueue/dequeue and batch operations. Each slot has inline payload space (`MSG_INLINE`). |
-| **Producer** | producer.rs | send() / send_batch() — writes MessageMeta + payload into ring buffer slots, signals consumer via futex. |
-| **Consumer** | consumer.rs | receive() / receive_blocking() / receive_timeout() — dequeues from ring buffer. Supports blocking (futex wait) and timeout modes. |
-| **ChannelBuilder** | builder.rs | Builder pattern: configure buffer_size, channel_id, capacity → build Producer or Consumer. Auto-creates/attaches to shared memory. |
-| **FFI** | ffi.rs | C ABI (`extern "C"`) — `dmxp_producer_new/send/send_batch/free`, `dmxp_consumer_new/receive/receive_ext/free`, `dmxp_channel_count/list_channels`. Used by Python, Go, C consumers. |
+## Opening a channel
 
-### Data Flow
+`ChannelBuilder::build_producer` and `build_consumer` do the same things:
 
-1. **Producer** calls `ChannelBuilder::build_producer()` → allocator creates/attaches SHM, creates channel
-2. `producer.send(msg)` → atomically reserves a ring buffer slot (CAS on `head`), writes MessageMeta + payload, publishes via sequence number, calls futex_wake
-3. **Consumer** calls `ChannelBuilder::build_consumer()` → attaches to existing SHM + channel
-4. `consumer.receive()` → atomically reads from `tail`, copies payload out, advances sequence number
+1. Open the region: `Region` in [region/mod.rs](../src/Core/region/mod.rs) takes `admin.lock`,
+   then attaches to the region or creates it. Handles in one process share one mapping.
+2. Register the process and take its lease file
+   ([process.rs](../src/Core/region/process.rs), [locks.rs](../src/Core/region/locks.rs)).
+3. Start the maintenance thread, which cleans up after dead processes about every 500 ms
+   ([maintenance.rs](../src/Core/region/maintenance.rs)).
+4. Find or create the channel ([channels.rs](../src/Core/region/channels.rs)).
 
-### Key Design Choices
+## Sending
 
-- **Lock-free ring buffer** with per-slot sequence numbers (Lamport-like MPMC pattern)
-- **Shared memory** via `/dev/shm` for zero-copy IPC across languages
-- **Futex-based** blocking/waking for low-latency consumer notification
-- **Linux-only** (non-Linux stubs exist but return `Unsupported`)
-- Builds as both `cdylib` (FFI) and `rlib` (Rust library)
+`Producer::send` calls `RingBuffer::try_enqueue`:
 
----
+1. `begin` checks that the region is still valid and takes this thread's claim cell.
+2. `store_body` puts a large message in the store.
+3. `claim_tail` announces the position in the claim cell, then moves `tail`.
+4. `commit` writes the slot, and `publish` updates its sequence number.
+5. `wake` wakes a receiver, if one sleeps.
 
-## 2. stable-fragmented-buffer — Pointer-Stable Blob Store
+If the channel is full, `explain` checks whether a dead receiver is the cause. If so, it starts a
+repair. The caller gets `WouldBlock` in either case.
 
-**Purpose:** A high-performance, in-memory blob storage system that grows dynamically **without invalidating existing pointers**. Uses fixed-size pages so data is never relocated. Elastic lifecycle management prevents allocation latency spikes and memory thrashing.
+## Receiving
 
-### Architecture
+`Consumer::receive` calls `RingBuffer::dequeue`:
 
-```mermaid
-graph TD
-    A["PinnedBlobStore"] -->|"append(data)"| B["Page (lock-free CAS)"]
-    A -->|"get(handle)"| B
-    A -->|"allocate_page"| C["SegmentedBackend (HashMap of Pages)"]
-    D["LifecycleManager"] -->|"cleanup_acknowledged"| A
-    D -->|"background thread"| D
-    A -->|"prefetch"| C
-    A --> E["Config (page_size, threshold, decay, TTL)"]
-    B --> F["EntryMetadata (ack, expire)"]
-```
+1. `claim_head` announces the position, then moves `head`.
+2. `decode` checks the slot and copies the message out, from the store if it is large.
+3. `release` frees the slot for senders.
 
-### Key Modules
+A slot that recovery marked as abandoned is skipped. A damaged message is returned as an error
+once, and receiving goes on after it.
 
-| Module | Location | Role |
-|---|---|---|
-| **PinnedBlobStore** | store.rs | Main API: append() → BlobHandle, get(), acknowledge(), cleanup_acknowledged(). Manages active page, prefetching, free-page recycling (min-heap). |
-| **Page** | page.rs | Fixed-size memory page. Lock-free try_append() via `AtomicUsize` CAS. Tracks entries via `Vec<EntryMetadata>`. Supports partial append for multi-page writes. Decay logic (empty timestamp → timeout). |
-| **SegmentedBackend** | segmented.rs | `HashMap<u32, Page>` — heap-allocated pages. Implements `StorageBackend` trait. |
-| **LifecycleManager** | lifecycle.rs | Background thread runs maintenance_cycle() periodically; frees decayed pages. Uses `Weak<PinnedBlobStore>` to auto-stop when store is dropped. |
-| **Types** | types.rs | BlobHandle (32 bytes: page_id, offset, size, timestamp, generation, end_page_id, total_size), Config, `BlobError` enum. |
-| **Profiler** | `src/profiling/` | Metrics collection for append/get latencies. |
+Waiting is in `Consumer::wait_until`: try, poll for 2 microseconds, then sleep in
+`wait_for_data` until a sender wakes it, for at most 100 ms at a time.
 
-### Data Flow
+## After a crash
 
-1. `PinnedBlobStore::new(config)` → allocates initial page via `SegmentedBackend`
-2. `store.append(data)` → tries current page's `try_append()` (CAS on `used` counter). If page full, allocates next page. If data > page size, uses `append_multi_page()`. Returns `BlobHandle`.
-3. `store.get(&handle)` → reads `page_id` + `offset` from handle, fetches page from backend, copies slice
-4. `store.acknowledge(&handle)` → marks entry for cleanup
-5. `LifecycleManager` runs periodically → scans pages for fully-acknowledged/expired entries → frees decayed empty pages, recycles IDs
+1. Someone notices: the maintenance thread, a process that opens the region, or a sender or
+   receiver that was stuck on a slot for 10 ms.
+2. If the lease file of a process can be locked, that process is dead
+   (`liveness` in [process.rs](../src/Core/region/process.rs)).
+3. `recover_process` in [recovery.rs](../src/Core/region/recovery.rs) repairs the slots it had
+   claimed and frees its table entries. [claims.rs](../src/Core/region/claims.rs) explains how
+   it tells an abandoned slot from a slow one.
+4. [leftovers.rs](../src/Core/region/leftovers.rs) later frees large messages that it left in
+   the store.
 
-### Key Design Choices
+## Tests
 
-- **Pointer stability**: data is never moved; pages are allocated independently and never reallocated
-- **Page prefetching** at 80% threshold to eliminate allocation latency
-- **Decay with hysteresis**: empty pages kept alive for `decay_timeout_ms` before freeing
-- **Free-page recycling** via `BinaryHeap<Reverse<u32>>` (min-heap to fill holes)
-- **Multi-page spanning** for data larger than a single page
-- **TTL-based** entry expiration + explicit acknowledgment
-- **Thread-safe** via `parking_lot::RwLock` on backend + atomics on pages
+| File | What it checks |
+|---|---|
+| [region.rs](../tests/region.rs) | Safe startup, across processes |
+| [crash.rs](../tests/crash.rs) | A process killed or paused at every step |
+| [crash_stress.rs](../tests/crash_stress.rs) | Random kills under full load |
+| [loom_model.rs](../tests/loom_model.rs) | Models of the lock-free steps, in every order (`--features loom`) |
+| [ring_wakeup.rs](../tests/ring_wakeup.rs) | Waiting receivers wake promptly |
+| [layout.rs](../tests/layout.rs) | The shared-memory layout |
+| [ffi.rs](../tests/ffi.rs), [tests/c/](../tests/c), [python/tests/](../python/tests) | The C and Python interfaces |
 
----
+## If you change something
 
-## 3. How They Relate
-
-Both are part of the **DMXP** (Dual-Mode Exchange Protocol) project — a systems-level data infrastructure:
-
-| Aspect | DMXP-MPMC | stable-fragmented-buffer |
-|---|---|---|
-| **Purpose** | Message passing (queue) | Blob storage (buffer) |
-| **Memory model** | Shared memory (IPC, `/dev/shm`) | In-process heap pages |
-| **Concurrency** | Lock-free ring buffer (atomic CAS) | Lock-free append (atomic CAS) |
-| **Data lifecycle** | Consume-once from queue | TTL + explicit acknowledge |
-| **Cross-language** | Yes (C FFI) | Rust only |
-| **Platform** | Linux only | Cross-platform |
-
-> [!TIP]
-> These two can work together: DMXP-MPMC passes `BlobHandle` references between processes, while stable-fragmented-buffer stores the actual large payloads in a pointer-stable buffer, avoiding the need to copy large blobs through the ring buffer.
+- **The shared-memory layout**: raise `LAYOUT_VERSION` and update
+  [MEMORY_LAYOUT.md](MEMORY_LAYOUT.md).
+- **The order of steps in sending or receiving**: read the comments in `claims.rs` and
+  `leftovers.rs` first, and update the loom models. Recovery depends on that order.
+- **The C interface**: update `include/dmxp.h` and `python/src/dmxp/_ffi.py`.

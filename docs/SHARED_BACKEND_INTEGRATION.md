@@ -1,213 +1,101 @@
-> **Historical note.** This file describes an old version of DMXP and is wrong about the
-> current code. See [ARCHITECTURE.md](ARCHITECTURE.md).
+# How DMXP uses the large-message store
 
-# Shared Backend Integration Summary
+[SFU_PROBLEM.md](SFU_PROBLEM.md) explains why there is a store. How the store works inside is
+described in the
+[stable-fragmented-buffer repository](https://github.com/neerajvipparla/stable-fragmented-buffer/blob/main/docs/phases/shm-perf-fixes.md).
 
-## Problem
-The DMXP-MPMC overflow mechanism (SFU - Stable Fragmented Buffer) was using process-local heap memory, which prevented cross-process overflow messages from working. When a producer in one process sent a large message (>1024 bytes), it would store the overflow data in its own heap and write a handle to the ring buffer. A consumer in another process couldn't access this heap memory, resulting in failed overflow reads.
+## A large message, step by step
 
-## Solution
-Integrated the new `SharedBackend` from the `stable-fragmented-buffer` crate, which stores overflow data in POSIX shared memory (`/dev/shm` on Linux, `shm_open` on macOS) instead of process heap memory.
-
-## Changes Made
-
-### 1. Core Allocator ([src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs))
-
-**Added cleanup functionality:**
-- Added `CLEANUP_DONE` static flag to ensure cleanup happens only once per process
-- Updated `process_sfu_create()` to call `SharedBackend::cleanup_namespace()` on startup
-- This cleans up any orphaned SFU files from previous crashes
-
-**Key changes:**
-```rust
-static CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
-
-fn process_sfu_create() -> Arc<PinnedBlobStore> {
-    PROCESS_SFU
-        .get_or_init(|| {
-            // Clean up any orphaned files from previous crashes
-            if !CLEANUP_DONE.swap(true, Ordering::SeqCst) {
-                #[cfg(unix)]
-                if let Err(e) = sfb::backend::shared::SharedBackend::cleanup_namespace(SFU_NAMESPACE) {
-                    eprintln!("Warning: Failed to cleanup orphaned SFU files: {}", e);
-                }
-            }
-
-            BlobStoreBuilder::new()
-                .with_shared_mode(SFU_NAMESPACE, SFU_CHUNK_SIZE)
-                .build()
-                .expect("Failed to create process-level shared SFU")
-        })
-        .clone()
-}
+```
+Sender                                      Receiver
+1. announce "storing" in the claim cell
+2. append_shared: copy into a chunk
+3. claim a slot
+4. write the handle into the slot
+5. publish the slot                ───►     6. claim the slot
+                                            7. resolve: copy out of the chunk
+                                            8. acknowledge_shared
+                                            9. release the slot
 ```
 
-### 2. Ring Buffer Implementation ([src/MPMC/Buffer/Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs))
+The code is `try_enqueue` and `dequeue` in
+[Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs). The order matters:
 
-**Added acknowledgment for proper cleanup:**
-- Modified `dequeue()` method to call `acknowledge_shared()` after successfully resolving an overflow handle
-- This allows the SFU to track when overflow data can be freed
+- **Storing comes before claiming a slot.** Storing can fail, and a claimed slot that is never
+  published would block every receiver. After the claim there are only memory copies.
+- **The announcement comes before storing.** The search for leftovers needs it (see below).
+- **The slot is released last.** Until then, the handle in it protects the data.
 
-**Key change:**
-```rust
-match self.sfu.resolve(&handle) {
-    Some(data) => {
-        // Acknowledge the handle for cleanup
-        self.sfu.acknowledge_shared(&handle);
-        let mut final_meta = meta;
-        final_meta.payload_len = data.len() as u32;
-        (final_meta, data.to_vec())
-    }
-    None => {
-        eprintln!("Failed to get from SFU: handle expired or invalid");
-        (meta, vec![])
-    }
-}
-```
+If the message can't be sent after it was stored, for example because the channel is full, the
+sender acknowledges it itself.
 
-### 3. macOS Shared Memory Improvements ([src/Core/SharedMemory.rs](../src/Core/SharedMemory.rs))
+## Opening the store
 
-**Fixed stale shared memory handling:**
-- Updated `MacOSSharedMemory::create()` to properly handle existing shared memory objects
-- When `shm_open` with `O_EXCL` fails due to existing object, unlink it and retry
-- Fixed the logic to use the correct file descriptor variable after retry
+`open_store` in [sfu/mod.rs](../src/Core/sfu/mod.rs) is the only way in, and is called with
+`admin.lock` held.
 
-**Key improvements:**
-- Changed `fd` to `mut fd` to allow reassignment after unlink
-- Proper unlink and retry logic when shared memory already exists
-- Removed debug print statements for cleaner production code
+- **New region**: remove what is left of an older store, create a new one with the region's
+  random ID, then mark the region `READY`. A store made by a newer version is never removed; the
+  call fails instead.
+- **Existing region**: open the store and check its ID. If it is missing, incomplete or has
+  another ID, opening fails with `the large-message store doesn't match its region`. DMXP does
+  not replace it by itself, because that would hide lost messages.
 
-## Architecture
+The store stays when programs exit. A reset of the region deletes it.
 
-### Before (Heap-based)
-```
-Process A (producer)              Process B (consumer)
-────────────────────              ────────────────────
-Heap:                             Heap:
-┌──────────────┐                  ┌──────────────┐
-│ SFU          │                  │ SFU          │
-│  [950 bytes] │                  │  (empty)     │
-└──────────────┘                  └──────────────┘
-      │                                  │
-      ▼                                  ▼
-Ring Buffer Slot: handle H        Ring Buffer Slot: handle H
-                                  resolve(H) → None ❌
-```
+## Freeing memory
 
-### After (Shared Memory-based)
-```
-Process A (producer)              /dev/shm/dmxp_ovf_*         Process B (consumer)
-────────────────────              ───────────────────         ────────────────────
-                                  ┌──────────────┐
-append_shared() ──────────────►  │ Chunk 0      │ ◄────────── resolve(handle)
-  returns handle H                │  [950 bytes] │               returns data ✓
-                                  └──────────────┘
-      │                                                             │
-      ▼                                                             ▼
-Ring Buffer Slot: handle H (24 bytes)                    acknowledge_shared(handle)
-```
+Three things free chunks:
 
-## How It Works
+| Who | When | What |
+|---|---|---|
+| The store's cleanup, in every process | every 100 ms | sealed chunks whose messages were all acknowledged at least 5 seconds ago |
+| A sender that needs a chunk at the limit | right away | fully acknowledged chunks, without the 5 seconds |
+| DMXP's search for leftovers | about every 30 seconds, or when the store is full | sealed chunks that no slot refers to |
 
-1. **Overflow Detection**: When a message exceeds 921 bytes (90% of 1024), it's marked for overflow
-2. **Shared Storage**: Producer calls `sfu.append_shared(data)` which stores data in `/dev/shm/dmxp_ovf_data_*`
-3. **Handle Transmission**: A 24-byte `OverflowHandle` is written to the ring buffer slot
-4. **Cross-Process Access**: Consumer calls `sfu.resolve(&handle)` to read data from shared memory
-5. **Cleanup**: Consumer calls `acknowledge_shared(&handle)` to mark data for cleanup
-6. **Background Cleanup**: Background thread frees chunks when all handles are acknowledged or TTL expires
+A sealed chunk accepts no more messages.
 
-## Benefits
+## Leftovers of a crash
 
-1. **Zero-Copy Cross-Process**: Overflow data is accessible from any process without IPC
-2. **Automatic Cleanup**: Dual cleanup mechanism (ack-based + TTL-based) prevents memory leaks
-3. **Crash Recovery**: Orphaned files are cleaned up on startup
-4. **Backpressure**: Optional `max_chunks` limit prevents `/dev/shm` exhaustion
-5. **Performance**: Lock-free appends via CAS, proactive prefetching
+If a sender dies between steps 2 and 5, or a receiver between steps 6 and 8, nobody will ever
+acknowledge that message. The search in [leftovers.rs](../src/Core/region/leftovers.rs):
 
-## Configuration
+1. lists sealed chunks with unacknowledged messages;
+2. notes every send that is going on, from the claim cells;
+3. waits until those sends have ended or their processes are dead;
+4. looks through every slot of every channel, with `admin.lock` held, for handles into those chunks;
+5. frees the chunks that nothing refers to.
 
-### SFU Settings (in [src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs))
-- **Namespace**: `dmxp_ovf` → creates `/dev/shm/dmxp_ovf_ctrl` and `/dev/shm/dmxp_ovf_data_*`
-- **Chunk Size**: 32 MB per chunk
-- **TTL**: 30 seconds (default from `Config::default()`)
-- **Cleanup Interval**: 100ms background sweep
+The comments in that file explain why this never frees a message that someone can still receive.
+Some leftovers have to wait:
 
-## Testing
+- those in a chunk that is still being written to, or that also holds an unread message;
+- all of them, while a process is frozen in the middle of a send.
 
-The existing MPMC tests pass successfully:
-```bash
-cargo test --test mpmc
-```
+## Settings and limits
 
-Output:
-```
-test mpmc_correctness_many_threads ... ok
-test mpmc_throughput_print ... ok
-```
+| Setting | Value |
+|---|---|
+| Chunk size | 32 MB |
+| Chunks at once | 32, or `ChannelBuilder::with_max_store_chunks` when the region is created (Rust only) |
+| Expiry | never |
+| Largest message | 32 MB minus 384 bytes |
 
-## Files Modified
+## Errors
 
-1. [src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs) - Added cleanup and shared backend initialization
-2. [src/MPMC/Buffer/Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs) - Added acknowledge_shared calls
-3. [src/Core/SharedMemory.rs](../src/Core/SharedMemory.rs) - Fixed macOS shared memory handling
+| Error | Meaning |
+|---|---|
+| `out of shared memory` | The limit is reached, or the system has no shared memory left. DMXP has already looked for leftovers. Retry after receivers catch up. |
+| `message is N bytes; the maximum is M` | It can never fit. |
+| `large message data is missing; message skipped` | The slot was fine but the data is gone. Receiving goes on with the next message. |
 
-## Files Already Supporting Shared Backend
+[OPERATIONS.md](OPERATIONS.md) has the C codes, the file names and how much memory to plan for.
 
-1. [src/Core/sfu/mod.rs](../src/Core/sfu/mod.rs) - BlobStoreBuilder with `with_shared_mode()` and `with_shared_attach()`
-2. Ring buffer already using `append_shared()` and `resolve()` methods
+## Tests
 
-## Notes
-
-- The shared backend is Unix-only (`#[cfg(unix)]`)
-- On macOS, POSIX shared memory is used via `shm_open`/`shm_unlink`
-- On Linux, both `/dev/shm` files and `memfd_create` are supported
-- The `OverflowHandle` is 24 bytes and ABI-stable (`#[repr(C)]`)
-
-## Verification
-
-To verify the implementation works:
-
-1. **Same-process**: Messages >1024 bytes should work in existing tests ✓
-2. **Cross-process**: Producer and consumer in separate processes can exchange large messages
-3. **Cleanup**: Orphaned shared memory files are cleaned up on next startup
-4. **No leaks**: Background cleanup removes old overflow data
-
-## Deployment
-
-### Starting a New System
-
-1. First process creates shared memory: `SharedMemoryAllocator::new()`
-2. Subsequent processes attach: `SharedMemoryAllocator::attach()`
-3. SFU cleanup runs automatically on first access
-4. Background cleanup runs every 100ms
-
-### Monitoring SFU Files
-
-```bash
-# Linux
-ls -lh /dev/shm/ | grep dmxp_ovf
-
-# macOS (POSIX shm is under /private/tmp/com.apple.launchd.*)
-ls -lh /tmp | grep dmxp_ovf
-```
-
-Expected files while overflow is active:
-- `/dev/shm/dmxp_ovf_ctrl` — Control file (128 bytes)
-- `/dev/shm/dmxp_ovf_data_N` — Data chunks (32 MB each)
-
-### Manual Cleanup
-
-```bash
-# Use the provided utility (repo root)
-./cleanup_shm
-
-# Or manually (Linux)
-rm -f /dev/shm/dmxp_ovf_*
-```
-
-## Future Improvements
-
-1. Add metrics/telemetry for SFU usage (chunk count, bytes stored, etc.)
-2. Make TTL and cleanup interval configurable
-3. Add explicit cross-process overflow tests to `tests/mpmc.rs`
-4. Add SFU statistics to TUI monitoring dashboard
+| File | What it checks |
+|---|---|
+| [store.rs](../tests/store.rs) | Which store a process gets, and who may change it |
+| [leftovers.rs](../tests/leftovers.rs) | Leftovers are freed, unread messages are not |
+| [cross_process_overflow_test.rs](../tests/cross_process_overflow_test.rs) | Large messages between processes |
+| [crash_stress.rs](../tests/crash_stress.rs) | Random kills under load |
