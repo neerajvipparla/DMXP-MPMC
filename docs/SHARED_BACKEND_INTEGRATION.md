@@ -1,3 +1,6 @@
+> **Historical note.** This file describes an old version of DMXP and is wrong about the
+> current code. See [ARCHITECTURE.md](ARCHITECTURE.md).
+
 # Shared Backend Integration Summary
 
 ## Problem
@@ -8,7 +11,7 @@ Integrated the new `SharedBackend` from the `stable-fragmented-buffer` crate, wh
 
 ## Changes Made
 
-### 1. Core Allocator ([src/Core/alloc/mod.rs](src/Core/alloc/mod.rs))
+### 1. Core Allocator ([src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs))
 
 **Added cleanup functionality:**
 - Added `CLEANUP_DONE` static flag to ensure cleanup happens only once per process
@@ -39,7 +42,7 @@ fn process_sfu_create() -> Arc<PinnedBlobStore> {
 }
 ```
 
-### 2. Ring Buffer Implementation ([src/MPMC/Buffer/Buffer_impl.rs](src/MPMC/Buffer/Buffer_impl.rs))
+### 2. Ring Buffer Implementation ([src/MPMC/Buffer/Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs))
 
 **Added acknowledgment for proper cleanup:**
 - Modified `dequeue()` method to call `acknowledge_shared()` after successfully resolving an overflow handle
@@ -62,7 +65,7 @@ match self.sfu.resolve(&handle) {
 }
 ```
 
-### 3. macOS Shared Memory Improvements ([src/Core/SharedMemory.rs](src/Core/SharedMemory.rs))
+### 3. macOS Shared Memory Improvements ([src/Core/SharedMemory.rs](../src/Core/SharedMemory.rs))
 
 **Fixed stale shared memory handling:**
 - Updated `MacOSSharedMemory::create()` to properly handle existing shared memory objects
@@ -123,7 +126,7 @@ Ring Buffer Slot: handle H (24 bytes)                    acknowledge_shared(hand
 
 ## Configuration
 
-### SFU Settings (in [src/Core/alloc/mod.rs](src/Core/alloc/mod.rs))
+### SFU Settings (in [src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs))
 - **Namespace**: `dmxp_ovf` → creates `/dev/shm/dmxp_ovf_ctrl` and `/dev/shm/dmxp_ovf_data_*`
 - **Chunk Size**: 32 MB per chunk
 - **TTL**: 30 seconds (default from `Config::default()`)
@@ -144,13 +147,13 @@ test mpmc_throughput_print ... ok
 
 ## Files Modified
 
-1. [src/Core/alloc/mod.rs](src/Core/alloc/mod.rs) - Added cleanup and shared backend initialization
-2. [src/MPMC/Buffer/Buffer_impl.rs](src/MPMC/Buffer/Buffer_impl.rs) - Added acknowledge_shared calls
-3. [src/Core/SharedMemory.rs](src/Core/SharedMemory.rs) - Fixed macOS shared memory handling
+1. [src/Core/alloc/mod.rs](../src/Core/alloc/mod.rs) - Added cleanup and shared backend initialization
+2. [src/MPMC/Buffer/Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs) - Added acknowledge_shared calls
+3. [src/Core/SharedMemory.rs](../src/Core/SharedMemory.rs) - Fixed macOS shared memory handling
 
 ## Files Already Supporting Shared Backend
 
-1. [src/Core/sfu/mod.rs](src/Core/sfu/mod.rs) - BlobStoreBuilder with `with_shared_mode()` and `with_shared_attach()`
+1. [src/Core/sfu/mod.rs](../src/Core/sfu/mod.rs) - BlobStoreBuilder with `with_shared_mode()` and `with_shared_attach()`
 2. Ring buffer already using `append_shared()` and `resolve()` methods
 
 ## Notes
