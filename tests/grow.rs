@@ -206,6 +206,7 @@ fn finish(blocked: mpsc::Receiver<Received>) -> Received {
 }
 
 /// Send on another thread, once. The result comes when `send` returns.
+#[cfg(debug_assertions)]
 fn send_elsewhere(producer: &Producer, message: Vec<u8>) -> mpsc::Receiver<io::Result<()>> {
     let (producer, (tx, rx)) = (producer.clone(), mpsc::channel());
     std::thread::spawn(move || {
