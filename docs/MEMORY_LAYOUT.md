@@ -1,4 +1,4 @@
-# Memory layout, version 2
+# Memory layout, version 3
 
 This is for people who work on DMXP or inspect a region. It is not a way to write your own
 client: a process that only reads and writes these bytes takes no lease and no claim cells, so
@@ -26,7 +26,7 @@ A band is `capacity * 1088` bytes rounded up to 128. Capacity is a power of two,
 | Offset | Type | Field |
 |---:|---|---|
 | 0 | u64 | `magic` = `0x444D58505F4D454D` |
-| 8 | u32 | `version` = 2 |
+| 8 | u32 | `version` = 3 |
 | 12 | u32 | `max_channels` |
 | 16 | u32 | `channel_count` |
 | 20 | atomic u32 | `state`: 0 empty, 1 initialising, 2 ready, 3 retired (reset) |
@@ -55,7 +55,7 @@ A band is `capacity * 1088` bytes rounded up to 128. Capacity is a power of two,
 | 24 | atomic u32 | `signal`, the word that receivers sleep on |
 | 28 | atomic u32 | `waiters` |
 | 32 | 96 bytes | `ext` (below) |
-| 128 | atomic u64, in 128 bytes | `tail` |
+| 128 | atomic u64, in 128 bytes | `tail`: position in the low 56 bits, then 7 bits of `growths`, then 1 bit "sealed" |
 | 256 | atomic u64, in 128 bytes | `head` |
 
 `ext`, with offsets from the start of the entry:
@@ -73,7 +73,14 @@ A band is `capacity * 1088` bytes rounded up to 128. Capacity is a power of two,
 | 72 | atomic u64 | `recovered_slots` |
 | 80 | atomic u64 | `corrupt_messages` |
 | 88 | atomic u64 | `dead_lettered` (unused) |
-| 96 | 32 bytes | reserved |
+| 96 | atomic u64 | `growths`, how often the channel has grown |
+| 104 | atomic u64 | `band_start`, the first position in the current ring |
+| 112 | atomic u64 | `old_band_offset` |
+| 120 | atomic u64 | `old_capacity` |
+
+`capacity` and `band_offset` describe the current ring. If `growths` is not 0, positions before
+`band_start` are in the old ring. The slot of a position is `position % capacity` of its ring. See
+[growth.rs](../src/Core/region/growth.rs).
 
 ## Slot (1088 bytes, aligned to 64)
 

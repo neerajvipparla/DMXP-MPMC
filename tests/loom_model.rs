@@ -36,7 +36,6 @@ enum Bug {
     SearchBeforeNoting,
     NoGrowthsInTail,
     NoSeal,
-    NoGrowthCheck,
 }
 
 // ── Claims ───────────────────────────────────────────────────────────────────
@@ -236,6 +235,8 @@ fn a_relaxed_operation_number_is_caught() {
 // ── Waking ───────────────────────────────────────────────────────────────────
 
 struct Channel {
+    /// Or `growths`: a receiver that only knows the old ring looks at that instead, and it changes
+    /// before there is a message in the new ring.
     published: AtomicU32,
     signal: AtomicU32,
     waiters: AtomicU32,
@@ -507,56 +508,4 @@ fn a_tail_that_does_not_count_growths_is_caught() {
 #[should_panic(expected = "a position was given out twice")]
 fn growing_without_a_seal_is_caught() {
     check_growing(Bug::NoSeal);
-}
-
-/// The channel grows and gets a message in the new ring, while a receiver that only knows the old
-/// one goes to sleep. As in `check_wakeup`, a missed wakeup is a deadlock.
-fn check_wakeup_after_growth(bug: Bug) {
-    loom::model(move || {
-        let channel = Arc::new(Channel {
-            published: AtomicU32::new(0), // `growths`; the message itself is in the new ring
-            signal: AtomicU32::new(0),
-            waiters: AtomicU32::new(0),
-            kernel: Mutex::new(()),
-            sleepers: Condvar::new(),
-        });
-        let message = Arc::new(AtomicU32::new(0));
-        let producer = {
-            let (channel, message) = (Arc::clone(&channel), Arc::clone(&message));
-            thread::spawn(move || {
-                channel.published.store(1, Release);
-                message.store(1, Release);
-                fence(SeqCst);
-                if channel.waiters.load(Relaxed) > 0 {
-                    channel.signal.fetch_add(1, Release);
-                    let _kernel = channel.kernel.lock().unwrap();
-                    channel.sleepers.notify_one();
-                }
-            })
-        };
-        let seen = channel.signal.load(Acquire);
-        channel.waiters.fetch_add(1, AcqRel);
-        fence(SeqCst);
-        // It finds nothing in the old ring, whatever happens.
-        if bug == Bug::NoGrowthCheck || channel.published.load(Acquire) == 0 {
-            let kernel = channel.kernel.lock().unwrap();
-            if channel.signal.load(Acquire) == seen {
-                drop(channel.sleepers.wait(kernel).unwrap());
-            }
-            assert_eq!(message.load(Acquire), 1, "woken for nothing");
-        }
-        channel.waiters.fetch_sub(1, AcqRel);
-        producer.join().unwrap();
-    });
-}
-
-#[test]
-fn no_wakeup_is_missed_when_the_channel_grows() {
-    check_wakeup_after_growth(Bug::None);
-}
-
-#[test]
-#[should_panic(expected = "deadlock")]
-fn sleeping_without_looking_at_growths_is_caught() {
-    check_wakeup_after_growth(Bug::NoGrowthCheck);
 }

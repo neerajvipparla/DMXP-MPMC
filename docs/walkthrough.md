@@ -53,7 +53,10 @@ DMXP expects the second one in a folder next to it.
 4. `commit` writes the slot, and `publish` updates its sequence number.
 5. `wake` wakes a receiver, if one sleeps.
 
-If the channel is full, `explain` checks whether a dead receiver is the cause. If so, it starts a
+If the channel has grown since this process last looked, `claim_tail` refuses, `update_view` looks
+up the new ring, and the send starts again ([growth.rs](../src/Core/region/growth.rs)).
+
+If the channel is full, `explain_full` checks whether a dead receiver is the cause. If so, it starts a
 repair. The caller gets `WouldBlock` in either case.
 
 ## Receiving
@@ -88,6 +91,7 @@ Waiting is in `Consumer::wait_until`: try, poll for 2 microseconds, then sleep i
 |---|---|
 | [region.rs](../tests/region.rs) | Safe startup, across processes |
 | [crash.rs](../tests/crash.rs) | A process killed or paused at every step |
+| [grow.rs](../tests/grow.rs) | Growing a channel in use, with crashes at every step |
 | [crash_stress.rs](../tests/crash_stress.rs) | Random kills under full load |
 | [loom_model.rs](../tests/loom_model.rs) | Models of the lock-free steps, in every order (`--features loom`) |
 | [ring_wakeup.rs](../tests/ring_wakeup.rs) | Waiting receivers wake promptly |

@@ -7,7 +7,9 @@ use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
 use dmxp_mpmc::Core::region::{ChannelInfo, Liveness, Region, Role};
 use dmxp_mpmc::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
 use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader, MAGIC_NUMBER, MAX_PROCESSES};
+use dmxp_mpmc::MPMC::Buffer::layout::{
+    ChannelEntry, GlobalHeader, LAYOUT_VERSION, MAGIC_NUMBER, MAX_PROCESSES,
+};
 use dmxp_mpmc::MPMC::ChannelBuilder;
 use serial_test::serial;
 use std::collections::HashSet;
@@ -193,7 +195,7 @@ fn other_versions_are_refused_and_left_alone() {
     }
     for result in [Region::open(&region.0, MB), Region::attach(&region.0)] {
         let err = result.err().unwrap();
-        let expected = DmxpError::IncompatibleVersion { found: 1, expected: 2 };
+        let expected = DmxpError::IncompatibleVersion { found: 1, expected: LAYOUT_VERSION };
         assert_eq!(dmxp_error(&err), &expected);
     }
     unsafe {
