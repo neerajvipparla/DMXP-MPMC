@@ -168,7 +168,7 @@ impl TestChild {
 
     /// Wait for the child to die, and return the signal that killed it.
     pub fn killed_by(&mut self) -> Option<i32> {
-        let deadline = Instant::now() + ANSWER_TIMEOUT;
+        let deadline = Instant::now() + PATIENCE;
         loop {
             if let Some(status) = self.process.try_wait().unwrap() {
                 return status.signal();

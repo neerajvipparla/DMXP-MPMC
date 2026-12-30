@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{until, TestChild, TestRegion, MB, PATIENCE};
+use common::{checked_id, read_log, until, TestChild, TestRegion, MB, PATIENCE};
 #[cfg(debug_assertions)]
 use common::NoSweeps;
 use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
@@ -12,7 +12,9 @@ use dmxp_mpmc::DmxpError;
 use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
 use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
+use std::collections::HashMap;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
@@ -1047,6 +1049,8 @@ fn senders_and_receivers_that_die_in_the_new_ring_block_nobody() {
         assert_eq!(victim.killed_by(), Some(libc::SIGKILL), "{step}");
         setup.producer.send([8; 10]).unwrap();
         assert_eq!(setup.receive_byte(), (8, 10), "{step}");
+        // A dead receiver's slot holds nobody up yet, so it may still be unrepaired.
+        until("the repair", || (setup.counters().recovered_slots == 1).then_some(()));
         let expected = ChannelCounters {
             lost_messages: receives as u64,
             recovered_slots: 1,
@@ -1203,4 +1207,234 @@ fn a_receiver_paused_on_the_way_to_sleep_finds_the_new_ring() {
         drop(child);
         setup.check_healthy(4, step);
     }
+}
+
+// ── Under load ───────────────────────────────────────────────────────────────
+
+const STRESS_SIZE: usize = 32 * MB;
+const FIRST: usize = 16;
+const LAST: usize = 4096;
+
+/// Processes that send and receive without end on channel 0, and write down the IDs.
+struct Load {
+    region: TestRegion,
+    logs: PathBuf,
+    started: u64,
+}
+
+impl Load {
+    fn new(tag: &str) -> Self {
+        let region = TestRegion::new(tag);
+        let logs = std::env::temp_dir().join(format!("dmxp_{}", region.0));
+        std::fs::create_dir_all(&logs).unwrap();
+        Self { region, logs, started: 0 }
+    }
+
+    /// A sender stops by itself after `lasting`, if given, and then answers.
+    fn start(&mut self, sends: bool, lasting: Option<Duration>) -> (TestChild, PathBuf) {
+        self.started += 1;
+        let log = self.logs.join(self.started.to_string());
+        let mut child = TestChild::with_region(&self.region, STRESS_SIZE);
+        if sends {
+            child.ok(&format!("producer 0 {FIRST}"));
+            let time = lasting.map_or(String::new(), |time| time.as_millis().to_string());
+            child.send(&format!("flood {} {} {time}", self.started, log.display()));
+        } else {
+            child.ok("consumer 0");
+            child.send(&format!("drain {}", log.display()));
+        }
+        (child, log)
+    }
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.logs);
+    }
+}
+
+/// Nothing damaged, nothing twice, and each consumer got each producer's messages in order.
+/// Returns every ID, sorted.
+fn check_received(logs: &[Vec<u64>]) -> Vec<u64> {
+    let mut all = Vec::new();
+    for ids in logs {
+        let mut last: HashMap<u64, u64> = HashMap::new();
+        for &id in ids {
+            assert_ne!(id, u64::MAX, "a damaged message");
+            if let Some(previous) = last.insert(id >> 32, id) {
+                assert!(previous < id, "{id:x} after {previous:x}");
+            }
+        }
+        all.extend_from_slice(ids);
+    }
+    all.sort_unstable();
+    let twice = all.windows(2).filter(|pair| pair[0] == pair[1]).count();
+    assert_eq!(twice, 0, "messages delivered twice");
+    all
+}
+
+fn logged(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |log| log.len() / 8)
+}
+
+#[test]
+#[serial]
+fn growing_under_load_delivers_everything_once_and_in_order() {
+    let mut load = Load::new("load");
+    let setup = Setup::over(TestRegion(load.region.0.clone()), STRESS_SIZE, FIRST);
+    let lasting = Duration::from_secs(9);
+    let start = Instant::now();
+    let mut senders: Vec<_> = (0..3).map(|_| load.start(true, Some(lasting))).collect();
+    let receivers: Vec<_> = (0..2).map(|_| load.start(false, None)).collect();
+    let mut grower = setup.grower("");
+
+    for (number, capacity) in std::iter::successors(Some(FIRST * 2), |c| (*c < LAST).then(|| c * 2)).enumerate() {
+        std::thread::sleep((Duration::from_millis(900) * (number as u32 + 1)).saturating_sub(start.elapsed()));
+        until("the old ring to be read", || {
+            let answer = grower.ask(&format!("grow 0 {capacity}"));
+            if answer.starts_with("error GrowthPending") {
+                return None;
+            }
+            assert_eq!(answer, capacity.to_string());
+            Some(())
+        });
+    }
+
+    let sent: Vec<u64> = senders
+        .iter_mut()
+        .flat_map(|(child, log)| {
+            assert_eq!(child.answer(), "ok", "a sender failed");
+            read_log(log)
+        })
+        .collect();
+    until("every message", || {
+        (receivers.iter().map(|(_, log)| logged(log)).sum::<u64>() >= sent.len() as u64).then_some(())
+    });
+    // Long enough for one too many to show.
+    std::thread::sleep(Duration::from_millis(100));
+    let received: Vec<Vec<u64>> = receivers
+        .into_iter()
+        .map(|(mut child, log)| {
+            child.kill();
+            read_log(&log)
+        })
+        .collect();
+    let received = check_received(&received);
+    let mut sent = sent;
+    sent.sort_unstable();
+    println!("{} messages across 8 growths", sent.len());
+    assert!(sent.len() > 2 * LAST, "too little load to mean anything");
+    assert!(received == sent, "{} sent, {} received", sent.len(), received.len());
+    assert_eq!(setup.info().capacity, LAST);
+    drop((senders, grower));
+    assert_eq!(setup.counters(), ChannelCounters::default());
+    assert_eq!(setup.unacknowledged(), 0);
+    setup.check_healthy(LAST, "after the load");
+}
+
+/// Like `crash_stress.rs`, with processes that grow the channel and die too.
+#[test]
+#[serial]
+fn growing_under_load_with_random_kills_loses_only_what_is_counted() {
+    const ROUNDS: usize = 5;
+    const ROUND: Duration = Duration::from_secs(2);
+    let seed = std::env::var("DMXP_STRESS_SEED").map_or_else(|_| fastrand::u64(..), |n| n.parse().unwrap());
+    println!("DMXP_STRESS_SEED={seed}");
+    let mut random = fastrand::Rng::with_seed(seed);
+    let mut load = Load::new("loadkill");
+    let setup = Setup::over(TestRegion(load.region.0.clone()), STRESS_SIZE, FIRST);
+    let marker = u64::MAX - 1;
+    let (mut wanted, mut grown, mut growers_died) = (FIRST * 2, 0, 0);
+
+    for round in 0..ROUNDS {
+        let before = setup.counters();
+        let mut workers: Vec<_> = (0..6).map(|i| (i < 3, load.start(i < 3, None))).collect();
+        let (mut sent, mut received) = (Vec::new(), Vec::new());
+        let mut killed = [0u64; 2];
+        let mut finish = |(sends, (mut child, log)): (bool, (TestChild, PathBuf))| {
+            child.kill();
+            killed[sends as usize] += 1;
+            if sends { sent.push(read_log(&log)) } else { received.push(read_log(&log)) }
+        };
+        let end = Instant::now() + ROUND;
+        let mut next_growth = Instant::now() + Duration::from_millis(random.u64(0..300));
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_micros(random.u64(0..30_000)));
+            let index = random.usize(..workers.len());
+            let sends = workers[index].0;
+            finish(std::mem::replace(&mut workers[index], (sends, load.start(sends, None))));
+
+            if Instant::now() < next_growth {
+                continue;
+            }
+            next_growth += Duration::from_millis(random.u64(200..800));
+            // Half of them die at a step of their own choosing (only in debug builds), some of
+            // the others whenever the kill happens to hit.
+            let step = if random.bool() {
+                ["prepared", "logged", "sealed", "filled", "recorded", "moved", "counted", "opened", "finished"]
+                    [random.usize(..9)]
+            } else {
+                ""
+            };
+            let mut grower = TestChild::with_failpoint(&load.region, STRESS_SIZE, &format!("grow.{step}"));
+            grower.send(&format!("grow 0 {wanted}"));
+            let patience = if step.is_empty() && random.bool() { random.u64(0..2000) } else { 2_000_000 };
+            match grower.try_answer(Duration::from_micros(patience)) {
+                Some(answer) if answer == wanted.to_string() => {
+                    grown += 1;
+                    wanted = LAST.min(wanted * 2);
+                }
+                Some(answer) => assert!(answer.starts_with("error GrowthPending"), "{answer}"),
+                None => growers_died += 1,
+            }
+        }
+        workers.into_iter().for_each(&mut finish);
+
+        // Nobody is left. What is queued must come out, and then the channel must work.
+        let mut rest = Vec::new();
+        until("room for the last message", || {
+            match setup.producer.send(marker.to_le_bytes()) {
+                Ok(()) => return Some(()),
+                Err(err) => assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}"),
+            }
+            if let Some(message) = setup.consumer.receive().unwrap() {
+                rest.push(checked_id(&message));
+            }
+            None
+        });
+        loop {
+            let message = setup.consumer.receive_timeout(PATIENCE).unwrap();
+            let message = message.expect("the channel is blocked for receivers");
+            if message == marker.to_le_bytes() {
+                break;
+            }
+            rest.push(checked_id(&message));
+        }
+        setup.expect_empty();
+        received.push(rest);
+        let seen = check_received(&received);
+
+        setup.mine.recover().unwrap();
+        let after = setup.counters();
+        let lost = after.lost_messages - before.lost_messages;
+        let recovered = after.recovered_slots - before.recovered_slots;
+        let sent: Vec<u64> = sent.into_iter().flatten().collect();
+        let missing = sent.iter().filter(|id| seen.binary_search(id).is_err()).count() as u64;
+        let context = format!("round {round}: {killed:?} killed, {after:?}");
+        // A consumer killed between receiving a message and writing it down also loses it.
+        assert!(missing <= lost + killed[0], "{context}: {missing} missing, {lost} counted");
+        assert!(lost <= killed[0], "{context}: each consumer holds one slot at most");
+        assert!(recovered <= killed[0] + killed[1], "{context}");
+        // A sender killed between sending a message and writing it down.
+        let unknown = seen.len() as u64 + missing - sent.len() as u64;
+        assert!(unknown <= killed[1], "{context}: {unknown} messages that nobody sent");
+        assert_eq!(after.corrupt_messages, 0, "{context}");
+        assert_eq!(setup.mine.processes().len(), 1, "{context}");
+        assert_eq!(setup.waiters(), 0, "{context}");
+    }
+    let capacity = setup.info().capacity;
+    println!("{grown} growths seen through, {growers_died} growers died, capacity {capacity}");
+    assert!(capacity >= FIRST << 3, "it hardly grew: {capacity}");
+    assert_eq!(setup.grow(LAST).unwrap(), LAST);
+    setup.check_healthy(LAST, "after the kills");
 }
