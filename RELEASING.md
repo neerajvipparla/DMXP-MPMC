@@ -1,0 +1,80 @@
+# Releasing
+
+Two crates, always in this order: `stable-fragmented-buffer` first, then `dmxp-mpmc`, which depends on it.
+A published version can be yanked but never replaced or removed, so do the checks first.
+
+Run these from the folder that holds both repositories side by side.
+
+## 1. Before publishing
+
+Both repositories are public at the URLs in their `Cargo.toml`, the release commits are on `main`, CI is
+green, and `git status` is clean in both.
+
+Set the release date in both `CHANGELOG.md` files (replace `unreleased`) and commit.
+
+## 2. Check that the names are free
+
+Run this now, not days ahead. `404` means free, `200` means taken. crates.io treats `-` and `_` as the same.
+
+```sh
+for name in stable-fragmented-buffer dmxp-mpmc; do
+  printf '%s: ' "$name"
+  curl -s -o /dev/null -w '%{http_code}\n' -A 'release-name-check' "https://crates.io/api/v1/crates/$name"
+done
+```
+
+If either is taken, stop. A new name has to go into `Cargo.toml`, the dependency lines and the docs.
+
+## 3. Log in
+
+Create a token at https://crates.io/settings/tokens (the account needs a verified email address), then:
+
+```sh
+cargo login
+```
+
+## 4. Publish `stable-fragmented-buffer`
+
+```sh
+cd stable-fragmented-buffer
+cargo test -- --test-threads=1
+cargo publish --dry-run
+cargo publish
+git tag v0.1.0
+git push origin v0.1.0
+cd ..
+```
+
+## 5. Publish `dmxp-mpmc`
+
+`cargo publish` in step 4 waits until the crate is in the index, so this can follow directly.
+
+```sh
+cd DMXP-MPMC
+cargo test -- --test-threads=1
+cargo publish --dry-run -p dmxp-mpmc
+cargo publish -p dmxp-mpmc
+git tag v0.1.0
+git push origin v0.1.0
+cd ..
+```
+
+`dmxp-tui` is marked `publish = false`.
+
+## 6. Check the result
+
+In an empty folder outside both repositories:
+
+```sh
+cargo new release-check
+cd release-check
+cargo add dmxp-mpmc@0.1.0
+cargo build
+```
+
+Then check that https://docs.rs/dmxp-mpmc and https://docs.rs/stable-fragmented-buffer built.
+
+## Later releases
+
+Raise the versions in `Cargo.toml`, including the `sfb` version in DMXP's dependency line when DMXP needs
+the newer store, add the changelog entries and repeat the steps above.
