@@ -133,6 +133,14 @@ impl SharedMemoryAllocator {
         self.region.remove_channel(&mut guard, channel_id)
     }
 
+    /// Make sure that a channel has at least `capacity` slots, while programs use it. No message
+    /// is lost or reordered. Returns the capacity that the channel has now. See
+    /// [`RegionCore::grow_channel`](crate::Core::region::RegionCore::grow_channel).
+    pub fn grow_channel(&self, channel_id: u32, capacity: usize) -> io::Result<usize> {
+        let mut guard = self.region.lock_admin()?;
+        self.region.grow_channel(&mut guard, channel_id, capacity)
+    }
+
     /// Bytes in use, including the tables and any gaps left by removed channels. If a
     /// channel's metadata is corrupt, nothing more can be allocated, so it's the whole region.
     pub fn used_memory(&self) -> usize {

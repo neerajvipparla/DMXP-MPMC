@@ -36,6 +36,7 @@ const DMXP_ERROR_DISCONNECTED: i32 = -10;
 const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
 const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
 const DMXP_ERROR_NOT_FOUND: i32 = -13;
+const DMXP_ERROR_BUSY: i32 = -14;
 
 /// Handle to a producer instance (opaque pointer)
 pub struct ProducerHandle {
@@ -149,6 +150,7 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::IncompatibleVersion { .. } | E::IncompatibleStore) => DMXP_ERROR_INCOMPATIBLE_VERSION,
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
         Some(E::RegionNotFound(_) | E::ChannelNotFound { .. }) => DMXP_ERROR_NOT_FOUND,
+        Some(E::GrowthPending { .. }) => DMXP_ERROR_BUSY,
         Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
         Some(
             E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery | E::StoreUnusable(_),

@@ -34,6 +34,9 @@ pub enum DmxpError {
     TableFull(&'static str),
     /// Other live processes are still using this.
     Busy(&'static str),
+    /// The channel has grown before, and messages from before that are still unread or being
+    /// received. Receive them before growing it again.
+    GrowthPending { channel: u32 },
     /// The handle was created before `fork()`; open a new one in the child.
     UsedAfterFork,
     /// The region was retired by a reset. Open a new handle.
@@ -57,7 +60,7 @@ impl DmxpError {
             Self::RegionNotFound(_) | Self::ChannelNotFound { .. } => K::NotFound,
             Self::IncompatibleVersion { .. } | Self::IncompatibleStore => K::Unsupported,
             Self::OutOfSharedMemory | Self::TableFull(_) => K::OutOfMemory,
-            Self::Busy(_) => K::ResourceBusy,
+            Self::Busy(_) | Self::GrowthPending { .. } => K::ResourceBusy,
             Self::UsedAfterFork | Self::StaleDelivery => K::Other,
         }
     }
@@ -104,6 +107,11 @@ impl fmt::Display for DmxpError {
             Self::OutOfSharedMemory => write!(f, "out of shared memory"),
             Self::TableFull(what) => write!(f, "too many {what}"),
             Self::Busy(what) => write!(f, "{what} is in use by a live process"),
+            Self::GrowthPending { channel } => write!(
+                f,
+                "channel {channel} still holds messages from before it last grew; \
+                 receive them before growing it again"
+            ),
             Self::UsedAfterFork => write!(f, "handle was created before fork(); open a new one"),
             Self::RegionReset => write!(f, "the region was reset; open it again"),
             Self::DeliveryModeMismatch => write!(f, "wrong delivery mode for this channel"),

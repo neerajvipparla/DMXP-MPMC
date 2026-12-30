@@ -17,6 +17,7 @@ mod channels;
 pub mod claims;
 pub(crate) mod failpoint;
 mod fork;
+mod growth;
 mod leftovers;
 mod locks;
 pub mod maintenance;
