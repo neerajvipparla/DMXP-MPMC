@@ -93,6 +93,7 @@ def library() -> c.CDLL:
         ("dmxp_consumer_new", handle, [c.c_uint32]),
         ("dmxp_consumer_receive_ext", code, [handle, c.c_int32, c.c_char_p, psize, pmeta]),
         ("dmxp_consumer_peek_timeout", code, [handle, c.c_int32, c.c_char_p, psize, pmeta]),
+        ("dmxp_consumer_disconnected", code, [handle]),
         ("dmxp_consumer_free", None, [handle]),
     ]:
         function = getattr(lib, name)

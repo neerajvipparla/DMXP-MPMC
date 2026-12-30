@@ -61,8 +61,8 @@ Failures raise `DMXPError`, with the library's message and its code in `.code` (
 `dmxp.ERROR_CHANNEL_FULL`). `receive()` with no timeout raises `ERROR_DISCONNECTED` 5 seconds
 after the last producer is gone. Threads may share a producer or a consumer.
 
-Set `DMXP_REGION` to give a group of programs a queue of their own. `DMXP_LIB` loads another
-build of the library.
+Set `DMXP_REGION` to give a group of programs a queue of their own, and `DMXP_REGION_SIZE` (for
+example `64M`) to choose the size of a new one. `DMXP_LIB` loads another build of the library.
 
 ## Limits
 
@@ -71,8 +71,7 @@ build of the library.
 - **All programs that share a queue must be trusted.** Any of them can read, change or damage it.
 - **Linux and macOS only.**
 - **After `fork()`, the child must open its own handles.** Inherited ones raise `DMXPError`.
-- `receive()` and `peek()` with `timeout=None` can't be interrupted by Ctrl-C or ended by
-  `close()` from another thread. Pass a timeout and loop if you need that.
+- **Ctrl-C ends a waiting `receive()`**, but if a message arrives at that very moment, it can be lost.
 
 ## Tests
 

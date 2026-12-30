@@ -22,8 +22,6 @@ use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-const SHM_SIZE: usize = 128 * 1024 * 1024;
-
 // Error codes. Keep in step with include/dmxp.h; never renumber.
 const DMXP_SUCCESS: i32 = 0;
 const DMXP_ERROR_NULL_POINTER: i32 = -1;
@@ -215,7 +213,7 @@ pub unsafe extern "C" fn dmxp_last_error(buf: *mut c_char, len: usize) -> usize 
 #[no_mangle]
 pub extern "C" fn dmxp_channel_count() -> i32 {
     guard(DMXP_ERROR_INTERNAL, || {
-        match SharedMemoryAllocator::attach(SHM_SIZE) {
+        match SharedMemoryAllocator::attach(0) {
             Ok(allocator) => allocator.channel_count() as i32,
             // -1 predates the error codes; keep it unless the cause is specific.
             Err(e) => {
@@ -244,7 +242,7 @@ pub unsafe extern "C" fn dmxp_list_channels(
         if out_count.is_null() {
             return null_argument();
         }
-        let allocator = match SharedMemoryAllocator::attach(SHM_SIZE) {
+        let allocator = match SharedMemoryAllocator::attach(0) {
             Ok(allocator) => allocator,
             Err(e) => return fail_io(&e),
         };
@@ -621,6 +619,26 @@ pub unsafe extern "C" fn dmxp_consumer_peek_timeout(
             Ok(None) => DMXP_ERROR_EMPTY,
             Err(e) => fail_io(&e),
         }
+    })
+}
+
+/// Whether nothing is left to receive and no live process has a producer for the channel.
+/// Returns 1 or 0, or a negative error code.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_consumer_new`.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_consumer_disconnected(handle: *mut ConsumerHandle) -> i32 {
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or valid, per this function's contract.
+        let Some(handle) = (unsafe { handle.as_ref() }) else {
+            return null_argument();
+        };
+        if let Err(e) = handle.inner.check_usable() {
+            return fail_io(&e);
+        }
+        let pending = handle.pending_len.load(Ordering::Acquire) > 0;
+        i32::from(!pending && handle.inner.is_disconnected())
     })
 }
 

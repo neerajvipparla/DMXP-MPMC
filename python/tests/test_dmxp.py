@@ -7,6 +7,7 @@ Prefix PYTHONPATH=python/src to test the checkout instead.
 
 import faulthandler
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -105,10 +106,28 @@ class Timeouts(Case):
                 self.consumer.receive(timeout)
 
     def test_disconnected(self):
+        self.producer.send(b"last")
         self.producer.close()
+        self.assertEqual(self.payload(None), b"last")
+        start = time.monotonic()
         with self.assertRaises(DMXPError) as raised:
             self.consumer.receive()
         self.assertEqual(raised.exception.code, dmxp.ERROR_DISCONNECTED)
+        self.assertTrue(4.9 <= time.monotonic() - start < 8)
+
+    def test_a_restarting_producer_is_waited_for(self):
+        self.producer.close()
+        back = []
+
+        def restart():
+            back.append(Producer(self.channel))
+            back[0].send(b"back")
+
+        timer = threading.Timer(1, restart)
+        timer.start()
+        self.assertEqual(self.payload(None), b"back")
+        timer.join(5)
+        back[0].close()
 
 
 class Errors(Case):
@@ -198,17 +217,10 @@ class Closing(Case):
             thread.start()
             time.sleep(0.3)
             consumer.close()
-            if timeout is None:
-                # The call keeps the handle until a message ends it.
-                self.assertIsNotNone(consumer._ptr)
-                self.producer.send(b"wake")
             thread.join(5)
             self.assertFalse(thread.is_alive())
             self.assertIsNone(consumer._ptr)
-            if timeout is None:
-                self.assertEqual(outcome[0][0], b"wake")
-            else:
-                self.assertIn("closed", str(outcome[0]))
+            self.assertIn("closed", str(outcome[0]))
 
 
 class Threads(Case):
@@ -267,8 +279,33 @@ with dmxp.Consumer(int(sys.argv[1])) as requests, dmxp.Producer(int(sys.argv[2])
 """
 
 
+WAIT_FOREVER = """
+import sys, dmxp
+with dmxp.Consumer(int(sys.argv[1])) as consumer:
+    print("ready", flush=True)
+    try:
+        getattr(consumer, sys.argv[2])(None)
+    except KeyboardInterrupt:
+        print("stopped")
+"""
+
+
 class Processes(Case):
     channel = 8
+
+    def test_ctrl_c_ends_a_wait_without_timeout(self):
+        for call in ("receive", "peek"):
+            child = subprocess.Popen(
+                [sys.executable, "-c", WAIT_FOREVER, str(self.channel), call],
+                stdout=subprocess.PIPE, text=True,
+            )
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(child.kill)
+            self.assertEqual(child.stdout.readline(), "ready\n")
+            time.sleep(0.3)
+            child.send_signal(signal.SIGINT)
+            self.assertEqual(child.communicate(timeout=5)[0], "stopped\n")
+            self.assertEqual(child.returncode, 0)
 
     def test_two_processes(self):
         with Producer(9) as replies_keepalive, Consumer(9) as replies:

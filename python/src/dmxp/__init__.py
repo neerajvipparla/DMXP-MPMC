@@ -4,8 +4,8 @@
         producer.send(b"hello")
         payload, meta = consumer.receive(timeout=1.0)
 
-The environment variable DMXP_REGION picks the shared-memory region. All programs that
-share a region must trust each other.
+The environment variable DMXP_REGION picks the shared-memory region, and DMXP_REGION_SIZE
+(such as "64M") the size of a new one. All programs that share a region must trust each other.
 """
 
 from __future__ import annotations
@@ -49,8 +49,10 @@ __all__ = [
 
 Data = Union[str, bytes, bytearray, memoryview]
 
-# Timed waits are split into slices this long, so that Ctrl-C and close() are noticed.
+# Waits are split into slices this long, so that Ctrl-C and close() are noticed.
 _SLICE_MS = 100
+# How long a wait without a timeout goes on when there is no producer; it may be restarting.
+_DISCONNECT_AFTER = 5.0
 _BUFFER_SIZE = 4096
 
 # Bumped in a forked child, which must not use (or lock) the handles it inherited.
@@ -66,7 +68,7 @@ os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 def channel_count() -> int:
-    """The number of channels in the region (creating the region if needed)."""
+    """The number of channels in the region, which must exist."""
     count = library().dmxp_channel_count()
     if count < 0:
         raise DMXPError(last_error(), count)
@@ -216,7 +218,7 @@ class Consumer(_Handle):
 
         timeout is in seconds; 0 doesn't wait. None waits for as long as there is a
         producer, and raises DMXPError(ERROR_DISCONNECTED) 5 seconds after the last one
-        is gone. A wait with timeout=None can't be interrupted by Ctrl-C or close().
+        is gone. Ctrl-C and close() end any wait within about 0.1 seconds.
         """
         return self._read("dmxp_consumer_receive_ext", timeout)
 
@@ -227,8 +229,8 @@ class Consumer(_Handle):
     def _read(self, function: str, timeout: Optional[float]) -> Optional[Tuple[bytes, Meta]]:
         if timeout is not None and not timeout >= 0:  # also refuses NaN
             raise ValueError(f"timeout must be None or at least 0 seconds, not {timeout}")
-        forever = timeout is None or timeout == math.inf
-        deadline = math.inf if forever else time.monotonic() + timeout  # type: ignore[operator]
+        deadline = math.inf if timeout is None else time.monotonic() + timeout
+        alone_since: Optional[float] = None
         call = getattr(self._lib, function)
         # Taken out while in use, so that a signal handler can't write into it.
         buf = self._local.__dict__.pop("buf", None) or c.create_string_buffer(_BUFFER_SIZE)
@@ -237,11 +239,8 @@ class Consumer(_Handle):
         handle = self._acquire()
         try:
             while True:
-                if forever:
-                    millis = -1
-                else:
-                    left = max(0.0, deadline - time.monotonic())
-                    millis = math.ceil(min(left * 1000, _SLICE_MS))
+                left = max(0.0, deadline - time.monotonic())
+                millis = math.ceil(min(left * 1000, _SLICE_MS))
                 length.value = len(buf)
                 code = call(handle, millis, buf, c.byref(length), c.byref(meta))
                 if code == SUCCESS:
@@ -256,6 +255,16 @@ class Consumer(_Handle):
                     return None
                 if self._closed:
                     raise DMXPError("the consumer is closed")
+                if deadline == math.inf:
+                    alone = self._lib.dmxp_consumer_disconnected(handle)
+                    if alone < 0:
+                        raise DMXPError(last_error(), alone)
+                    now = time.monotonic()
+                    alone_since = (now if alone_since is None else alone_since) if alone else None
+                    if alone_since is not None and now - alone_since >= _DISCONNECT_AFTER:
+                        raise DMXPError(
+                            "channel is empty and has no live producer", ERROR_DISCONNECTED
+                        )
         finally:
             self._local.buf = buf
             self._release()

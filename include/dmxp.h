@@ -132,6 +132,14 @@ int32_t dmxp_consumer_peek_timeout(ConsumerHandle *handle,
                                    FFIMessageMeta *out_meta);
 
 /*
+ * 1 if the channel is empty and no live process has a producer for it now, 0 if
+ * not, or a negative error code. For callers that wait in short steps, to be able
+ * to stop, but want to notice when the producers are gone. They may be restarting,
+ * so give them a few seconds. Opens files: don't call it for every message.
+ */
+int32_t dmxp_consumer_disconnected(ConsumerHandle *handle);
+
+/*
  * NULL is allowed. A message still held because no buffer was large enough is
  * discarded (dmxp_last_error() then says so), so receive it first.
  */
