@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-30)
 
 First public beta. The API, the C ABI and the shared-memory layout may still change.
 

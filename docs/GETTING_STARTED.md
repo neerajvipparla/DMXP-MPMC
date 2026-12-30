@@ -5,27 +5,17 @@ Two programs on one machine pass messages: one sends, one receives. First in Rus
 ## What you need
 
 - Linux or macOS.
-- [Rust](https://rustup.rs) 1.83 or later. Python also needs it, to build the library.
+- For Rust: [Rust](https://rustup.rs) 1.83 or later.
 - For Python: Python 3.9 or later.
-
-The packages are not published yet, so you build from source. Make an empty folder and clone
-both repositories into it, side by side:
-
-```sh
-git clone https://github.com/neerajvipparla/DMXP-MPMC
-git clone https://github.com/neerajvipparla/stable-fragmented-buffer
-```
-
-Run the commands below from that folder.
 
 ## Rust
 
-Make a project next to the two repositories:
+Make a project:
 
 ```sh
 cargo new hello-dmxp
 cd hello-dmxp
-cargo add dmxp-mpmc --path ../DMXP-MPMC
+cargo add dmxp-mpmc
 mkdir src/bin
 ```
 
@@ -89,13 +79,21 @@ The messages waited in shared memory after the sender had exited.
 
 ## Python
 
-Install the package in a virtual environment. Start in the folder with the two repositories.
-The install compiles the library, which needs Rust.
+Install the package in a virtual environment:
 
 ```sh
 python3 -m venv venv
 . venv/bin/activate
-pip install --upgrade pip    # 21.3 or later is needed
+pip install --upgrade pip
+pip install dmxp
+```
+
+If pip finds no `dmxp` for your system, build it from source instead. That needs Rust and
+pip 21.3 or later:
+
+```sh
+git clone https://github.com/neerajvipparla/DMXP-MPMC
+git clone https://github.com/neerajvipparla/stable-fragmented-buffer
 pip install ./DMXP-MPMC/python
 ```
 
@@ -156,10 +154,13 @@ To let programs start in any order, see [Start in any order](GUIDE.md#start-in-a
 
 ## Reset
 
-A reset deletes the region: all channels and all messages. Stop your programs first. Then run
-this from `DMXP-MPMC`:
+A reset deletes the region: all channels and all messages. Stop your programs first. The tool
+for it is in the source code and needs Rust:
 
 ```sh
+git clone https://github.com/neerajvipparla/DMXP-MPMC
+git clone https://github.com/neerajvipparla/stable-fragmented-buffer
+cd DMXP-MPMC
 cargo run --release --example reset_region
 ```
 

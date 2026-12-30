@@ -7,11 +7,17 @@ Python 3.9 or later, Linux and macOS. No runtime dependencies.
 
 ## Install
 
-`dmxp` is not on PyPI yet. Build a wheel from a checkout, which needs
-[Rust](https://rustup.rs), pip 21.3 or later (`python3 -m pip install --upgrade pip`) and the
-`stable-fragmented-buffer` repository next to this one:
+```sh
+pip install dmxp
+```
+
+If pip finds no package for your system, build one from source. That needs
+[Rust](https://rustup.rs) and pip 21.3 or later (`python3 -m pip install --upgrade pip`):
 
 ```sh
+git clone https://github.com/neerajvipparla/DMXP-MPMC
+git clone https://github.com/neerajvipparla/stable-fragmented-buffer
+cd DMXP-MPMC
 pip wheel ./python --no-deps -w dist
 pip install dist/dmxp-*.whl
 ```

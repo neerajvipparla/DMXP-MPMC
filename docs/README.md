@@ -4,7 +4,7 @@ Start with the [project README](../README.md).
 
 | File | Contents |
 |---|---|
-| [GETTING_STARTED.md](GETTING_STARTED.md) | Build from source and pass messages between two programs |
+| [GETTING_STARTED.md](GETTING_STARTED.md) | Install DMXP and pass messages between two programs |
 | [GUIDE.md](GUIDE.md) | Common tasks, with examples |
 | [API.md](API.md) | The Rust, Python and C calls |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, causes and fixes |
