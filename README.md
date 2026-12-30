@@ -78,7 +78,7 @@ More in [python/README.md](python/README.md).
 
 ## Concepts
 
-- **Region**: one block of shared memory with up to 256 channels. The default one is 128 MB. Choose another with the `DMXP_REGION` environment variable.
+- **Region**: one block of shared memory with up to 256 channels. The default one is 128 MB, or less in a container with little shared memory. The environment variables `DMXP_REGION` and `DMXP_REGION_SIZE` choose another name and size.
 - **Channel**: a queue with a fixed number of slots, 1024 by default. Its ID is 0 to 255. Messages are taken in the order in which they were sent.
 - **Large messages**: a message over 921 bytes is kept in a separate shared-memory store.
 
@@ -102,7 +102,6 @@ The other processes carry on. DMXP notices dead processes by itself and repairs 
 - After `fork()`, the child must open its own handles.
 - It is a beta: the memory layout can change between versions, and all processes sharing a region must run the same version.
 - At most 128 processes and 1024 threads per region.
-- C and Python cannot set the region size.
 
 ## Speed
 

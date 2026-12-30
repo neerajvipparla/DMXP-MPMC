@@ -1,12 +1,12 @@
 use super::{Consumer, Producer, DISCONNECT_AFTER};
 use crate::Core::alloc::SharedMemoryAllocator;
 use crate::Core::sfu::DEFAULT_MAX_CHUNKS;
-use crate::Core::region::{CreateOptions, Region, RegionName, Role};
+use crate::Core::region::{default_region_size, CreateOptions, Region, RegionName, Role};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub struct ChannelBuilder {
-    buffer_size: usize,
+    buffer_size: Option<usize>,
     channel_id: u32,
     capacity: usize,
     region: Option<String>,
@@ -17,7 +17,7 @@ pub struct ChannelBuilder {
 impl Default for ChannelBuilder {
     fn default() -> Self {
         Self {
-            buffer_size: 128 * 1024 * 1024, // 128MB default
+            buffer_size: None,              // DMXP_REGION_SIZE, or 128 MB
             channel_id: 0,                  // Default channel ID
             capacity: 1024,                 // Default capacity
             region: None,                   // DMXP_REGION, or the default region
@@ -32,9 +32,10 @@ impl ChannelBuilder {
         Self::default()
     }
 
-    /// Size of the region in bytes. Only matters if this call creates the region.
+    /// Size of the region in bytes. Only matters if this call creates the region. The default
+    /// is [`default_region_size`](crate::Core::region::default_region_size).
     pub fn with_buffer_size(mut self, size: usize) -> Self {
-        self.buffer_size = size;
+        self.buffer_size = Some(size);
         self
     }
 
@@ -86,7 +87,7 @@ impl ChannelBuilder {
     /// existing ones keep their size and capacity.
     pub fn build_producer(self) -> std::io::Result<Producer> {
         let options = CreateOptions {
-            size: self.buffer_size,
+            size: self.buffer_size.map_or_else(default_region_size, Ok)?,
             max_store_chunks: self.max_store_chunks,
         };
         let region = Region::open_with(&self.region_name()?, Some(options))?;

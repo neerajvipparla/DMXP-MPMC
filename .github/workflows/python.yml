@@ -90,6 +90,23 @@ jobs:
               '
           done
 
+      # Docker gives 64 MB of shared memory unless told otherwise.
+      - name: Use it in a container with default settings (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE/dist:/dist:ro" python:3.13-slim sh -euc '
+            pip install --no-index /dist/*.whl
+            python - <<EOF
+          import dmxp
+          with dmxp.Producer(1) as producer, dmxp.Consumer(1) as consumer:
+              for message in (b"small", b"x" * 1_000_000):
+                  producer.send(message)
+                  assert consumer.receive(5)[0] == message
+          print("ok")
+          EOF
+            df -h /dev/shm
+          '
+
       - uses: actions/setup-python@v6
         if: runner.os == 'macOS'
         with:

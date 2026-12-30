@@ -5,6 +5,7 @@
 | Variable | Effect |
 |---|---|
 | `DMXP_REGION` | Region to use when the code does not name one. 1 to 40 bytes. Unset or empty means `default`. |
+| `DMXP_REGION_SIZE` | Size of a new region when the code does not give one: bytes, or a number with `K`, `M` or `G`. At least `1M`. |
 | `SFB_HUGEPAGES` | `1` asks for huge pages for the large-message store. |
 
 Processes talk only if they use the same region, as the same user.
@@ -29,7 +30,8 @@ The region and its messages stay after all programs exit, until a reset or a reb
 
 ## Memory
 
-A new region is 128 MB. A channel of 1024 slots takes about 1.1 MB, so the default region
+A new region is 128 MB unless the code or `DMXP_REGION_SIZE` says otherwise. On Linux, if
+`/dev/shm` is smaller than 512 MB, the default is a quarter of it. A channel of 1024 slots takes about 1.1 MB, so the default region
 holds about 120 such channels. Large messages use 32 MB chunks outside the region, at most 32
 chunks (1 GB) unless the Rust creator chose another limit. Unread messages never expire.
 
@@ -37,8 +39,9 @@ Sizes are fixed when the region is created. To change one, reset the region.
 
 ## Containers
 
-On Linux everything is in `/dev/shm`. Docker gives a container 64 MB, which is less than one
-default region, so opening it fails with `out of shared memory`. Give more:
+On Linux everything is in `/dev/shm`. Docker gives a container 64 MB. DMXP starts with that, but
+the region is only 16 MB (about 14 channels of 1024 slots), and there is room for one 32 MB chunk
+of large messages. For more than light use, give it more:
 
 ```sh
 docker run --shm-size=2g your-image
