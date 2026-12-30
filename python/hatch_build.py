@@ -21,7 +21,10 @@ class CustomBuildHook(BuildHookInterface):
         repo = Path(self.root).parent
         manifest = repo / "Cargo.toml"
         if not manifest.exists():
-            raise RuntimeError(f"{manifest} not found: build dmxp from a checkout of its repository")
+            raise RuntimeError(
+                f"{manifest} not found: build dmxp from a checkout of its repository, "
+                "with pip 21.3 or later (older ones copy this folder elsewhere first)"
+            )
 
         env = dict(os.environ)
         machine = platform.machine()

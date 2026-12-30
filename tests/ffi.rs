@@ -561,7 +561,7 @@ fn c_program_built_against_the_header_runs() {
 }
 
 // ---------------------------------------------------------------------------
-// Python wrapper (tests_py/dmxp.py)
+// Python package (python/)
 // ---------------------------------------------------------------------------
 
 /// Rust sends, a Python process echoes each message back, Rust compares.

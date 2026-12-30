@@ -36,7 +36,7 @@ git clone https://github.com/neerajvipparla/DMXP-MPMC
 git clone https://github.com/neerajvipparla/stable-fragmented-buffer
 cd DMXP-MPMC
 cargo build --release
-pip install ./python
+pip install ./python   # needs pip 21.3 or later
 ```
 
 The C library is `target/release/libdmxp_mpmc.so` (`.dylib` on macOS). The header is [include/dmxp.h](include/dmxp.h).
@@ -70,8 +70,11 @@ from dmxp import Consumer, Producer
 
 with Producer(7) as producer, Consumer(7) as consumer:
     producer.send(b"hello")
-    print(consumer.receive())
+    payload, meta = consumer.receive()
+    print(payload.decode())
 ```
+
+More in [python/README.md](python/README.md).
 
 ## Concepts
 

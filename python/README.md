@@ -8,7 +8,8 @@ Python 3.9 or later, Linux and macOS. No runtime dependencies.
 ## Install
 
 `dmxp` is not on PyPI yet. Build a wheel from a checkout, which needs
-[Rust](https://rustup.rs) and the `stable-fragmented-buffer` repository next to this one:
+[Rust](https://rustup.rs), pip 21.3 or later (`python3 -m pip install --upgrade pip`) and the
+`stable-fragmented-buffer` repository next to this one:
 
 ```sh
 pip wheel ./python --no-deps -w dist

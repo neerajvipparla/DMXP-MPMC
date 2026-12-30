@@ -10,3 +10,4 @@ First public beta. The API, the C ABI and the shared-memory layout may still cha
 - Large messages go through `stable-fragmented-buffer`.
 - Recovery when a process using the queue dies.
 - A C interface (`include/dmxp.h`, built as a `cdylib`).
+- A Python package, `dmxp`.

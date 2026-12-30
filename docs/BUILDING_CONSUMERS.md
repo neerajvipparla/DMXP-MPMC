@@ -67,8 +67,11 @@ from dmxp import Consumer, Producer
 
 with Producer(7) as producer, Consumer(7) as consumer:
     producer.send(b"hello")
-    print(consumer.receive())
+    payload, meta = consumer.receive()
+    print(payload.decode())
 ```
+
+See [python/README.md](../python/README.md) for the rest.
 
 ## Rust
 
