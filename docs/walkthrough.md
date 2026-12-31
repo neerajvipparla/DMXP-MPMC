@@ -48,7 +48,8 @@ DMXP expects the second one in a folder next to it.
 `Producer::send` calls `RingBuffer::try_enqueue`:
 
 1. `begin` checks that the region is still valid and takes this thread's claim cell.
-2. `store_body` puts a large message in the store.
+2. For a large message, `announce_storing` notes that in the claim cell, and `store_body` copies it
+   into the store.
 3. `claim_tail` announces the position in the claim cell, then moves `tail`.
 4. `commit` writes the slot, and `publish` updates its sequence number.
 5. `wake` wakes a receiver, if one sleeps.
@@ -65,7 +66,8 @@ repair. The caller gets `WouldBlock` in either case.
 
 1. `claim_head` announces the position, then moves `head`.
 2. `decode` checks the slot and copies the message out, from the store if it is large.
-3. `release` frees the slot for senders.
+3. A large message is acknowledged to the store (`acknowledge_shared`).
+4. `release` frees the slot for senders.
 
 A slot that recovery marked as abandoned is skipped. A damaged message is returned as an error
 once, and receiving goes on after it.

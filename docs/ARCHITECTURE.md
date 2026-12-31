@@ -6,6 +6,8 @@ Details and the reasons for them are in the module documentation under
 
 ## Parts
 
+<img src="diagrams/overview.svg" width="100%" alt="Programs in Rust, C or Go, and Python each load the DMXP library and map the same region of shared memory; there is no server. The region holds, in this order, the header and channel table, the process table, the claim cells, the recovery log, a reserved area and the channel rings. Messages over 921 bytes are kept in a separate shared-memory store made of a control file and 32 MB chunks, and the ring slot holds a handle to them. Lock files outside the region show which processes are alive.">
+
 | Part | What it holds | Code |
 |---|---|---|
 | Region | header, channel table, process table, claim cells, recovery log, channel bands | [layout.rs](../src/MPMC/Buffer/layout.rs) |
@@ -19,22 +21,27 @@ A region has a name (`default` unless set). Regions share nothing.
 A channel is a ring of 1088-byte slots with two counters: `tail` (next to send) and `head`
 (next to receive). Each slot has a sequence number that says whether it is free or holds a message.
 
+<img src="diagrams/message.svg" width="100%" alt="The life of one message in a channel ring, drawn with 8 slots. Head is 10 and tail is 13: positions 10 to 12 hold unread messages with sequence numbers 11 to 13, and the other slots are free. The message being followed goes to position 13 in slot 5. To send, a thread writes its claim cell, moves tail to 14, writes the slot, sets the sequence to 14, then clears the claim cell and wakes a sleeping receiver. To receive it, a thread writes its claim cell, moves head to 14, copies the message out, sets the sequence to 21, then clears the claim cell. A message of up to 921 bytes is in the slot; a larger one is copied to the store first and the slot holds a 24-byte handle.">
+
 To send, a thread:
 
 1. notes in its claim cell which position it is about to take;
 2. moves `tail` forward with a compare-and-swap;
 3. writes the message into the slot;
 4. publishes it by updating the slot's sequence number;
-5. wakes a sleeping receiver if there is one.
+5. clears its claim cell, and wakes a sleeping receiver if there is one.
 
 Receiving is the same with `head`: claim, copy the message out, release the slot. No lock is
 taken on this path. A receiver on an empty channel polls for 2 microseconds and then sleeps
 (futex on Linux, `os_sync_wait_on_address` on macOS, or `__ulock` before macOS 14.4).
 
 A message of 921 bytes or less is stored in the slot. A larger one is written to the store,
-and the slot holds a 24-byte handle. The data is copied in by the sender and copied out by the receiver.
+and the slot holds a 24-byte handle. The data is copied in by the sender, before it takes a slot,
+and copied out by the receiver, which acknowledges it before it releases the slot.
 
 ## Growing a channel
+
+<img src="diagrams/growth.svg" width="100%" alt="A channel that grew from 4 to 8 slots has two rings. band_start is 10: positions below 10 are in the old ring, and 10 and above are in the new one. Head is 8, so receivers take positions 8 and 9 from the old ring before position 10 from the new ring. Tail is 11, so senders write only into the new ring. Nothing is copied or moved.">
 
 A channel can get more slots while it is in use. It gets a second, larger ring, and nothing is
 moved: new messages go into the new ring, and receivers empty the old one first.
@@ -66,8 +73,10 @@ A dead process can leave a slot claimed and unfinished, which would block its ch
 Recovery runs when a region is opened, about every 500 ms while it is open, and when a sender
 or receiver is stuck.
 
-- Claimed for sending: publish a marker that receivers skip.
-- Claimed for receiving: free the slot and count one lost message.
+<img src="diagrams/recovery.svg" width="100%" alt="A process dies and the kernel releases the lock on its lease file. Another process can then take that lock, so it knows the owner is dead, and under admin.lock it repairs the slots the dead process had claimed. A slot claimed for sending but not published gets a skip marker, so receivers pass over it. A slot claimed for receiving but not released is freed and one lost message is counted. Each repair is written to the recovery log first, so another process can finish it.">
+
+- Claimed for sending, not published: publish a marker that receivers skip.
+- Claimed for receiving, not released: free the slot and count one lost message.
 
 The claim cells tell an abandoned slot from a slow one. Each repair is written to the recovery
 log first, so it can be finished if the repairing process dies too. See
