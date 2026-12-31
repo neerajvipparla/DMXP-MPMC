@@ -7,8 +7,8 @@ you see.
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| Cargo cannot find `../stable-fragmented-buffer` | The second repository is not next to `DMXP-MPMC`. | Clone both into one folder. See [Install](../README.md#install). |
-| `pip install dmxp` finds no package | There is none for your system. | [Build from source](GETTING_STARTED.md#python). |
+| Cargo cannot find `../stable-fragmented-buffer` | The second repository is not next to `DMXP-MPMC`. | Clone both into one folder. See [Try it](../README.md#try-it). |
+| `pip install dmxp` or `cargo add dmxp-mpmc` finds no package | DMXP is not published yet. | [Install from source](GETTING_STARTED.md#get-the-source). |
 | `pip install` says `Cargo.toml not found: build dmxp from a checkout` | pip is older than 21.3, or you copied only the `python` folder. | `pip install --upgrade pip`, then install from the checkout. |
 | `libdmxp_mpmc... not found: run cargo build --release or set DMXP_LIB` | Python runs from a checkout and the library is not built. | Build it, or set `DMXP_LIB` to the library file. |
 | `cannot load the DMXP library` | `DMXP_LIB` points to a missing or wrong file. | Fix or unset `DMXP_LIB`. |

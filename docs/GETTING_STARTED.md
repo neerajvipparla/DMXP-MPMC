@@ -8,14 +8,24 @@ Two programs on one machine pass messages: one sends, one receives. First in Rus
 - For Rust: [Rust](https://rustup.rs) 1.83 or later.
 - For Python: Python 3.9 or later.
 
+## Get the source
+
+DMXP is not on crates.io or PyPI yet, so you install it from source. Clone both repositories side
+by side; this needs Rust, also for Python.
+
+```sh
+git clone https://github.com/neerajvipparla/DMXP-MPMC
+git clone https://github.com/neerajvipparla/stable-fragmented-buffer
+```
+
 ## Rust
 
-Make a project:
+Make a project next to them:
 
 ```sh
 cargo new hello-dmxp
 cd hello-dmxp
-cargo add dmxp-mpmc
+cargo add dmxp-mpmc --path ../DMXP-MPMC
 mkdir src/bin
 ```
 
@@ -79,21 +89,13 @@ The messages waited in shared memory after the sender had exited.
 
 ## Python
 
-Install the package in a virtual environment:
+Install the package in a virtual environment, from the folder that holds both repositories.
+pip must be 21.3 or later.
 
 ```sh
 python3 -m venv venv
 . venv/bin/activate
 pip install --upgrade pip
-pip install dmxp
-```
-
-If pip finds no `dmxp` for your system, build it from source instead. That needs Rust and
-pip 21.3 or later:
-
-```sh
-git clone https://github.com/neerajvipparla/DMXP-MPMC
-git clone https://github.com/neerajvipparla/stable-fragmented-buffer
 pip install ./DMXP-MPMC/python
 ```
 
@@ -158,8 +160,6 @@ A reset deletes the region: all channels and all messages. Stop your programs fi
 for it is in the source code and needs Rust:
 
 ```sh
-git clone https://github.com/neerajvipparla/DMXP-MPMC
-git clone https://github.com/neerajvipparla/stable-fragmented-buffer
 cd DMXP-MPMC
 cargo run --release --example reset_region
 ```

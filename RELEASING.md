@@ -12,6 +12,12 @@ green, and `git status` is clean in both.
 
 Set the release date in both `CHANGELOG.md` files (replace `unreleased`) and commit.
 
+Put the registry install commands into both repositories' `README.md`: `cargo add dmxp-mpmc` and
+`pip install dmxp` here, `cargo add stable-fragmented-buffer` there. Do the same in
+`python/README.md` (the PyPI page), `docs/GETTING_STARTED.md` and `docs/TROUBLESHOOTING.md`, and
+remove the sentences that say nothing is published yet. Commit this before tagging, because the
+crates and wheels carry their README with them.
+
 ## 2. Check that the names are free
 
 Run this now, not days ahead. `404` means free, `200` means taken. crates.io treats `-` and `_` as the same.

@@ -7,12 +7,8 @@ Python 3.9 or later, Linux and macOS. No runtime dependencies.
 
 ## Install
 
-```sh
-pip install dmxp
-```
-
-If pip finds no package for your system, build one from source. That needs
-[Rust](https://rustup.rs) and pip 21.3 or later (`python3 -m pip install --upgrade pip`):
+`dmxp` is not on PyPI yet, so build it from source. That needs [Rust](https://rustup.rs) and
+pip 21.3 or later (`python3 -m pip install --upgrade pip`):
 
 ```sh
 git clone https://github.com/neerajvipparla/DMXP-MPMC
@@ -22,8 +18,8 @@ pip wheel ./python --no-deps -w dist
 pip install dist/dmxp-*.whl
 ```
 
-The wheel contains the compiled library, so installing it needs no Rust. It works with every
-Python 3 version on the platform it was built for.
+The wheel contains the compiled library, so installing it on another machine needs no Rust. It
+works with every Python 3 version from 3.9 on the platform it was built for.
 
 ## Use
 
