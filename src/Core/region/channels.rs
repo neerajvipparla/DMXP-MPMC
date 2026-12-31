@@ -39,6 +39,9 @@ pub struct ChannelInfo {
     /// created. They are read one after the other while others send and receive.
     pub head: u64,
     pub tail: u64,
+    /// How many of the messages from `head` to `tail` are still in the old ring. The others are in
+    /// the current one, and never more than `capacity`.
+    pub in_old_ring: u64,
 }
 
 /// Marks a channel as open for as long as it exists, so nobody can remove the channel.
@@ -305,7 +308,10 @@ impl RegionCore {
             // Head first: it never passes the tail, so head <= tail in what we return.
             let head = entry.head.load(Ordering::Acquire);
             let tail = tail_position(entry.tail.load(Ordering::Acquire));
-            Some(ChannelInfo { id: channel as u32, capacity: view.current.capacity, head, tail })
+            // `geometry` checked that the current ring starts at or before `tail`.
+            let in_old_ring = view.start.saturating_sub(head);
+            let capacity = view.current.capacity;
+            Some(ChannelInfo { id: channel as u32, capacity, head, tail, in_old_ring })
         });
         Ok(channels.collect())
     }

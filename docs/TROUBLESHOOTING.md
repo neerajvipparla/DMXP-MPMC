@@ -47,6 +47,7 @@ you see.
 | `batch has more messages than the channel has slots` (error -2 in C and Python) | The batch can never fit. | Split it, or [grow the channel](GUIDE.md#grow-a-channel). |
 | `handle was created before fork()` | A child process uses the parent's handle. In Python this includes `multiprocessing` with fork. | Open the handle in the child. |
 | `still holds messages from before it last grew` (error -14) | The channel was grown, and messages sent before that are still unread. | Receive them, then grow again. |
+| `the shared memory of channel 3 is damaged` (error -6) | A program wrote over the channel's memory, for example through a wild pointer. Every send or receive that reaches the damaged place fails. | Stop the programs that use the channel and remove it, or [reset](OPERATIONS.md#resetting-a-region) the region. The messages in it are lost. |
 | `the region was reset; open it again` | Someone reset the region. | Open new handles, or restart the program. |
 
 ## Reset and cleanup

@@ -16,6 +16,9 @@ pub enum DmxpError {
     CorruptMessage(&'static str),
     /// A large message's data is gone. The slot was released; keep receiving.
     PayloadMissing,
+    /// Something has overwritten the channel's shared memory. No message was sent, received or
+    /// skipped, and trying again won't help.
+    ChannelDamaged { channel: u32 },
     /// The channel is empty and has had no live producer for the grace period.
     Disconnected,
     /// No region has this name. A producer creates it.
@@ -53,9 +56,10 @@ impl DmxpError {
         use io::ErrorKind as K;
         match self {
             Self::MessageTooLarge { .. } | Self::DeliveryModeMismatch => K::InvalidInput,
-            Self::CorruptMessage(_) | Self::PayloadMissing | Self::StoreUnusable(_) => {
-                K::InvalidData
-            }
+            Self::CorruptMessage(_)
+            | Self::PayloadMissing
+            | Self::ChannelDamaged { .. }
+            | Self::StoreUnusable(_) => K::InvalidData,
             Self::Disconnected | Self::RegionReset => K::BrokenPipe,
             Self::RegionNotFound(_) | Self::ChannelNotFound { .. } => K::NotFound,
             Self::IncompatibleVersion { .. } | Self::IncompatibleStore => K::Unsupported,
@@ -79,6 +83,11 @@ impl fmt::Display for DmxpError {
             }
             Self::CorruptMessage(why) => write!(f, "corrupt message skipped: {why}"),
             Self::PayloadMissing => write!(f, "large message data is missing; message skipped"),
+            Self::ChannelDamaged { channel } => write!(
+                f,
+                "the shared memory of channel {channel} is damaged; \
+                 stop the programs that use it and remove it, or reset the region"
+            ),
             Self::Disconnected => write!(f, "channel is empty and has no live producer"),
             Self::RegionNotFound(region) => write!(
                 f,

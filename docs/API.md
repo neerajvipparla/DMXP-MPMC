@@ -57,13 +57,13 @@ Can be cloned and shared between threads. Each message goes to one consumer.
 | `channel_id()` | `u32` |
 
 Receive and peek can fail with `CorruptMessage` or `PayloadMissing` (one message is lost, keep
-receiving), `RegionReset`, `UsedAfterFork` or `TableFull`. Only the blocking calls fail with
+receiving), `ChannelDamaged`, `RegionReset`, `UsedAfterFork` or `TableFull`. Only the blocking calls fail with
 `Disconnected`.
 
 ### Errors and metadata
 
 `dmxp_mpmc::DmxpError` variants: `MessageTooLarge { size, max }`, `CorruptMessage`,
-`PayloadMissing`, `Disconnected`, `RegionNotFound`, `ChannelNotFound { channel, region }`, `IncompatibleVersion { found, expected }`,
+`PayloadMissing`, `ChannelDamaged { channel }`, `Disconnected`, `RegionNotFound`, `ChannelNotFound { channel, region }`, `IncompatibleVersion { found, expected }`,
 `IncompatibleStore`, `StoreUnusable`, `OutOfSharedMemory`, `TableFull`, `Busy`,
 `GrowthPending { channel }`, `UsedAfterFork`, `RegionReset`, `DeliveryModeMismatch`, `StaleDelivery`. The enum is
 non-exhaustive, so a `match` needs a `_` arm. A full channel is not a variant: check for
@@ -85,7 +85,7 @@ It can have gaps, and it is not unique between producers.
 | `region.channel_counters(id)` | `Option<ChannelCounters>`: `lost_messages`, `recovered_slots`, `corrupt_messages` |
 | `region.channel_count()` | `usize` |
 | `Core::alloc::SharedMemoryAllocator::attach(0)` | Access to the channels of the region in `DMXP_REGION` |
-| `allocator.list_channels()` | For each channel: `id`, `capacity`, `head`, `tail` |
+| `allocator.list_channels()` | For each channel: `id`, `capacity`, `head`, `tail`, `in_old_ring` (how many of the messages from `head` to `tail` are still in the ring from before the channel last grew) |
 | `allocator.remove_channel(id)` | Removes a channel and its messages. `Busy` if it is open. |
 | `allocator.grow_channel(id, capacity)` | [Grows](GUIDE.md#grow-a-channel) a channel to at least `capacity` slots while it is in use, and returns the capacity it has now. `InvalidInput`, `ChannelNotFound`, `OutOfSharedMemory`, `GrowthPending`. |
 

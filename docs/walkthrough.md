@@ -70,6 +70,9 @@ repair. The caller gets `WouldBlock` in either case.
 A slot that recovery marked as abandoned is skipped. A damaged message is returned as an error
 once, and receiving goes on after it.
 
+If a slot's sequence number is ahead of a cursor that hasn't moved, the channel's memory is damaged.
+Sending, receiving and peeking then fail with `ChannelDamaged` instead of trying forever.
+
 Waiting is in `Consumer::wait_until`: try, poll for 2 microseconds, then sleep in
 `wait_for_data` until a sender wakes it, for at most 100 ms at a time.
 

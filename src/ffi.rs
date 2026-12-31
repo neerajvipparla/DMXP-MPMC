@@ -153,7 +153,13 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::GrowthPending { .. }) => DMXP_ERROR_BUSY,
         Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
         Some(
-            E::Busy(_) | E::UsedAfterFork | E::RegionReset | E::StaleDelivery | E::StoreUnusable(_),
+            // Not CORRUPT, which means: keep receiving.
+            E::ChannelDamaged { .. }
+            | E::Busy(_)
+            | E::UsedAfterFork
+            | E::RegionReset
+            | E::StaleDelivery
+            | E::StoreUnusable(_),
         ) => DMXP_ERROR_INTERNAL,
         None => match err.kind() {
             io::ErrorKind::WouldBlock => DMXP_ERROR_CHANNEL_FULL,
@@ -741,6 +747,7 @@ mod tests {
             (E::MessageTooLarge { size: 2, max: 1 }, -8),
             (E::CorruptMessage("x"), -9),
             (E::PayloadMissing, -9),
+            (E::ChannelDamaged { channel: 1 }, -6),
             (E::Disconnected, -10),
             (E::RegionNotFound("r".into()), -13),
             (E::ChannelNotFound { channel: 1, region: "r".into() }, -13),
