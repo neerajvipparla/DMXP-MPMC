@@ -2,21 +2,24 @@
 
 [SFU_PROBLEM.md](SFU_PROBLEM.md) explains why there is a store. How the store works inside is
 described in the
-[stable-fragmented-buffer repository](https://github.com/neerajvipparla/stable-fragmented-buffer/blob/main/docs/phases/shm-perf-fixes.md).
+[stable-fragmented-buffer repository](https://github.com/neerajvipparla/stable-fragmented-buffer).
 
 ## A large message, step by step
 
-```
-Sender                                      Receiver
-1. announce "storing" in the claim cell
-2. append_shared: copy into a chunk
-3. claim a slot
-4. write the handle into the slot
-5. publish the slot                ───►     6. claim the slot
-                                            7. resolve: copy out of the chunk
-                                            8. acknowledge_shared
-                                            9. release the slot
-```
+The sender:
+
+1. announces "storing" in its claim cell (after checking that the channel has room);
+2. copies the message into a chunk (`append_shared`);
+3. claims a slot;
+4. writes the 24-byte handle into the slot;
+5. publishes the slot.
+
+The receiver:
+
+6. claims the slot;
+7. copies the message out of the chunk (`resolve`);
+8. acknowledges it (`acknowledge_shared`);
+9. releases the slot.
 
 The code is `try_enqueue` and `dequeue` in
 [Buffer_impl.rs](../src/MPMC/Buffer/Buffer_impl.rs). The order matters:
