@@ -60,7 +60,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <text x="425" y="470" class="note on" text-anchor="middle">not released</text>
 <rect class="cell" x="590" y="402" width="190" height="88"/>
 <text x="685" y="440" class="code" text-anchor="middle">seq 21</text>
-<text x="685" y="470" class="note" text-anchor="middle">free: 13 + 8</text>
+<text x="685" y="470" class="note" text-anchor="middle">free: 13 + 8 slots</text>
 <path class="wire" d="M520 446 L590 446" marker-end="url(#a)"/>
 <text x="330" y="384" class="note">slot left behind</text>
 <text x="590" y="384" class="note">after the repair</text>

@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 886" role="img" aria-label="The life of one message in a channel ring, drawn with 8 slots. Head is 10 and tail is 13: positions 10 to 12 hold unread messages with sequence numbers 11 to 13, and the other slots are free. The message being followed goes to position 13 in slot 5. To send, a thread writes its claim cell, moves tail to 14, writes the slot, sets the sequence to 14, then clears the claim cell and wakes a sleeping receiver. To receive it, a thread writes its claim cell, moves head to 14, copies the message out, sets the sequence to 21, then clears the claim cell. A message of up to 921 bytes is in the slot; a larger one is copied to the store first and the slot holds a 24-byte handle.">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 914" role="img" aria-label="The life of one message in a channel ring, drawn with 8 slots. Head is 10 and tail is 13: positions 10 to 12 hold unread messages with sequence numbers 11 to 13, and the other slots are free. The message being followed goes to position 13 in slot 5. To send, a thread writes its claim cell, moves tail to 14, writes the slot, sets the sequence to 14, then clears the claim cell and wakes a sleeping receiver. To receive it, a thread writes its claim cell, moves head to 14, copies the message out, sets the sequence to 21, then clears the claim cell. A message of up to 921 bytes is in the slot; a larger one is copied to the store first and the slot holds a 24-byte handle.">
 <title>The life of one message in a channel ring, drawn with 8 slots. Head is 10 and tail is 13: positions 10 to 12 hold unread messages with sequence numbers 11 to 13, and the other slots are free. The message being followed goes to position 13 in slot 5. To send, a thread writes its claim cell, moves tail to 14, writes the slot, sets the sequence to 14, then clears the claim cell and wakes a sleeping receiver. To receive it, a thread writes its claim cell, moves head to 14, copies the message out, sets the sequence to 21, then clears the claim cell. A message of up to 921 bytes is in the slot; a larger one is copied to the store first and the slot holds a 24-byte handle.</title>
 <style>
 svg{--bg:#ffffff;--panel:#e1e1e1;--cell:#ebebeb;--line:#b4b4b4;--ink:#1b1b1b;--ink2:#525252;--hi:#ffc021;--stop:#c8270d}
@@ -8,6 +8,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 .part{font-size:21px;font-weight:600}
 .code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
 .on{fill:#1b1b1b}
+.onfull{fill:var(--ink)}
 .stoptext{fill:var(--stop)}
 .bg{fill:var(--bg)}.panel{fill:var(--panel)}
 .cell{fill:var(--cell);stroke:var(--line);stroke-width:1}
@@ -19,7 +20,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 .rule{stroke:var(--line);stroke-width:1}
 </style>
 <defs><marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="head" d="M0 0 L10 5 L0 10 Z"/></marker></defs>
-<rect class="bg" x="0" y="0" width="1000" height="886"/>
+<rect class="bg" x="0" y="0" width="1000" height="914"/>
 <text x="20" y="34" class="part">A channel is a ring of slots</text>
 <text x="980" y="34" class="note" text-anchor="end">8 here, 1,024 by default. Slot = position mod 8.</text>
 <rect class="cell" x="68" y="118" width="102" height="102"/>
@@ -31,17 +32,17 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <text x="227" y="178" class="code" text-anchor="middle">seq 17</text>
 <text x="227" y="207" class="note " text-anchor="middle">free</text>
 <rect class="full" x="284" y="118" width="102" height="102"/>
-<text x="335" y="146" class="note" text-anchor="middle">slot 2</text>
+<text x="335" y="146" class="note onfull" text-anchor="middle">slot 2</text>
 <text x="335" y="178" class="code" text-anchor="middle">seq 11</text>
-<text x="335" y="207" class="note" text-anchor="middle">message</text>
+<text x="335" y="207" class="note onfull" text-anchor="middle">message</text>
 <rect class="full" x="392" y="118" width="102" height="102"/>
-<text x="443" y="146" class="note" text-anchor="middle">slot 3</text>
+<text x="443" y="146" class="note onfull" text-anchor="middle">slot 3</text>
 <text x="443" y="178" class="code" text-anchor="middle">seq 12</text>
-<text x="443" y="207" class="note" text-anchor="middle">message</text>
+<text x="443" y="207" class="note onfull" text-anchor="middle">message</text>
 <rect class="full" x="500" y="118" width="102" height="102"/>
-<text x="551" y="146" class="note" text-anchor="middle">slot 4</text>
+<text x="551" y="146" class="note onfull" text-anchor="middle">slot 4</text>
 <text x="551" y="178" class="code" text-anchor="middle">seq 13</text>
-<text x="551" y="207" class="note" text-anchor="middle">message</text>
+<text x="551" y="207" class="note onfull" text-anchor="middle">message</text>
 <rect class="hi" x="608" y="118" width="102" height="102"/>
 <text x="659" y="146" class="note on" text-anchor="middle">slot 5</text>
 <text x="659" y="178" class="code on" text-anchor="middle">seq 13</text>
@@ -123,13 +124,13 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <text x="270.0" y="794" class="note" text-anchor="middle">seq</text>
 <rect class="cell" x="310" y="766" width="130" height="44"/>
 <text x="375.0" y="794" class="note" text-anchor="middle">metadata</text>
-<rect class="hi" x="440" y="766" width="330" height="44"/>
-<text x="605.0" y="794" class="on" text-anchor="middle">24-byte handle</text>
-<rect class="cell" x="770" y="766" width="84" height="44"/>
-<text x="812.0" y="794" class="note" text-anchor="middle">unused</text>
+<rect class="hi" x="440" y="766" width="164" height="44"/>
+<text x="522" y="794" class="on" text-anchor="middle">24-byte handle</text>
+<rect class="cell" x="604" y="766" width="250" height="44"/>
+<text x="729" y="794" class="note" text-anchor="middle">unused</text>
 <rect class="hi" x="880" y="766" width="100" height="44"/>
 <text x="930" y="794" class="on" text-anchor="middle">chunk</text>
-<path class="wire" d="M854 788 L880 788" marker-end="url(#a)"/>
-<text x="20" y="838" class="note">Over 921 bytes: before step 1 the claim cell says “storing” and the data is copied into a chunk.</text>
-<text x="20" y="862" class="note">Receive step 3 then copies it out of the chunk and acknowledges it.</text>
+<path class="wire" d="M522 810 L522 832 L930 832 L930 810" marker-end="url(#a)"/>
+<text x="20" y="866" class="note">Over 921 bytes: before step 1 the claim cell says “storing” and the data is copied into a chunk.</text>
+<text x="20" y="890" class="note">Receive step 3 then copies it out of the chunk and acknowledges it.</text>
 </svg>

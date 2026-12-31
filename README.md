@@ -3,6 +3,7 @@
 DMXP is a message queue in shared memory: programs on one machine pass messages to each other, with no server between them.
 
 [![CI](https://github.com/neerajvipparla/DMXP-MPMC/actions/workflows/ci.yml/badge.svg)](https://github.com/neerajvipparla/DMXP-MPMC/actions/workflows/ci.yml)
+[![Licence](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue)](#licence)
 
 It is a Rust library (`dmxp-mpmc`) with a C interface and a Python package (`dmxp`). Any number of processes can send and receive on the same channel, and each message goes to one receiver. It is a beta: read the [limits](#limits) before you use it.
 
@@ -127,14 +128,14 @@ The other processes carry on. DMXP notices dead processes by itself and repairs 
 
 ## Speed
 
-Measured on an Apple M5 (10 cores, macOS) that was busy with other work, so the figures are approximate. Median of 3 runs; [full results](docs/benchmark/after-ring-macos-arm64.txt). Not measured on Linux.
+Measured on an Apple M5 (10 cores, macOS) with other programs running, so the figures are approximate. Median of 3 runs; [full results](docs/benchmark/main-macos-arm64-2b3a4f4.txt). Not measured on Linux.
 
 | Case | Result |
 |---|---|
-| Send and receive one 64-byte message, no contention | about 80 ns |
-| 64-byte messages, 1 producer, 1 consumer | about 10 million per second |
-| 64-byte messages, 4 producers, 4 consumers | about 6.5 million per second |
-| 4 KB messages, 1 producer, 1 consumer | about 2 million per second |
+| Send and receive one 64-byte message, one thread | 44 ns |
+| 64-byte messages, 1 producer and 1 consumer process | 10.8 million per second |
+| 64-byte messages, 4 producer and 4 consumer threads | 6.4 million per second |
+| 4 KB messages, 1 producer and 1 consumer process | 2.7 million per second |
 
 To measure your machine: `cargo bench --bench queue`. It deletes the region it uses (`DMXP_REGION`, or the default), so stop other DMXP programs first.
 
