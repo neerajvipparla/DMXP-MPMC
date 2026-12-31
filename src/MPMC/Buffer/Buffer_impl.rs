@@ -160,8 +160,26 @@ impl RingBuffer {
     fn update_view(&self) -> io::Result<()> {
         // A ring outside a region can't grow.
         let handle = self.handle.as_ref().ok_or(io::ErrorKind::InvalidData)?;
-        self.views.add(handle.region().view_of(handle.channel())?);
+        let known = self.view().growths;
+        let view = handle.region().view_of(handle.channel())?;
+        // A channel never has fewer growths than before. `add` would ignore such a view, and the
+        // caller would come back here forever.
+        if view.growths < known {
+            return Err(self.damaged());
+        }
+        self.views.add(view);
         Ok(())
+    }
+
+    /// The error for memory that no program using DMXP could have left like this.
+    ///
+    /// Everyone moves `head` or `tail` past a position first, and gives the slot a later number
+    /// only then, with release ordering. So whoever has seen (with acquire ordering) a slot that is
+    /// ahead also sees that the cursor has moved. If it hasn't, looking again won't help.
+    #[cold]
+    fn damaged(&self) -> io::Error {
+        let channel = self.handle.as_ref().map_or(0, |handle| handle.channel());
+        DmxpError::ChannelDamaged { channel }.into()
     }
 
     /// Start a send or receive. Fails if the region can't be used any more, or if too many
@@ -415,6 +433,9 @@ impl RingBuffer {
                     0 => {}
                     // Another producer got here first, so `tail` is stale.
                     1.. => {
+                        if tail_atomic.load(Relaxed) == tail {
+                            return Err(Refused::Failed(self.damaged()));
+                        }
                         std::hint::spin_loop();
                         self.check_usable()?;
                         continue 'retry;
@@ -516,7 +537,12 @@ impl RingBuffer {
                     }
                 }
                 // Another consumer got here first, so `head` is stale.
-                1.. => std::hint::spin_loop(),
+                1.. => {
+                    if head_atomic.load(Relaxed) == head {
+                        return Err(self.damaged());
+                    }
+                    std::hint::spin_loop();
+                }
                 _ => return Ok(Err(head)),
             }
             self.check_usable()?;
@@ -683,7 +709,8 @@ impl RingBuffer {
             match view.sequence_distance(head, 1) {
                 0 => {}
                 // The slot moved on, so `head` was stale.
-                1.. => continue,
+                1.. if head_atomic.load(Relaxed) != head => continue,
+                1.. => return Err(self.damaged()),
                 // Nothing published at the head yet.
                 _ if self.is_outdated(view) => {
                     self.update_view()?;

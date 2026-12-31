@@ -1,6 +1,10 @@
 //! A damaged message costs that one message: one error, then receiving continues.
 mod ring_support;
 
+use std::io;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
+
 use dmxp_mpmc::DmxpError;
 use dmxp_mpmc::MPMC::Buffer::Slot;
 use ring_support::{within, Channel};
@@ -107,5 +111,74 @@ fn empty_messages_round_trip() {
             assert_eq!(meta.payload_len as usize, expected.len());
         }
         assert!(c.receive().unwrap().is_none());
+    });
+}
+
+fn assert_damaged<T: std::fmt::Debug>(result: io::Result<T>) {
+    let err = result.expect_err("the channel is damaged");
+    assert_eq!(DmxpError::from_io(&err), Some(&DmxpError::ChannelDamaged { channel: 0 }), "{err}");
+}
+
+/// A slot that is ahead of a cursor normally means that someone else has just moved the cursor.
+#[test]
+#[serial]
+fn a_slot_number_from_the_future_is_an_error_and_not_an_endless_wait() {
+    // `head` and `tail` are both at 2, so this is the next slot for either.
+    for sequence in [4, 2 + CAPACITY as u64, 1 << 40, i64::MAX as u64] {
+        within(30, move || {
+            let ch = Channel::new(CAPACITY);
+            let (p, c) = (ch.producer(), ch.consumer());
+            for _ in 0..2 {
+                p.send(b"x").unwrap();
+                c.receive().unwrap().unwrap();
+            }
+            unsafe { (*ch.slot(2)).sequence.store(sequence, SeqCst) };
+            // More than once: nothing is skipped, and no slot is claimed.
+            for _ in 0..2 {
+                assert_damaged(c.peek());
+                assert_damaged(c.peek_timeout(Duration::from_secs(1)));
+                assert_damaged(c.peek_blocking());
+                assert_damaged(c.receive());
+                assert_damaged(c.receive_timeout(Duration::from_secs(1)));
+                assert_damaged(c.receive_blocking());
+                assert_damaged(p.send(b"y"));
+                assert_damaged(p.send(&[0; 5000]));
+                assert_damaged(p.send_batch(&[b"y", b"z"]));
+            }
+            assert_eq!((ch.entry().head.load(SeqCst), ch.entry().tail.load(SeqCst)), (2, 2));
+            assert_eq!(ch.region.region().store().shared_stats().unacked_entries, 0);
+        });
+    }
+}
+
+#[test]
+#[serial]
+fn a_batch_notices_a_damaged_slot_further_on() {
+    within(30, || {
+        let ch = Channel::new(CAPACITY);
+        let p = ch.producer();
+        unsafe { (*ch.slot(1)).sequence.store(9, SeqCst) };
+        assert_damaged(p.send_batch(&[b"y", b"z"]));
+        // The slot before it is fine.
+        p.send(b"y").unwrap();
+        assert_eq!(ch.consumer().receive().unwrap().unwrap(), b"y");
+        assert_damaged(ch.consumer().receive());
+    });
+}
+
+/// What the error tells people to do has to work.
+#[test]
+#[serial]
+fn a_damaged_channel_can_be_removed() {
+    within(30, || {
+        let ch = Channel::new(CAPACITY);
+        let (p, c) = (ch.producer(), ch.consumer());
+        unsafe { (*ch.slot(0)).sequence.store(9, SeqCst) };
+        assert_damaged(c.receive());
+        drop((p, c));
+        ch.region.remove_channel(0).unwrap();
+        ch.region.create_channel(CAPACITY, Some(0)).unwrap();
+        ch.producer().send(b"new").unwrap();
+        assert_eq!(ch.consumer().receive().unwrap().unwrap(), b"new");
     });
 }

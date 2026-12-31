@@ -370,6 +370,35 @@ fn the_next_growth_waits_until_the_old_messages_are_received() {
 
 #[test]
 #[serial]
+fn the_messages_in_the_old_ring_are_counted() {
+    let setup = Setup::new("inold", 4);
+    let counts = || {
+        let info = setup.info();
+        (info.tail - info.head, info.in_old_ring)
+    };
+    setup.send(0..4, 12);
+    setup.expect(0..1, 12);
+    // It has never grown, so there is no old ring.
+    assert_eq!(counts(), (3, 0));
+    setup.grown(8);
+    assert_eq!(counts(), (3, 3));
+    let sent = setup.fill(4);
+    assert_eq!((sent, counts()), (8, (11, 3)), "a full new ring");
+    setup.expect(1..3, 12);
+    assert_eq!(counts(), (9, 1));
+    setup.expect(3..5, 12);
+    assert_eq!(counts(), (7, 0));
+    // The ring that was new is the old one now.
+    setup.grown(16);
+    assert_eq!(counts(), (7, 7));
+    setup.expect(5..12, 12);
+    assert_eq!(counts(), (0, 0));
+    setup.check_healthy(16, "in the old ring");
+    assert_eq!(counts(), (0, 0));
+}
+
+#[test]
+#[serial]
 fn many_growths_in_a_row_keep_the_order() {
     let setup = Setup::over(TestRegion::new("many"), 16 * MB, 2);
     let (mut sent, mut received) = (0, 0);

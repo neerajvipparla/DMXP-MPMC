@@ -621,7 +621,7 @@ fn a_list_of_channels_doesnt_keep_them_open() {
     drop((producer, consumer));
 
     let list = allocator.list_channels().unwrap();
-    let expected = ChannelInfo { id: 3, capacity: 16, head: 1, tail: 2 };
+    let expected = ChannelInfo { id: 3, capacity: 16, head: 1, tail: 2, in_old_ring: 0 };
     assert_eq!(list, [expected]);
     let me = allocator.region().processes().remove(0);
     assert!(me.producing.is_empty() && me.consuming.is_empty());
