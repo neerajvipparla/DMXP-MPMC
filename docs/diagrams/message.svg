@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 886" role="img" aria-label="The life of one message in a channel ring, drawn with 8 slots. Head is 10 and tail is 13: positions 10 to 12 hold unread messages with sequence numbers 11 to 13, and the other slots are free. The message being followed goes to position 13 in slot 5. To send, a thread writes its claim cell, moves tail to 14, writes the slot, sets the sequence to 14, then clears the claim cell and wakes a sleeping receiver. To receive it, a thread writes its claim cell, moves head to 14, copies the message out, sets the sequence to 21, then clears the claim cell. A message of up to 921 bytes is in the slot; a larger one is copied to the store first and the slot holds a 24-byte handle.">
+<title>The life of one message in a channel ring, drawn with 8 slots. Head is 10 and tail is 13: positions 10 to 12 hold unread messages with sequence numbers 11 to 13, and the other slots are free. The message being followed goes to position 13 in slot 5. To send, a thread writes its claim cell, moves tail to 14, writes the slot, sets the sequence to 14, then clears the claim cell and wakes a sleeping receiver. To receive it, a thread writes its claim cell, moves head to 14, copies the message out, sets the sequence to 21, then clears the claim cell. A message of up to 921 bytes is in the slot; a larger one is copied to the store first and the slot holds a 24-byte handle.</title>
+<style>
+svg{--bg:#ffffff;--panel:#e1e1e1;--cell:#ebebeb;--line:#b4b4b4;--ink:#1b1b1b;--ink2:#525252;--hi:#ffc021;--stop:#c8270d}
+@media (prefers-color-scheme: dark){svg{--bg:#222222;--panel:#393939;--cell:#303030;--line:#565656;--ink:#ededed;--ink2:#b5b5b5;--stop:#ff6b4d}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink);font-size:19px}
+.note{font-size:17px;fill:var(--ink2)}
+.part{font-size:21px;font-weight:600}
+.code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.on{fill:#1b1b1b}
+.stoptext{fill:var(--stop)}
+.bg{fill:var(--bg)}.panel{fill:var(--panel)}
+.cell{fill:var(--cell);stroke:var(--line);stroke-width:1}
+.full{fill:var(--line);stroke:var(--line);stroke-width:1}
+.hi{fill:var(--hi);stroke:var(--hi);stroke-width:1}
+.dead{fill:none;stroke:var(--stop);stroke-width:2}
+.wire{fill:none;stroke:var(--ink);stroke-width:2}
+.head{fill:var(--ink)}
+.rule{stroke:var(--line);stroke-width:1}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="head" d="M0 0 L10 5 L0 10 Z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="1000" height="886"/>
+<text x="20" y="34" class="part">A channel is a ring of slots</text>
+<text x="980" y="34" class="note" text-anchor="end">8 here, 1,024 by default. Slot = position mod 8.</text>
+<rect class="cell" x="68" y="118" width="102" height="102"/>
+<text x="119" y="146" class="note" text-anchor="middle">slot 0</text>
+<text x="119" y="178" class="code" text-anchor="middle">seq 16</text>
+<text x="119" y="207" class="note " text-anchor="middle">free</text>
+<rect class="cell" x="176" y="118" width="102" height="102"/>
+<text x="227" y="146" class="note" text-anchor="middle">slot 1</text>
+<text x="227" y="178" class="code" text-anchor="middle">seq 17</text>
+<text x="227" y="207" class="note " text-anchor="middle">free</text>
+<rect class="full" x="284" y="118" width="102" height="102"/>
+<text x="335" y="146" class="note" text-anchor="middle">slot 2</text>
+<text x="335" y="178" class="code" text-anchor="middle">seq 11</text>
+<text x="335" y="207" class="note" text-anchor="middle">message</text>
+<rect class="full" x="392" y="118" width="102" height="102"/>
+<text x="443" y="146" class="note" text-anchor="middle">slot 3</text>
+<text x="443" y="178" class="code" text-anchor="middle">seq 12</text>
+<text x="443" y="207" class="note" text-anchor="middle">message</text>
+<rect class="full" x="500" y="118" width="102" height="102"/>
+<text x="551" y="146" class="note" text-anchor="middle">slot 4</text>
+<text x="551" y="178" class="code" text-anchor="middle">seq 13</text>
+<text x="551" y="207" class="note" text-anchor="middle">message</text>
+<rect class="hi" x="608" y="118" width="102" height="102"/>
+<text x="659" y="146" class="note on" text-anchor="middle">slot 5</text>
+<text x="659" y="178" class="code on" text-anchor="middle">seq 13</text>
+<text x="659" y="207" class="note on" text-anchor="middle">free</text>
+<rect class="cell" x="716" y="118" width="102" height="102"/>
+<text x="767" y="146" class="note" text-anchor="middle">slot 6</text>
+<text x="767" y="178" class="code" text-anchor="middle">seq 14</text>
+<text x="767" y="207" class="note " text-anchor="middle">free</text>
+<rect class="cell" x="824" y="118" width="102" height="102"/>
+<text x="875" y="146" class="note" text-anchor="middle">slot 7</text>
+<text x="875" y="178" class="code" text-anchor="middle">seq 15</text>
+<text x="875" y="207" class="note " text-anchor="middle">free</text>
+<text x="335" y="76" class="code" text-anchor="middle">head = 10</text>
+<path class="wire" d="M335 86 L335 118" marker-end="url(#a)"/>
+<text x="659" y="76" class="code" text-anchor="middle">tail = 13</text>
+<path class="wire" d="M659 86 L659 118" marker-end="url(#a)"/>
+<text x="20" y="248" class="note">Positions 10 to 12 wait to be received. A free slot at position p has sequence p; a published one, p + 1.</text>
+<rect class="panel" x="20" y="268" width="470" height="300"/>
+<text x="38" y="302" class="part">Send to position 13</text>
+<text x="38" y="336" class="part">1</text>
+<text x="66" y="336">Write the claim cell</text>
+<text x="66" y="358" class="note">“sending, this channel, position 13”</text>
+<text x="38" y="384" class="part">2</text>
+<text x="66" y="384">Move tail from 13 to 14</text>
+<text x="66" y="406" class="note">compare-and-swap; full ring: WouldBlock</text>
+<text x="38" y="432" class="part">3</text>
+<text x="66" y="432">Write the message into slot 5</text>
+<text x="66" y="454" class="note">metadata and payload</text>
+<text x="38" y="480" class="part">4</text>
+<text x="66" y="480">Set the sequence to 14</text>
+<text x="66" y="502" class="note">published: a receiver may take it</text>
+<text x="38" y="528" class="part">5</text>
+<text x="66" y="528">Clear the claim cell</text>
+<text x="66" y="550" class="note">then wake a receiver, if one sleeps</text>
+<rect class="panel" x="510" y="268" width="470" height="300"/>
+<text x="528" y="302" class="part">Receive it, when head is 13</text>
+<text x="528" y="336" class="part">1</text>
+<text x="556" y="336">Write the claim cell</text>
+<text x="556" y="358" class="note">“receiving, this channel, position 13”</text>
+<text x="528" y="384" class="part">2</text>
+<text x="556" y="384">Move head from 13 to 14</text>
+<text x="556" y="406" class="note">compare-and-swap; one receiver wins</text>
+<text x="528" y="432" class="part">3</text>
+<text x="556" y="432">Copy the message out</text>
+<text x="556" y="454" class="note">the slot is still this thread’s</text>
+<text x="528" y="480" class="part">4</text>
+<text x="556" y="480">Set the sequence to 21 (13 + 8)</text>
+<text x="556" y="502" class="note">free for the next lap</text>
+<text x="528" y="528" class="part">5</text>
+<text x="556" y="528">Clear the claim cell</text>
+<text x="556" y="550" class="note">done</text>
+<text x="20" y="610" class="part">Slot 5</text>
+<rect class="cell" x="150" y="588" width="150" height="60"/>
+<text x="225" y="614" class="code" text-anchor="middle">seq 13</text>
+<text x="225" y="638" class="note" text-anchor="middle">free</text>
+<rect class="hi" x="466" y="588" width="150" height="60"/>
+<text x="541" y="614" class="code on" text-anchor="middle">seq 14</text>
+<text x="541" y="638" class="note on" text-anchor="middle">published</text>
+<rect class="cell" x="782" y="588" width="150" height="60"/>
+<text x="857" y="614" class="code" text-anchor="middle">seq 21</text>
+<text x="857" y="638" class="note" text-anchor="middle">free</text>
+<path class="wire" d="M300 618 L466 618" marker-end="url(#a)"/>
+<text x="383" y="608" class="note" text-anchor="middle">send step 4</text>
+<path class="wire" d="M616 618 L782 618" marker-end="url(#a)"/>
+<text x="699" y="608" class="note" text-anchor="middle">receive step 4</text>
+<text x="20" y="690" class="part">Inside a slot</text>
+<text x="175" y="690" class="note">where the message is depends on its size</text>
+<text x="20" y="736" class="note">921 bytes or less</text>
+<rect class="cell" x="230" y="708" width="80" height="44"/>
+<text x="270.0" y="736" class="note" text-anchor="middle">seq</text>
+<rect class="cell" x="310" y="708" width="130" height="44"/>
+<text x="375.0" y="736" class="note" text-anchor="middle">metadata</text>
+<rect class="hi" x="440" y="708" width="330" height="44"/>
+<text x="605.0" y="736" class="on" text-anchor="middle">the message</text>
+<rect class="cell" x="770" y="708" width="84" height="44"/>
+<text x="812.0" y="736" class="note" text-anchor="middle">unused</text>
+<text x="20" y="794" class="note">over 921 bytes</text>
+<rect class="cell" x="230" y="766" width="80" height="44"/>
+<text x="270.0" y="794" class="note" text-anchor="middle">seq</text>
+<rect class="cell" x="310" y="766" width="130" height="44"/>
+<text x="375.0" y="794" class="note" text-anchor="middle">metadata</text>
+<rect class="hi" x="440" y="766" width="330" height="44"/>
+<text x="605.0" y="794" class="on" text-anchor="middle">24-byte handle</text>
+<rect class="cell" x="770" y="766" width="84" height="44"/>
+<text x="812.0" y="794" class="note" text-anchor="middle">unused</text>
+<rect class="hi" x="880" y="766" width="100" height="44"/>
+<text x="930" y="794" class="on" text-anchor="middle">chunk</text>
+<path class="wire" d="M854 788 L880 788" marker-end="url(#a)"/>
+<text x="20" y="838" class="note">Over 921 bytes: before step 1 the claim cell says “storing” and the data is copied into a chunk.</text>
+<text x="20" y="862" class="note">Receive step 3 then copies it out of the chunk and acknowledges it.</text>
+</svg>

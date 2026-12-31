@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 690" role="img" aria-label="A process dies and the kernel releases the lock on its lease file. Another process can then take that lock, so it knows the owner is dead, and under admin.lock it repairs the slots the dead process had claimed. A slot claimed for sending but not published gets a skip marker, so receivers pass over it. A slot claimed for receiving but not released is freed and one lost message is counted. Each repair is written to the recovery log first, so another process can finish it.">
+<title>A process dies and the kernel releases the lock on its lease file. Another process can then take that lock, so it knows the owner is dead, and under admin.lock it repairs the slots the dead process had claimed. A slot claimed for sending but not published gets a skip marker, so receivers pass over it. A slot claimed for receiving but not released is freed and one lost message is counted. Each repair is written to the recovery log first, so another process can finish it.</title>
+<style>
+svg{--bg:#ffffff;--panel:#e1e1e1;--cell:#ebebeb;--line:#b4b4b4;--ink:#1b1b1b;--ink2:#525252;--hi:#ffc021;--stop:#c8270d}
+@media (prefers-color-scheme: dark){svg{--bg:#222222;--panel:#393939;--cell:#303030;--line:#565656;--ink:#ededed;--ink2:#b5b5b5;--stop:#ff6b4d}}
+text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helvetica,Arial,sans-serif;fill:var(--ink);font-size:19px}
+.note{font-size:17px;fill:var(--ink2)}
+.part{font-size:21px;font-weight:600}
+.code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+.on{fill:#1b1b1b}
+.stoptext{fill:var(--stop)}
+.bg{fill:var(--bg)}.panel{fill:var(--panel)}
+.cell{fill:var(--cell);stroke:var(--line);stroke-width:1}
+.full{fill:var(--line);stroke:var(--line);stroke-width:1}
+.hi{fill:var(--hi);stroke:var(--hi);stroke-width:1}
+.dead{fill:none;stroke:var(--stop);stroke-width:2}
+.wire{fill:none;stroke:var(--ink);stroke-width:2}
+.head{fill:var(--ink)}
+.rule{stroke:var(--line);stroke-width:1}
+</style>
+<defs><marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="10" markerHeight="10" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path class="head" d="M0 0 L10 5 L0 10 Z"/></marker></defs>
+<rect class="bg" x="0" y="0" width="1000" height="690"/>
+<rect class="panel" x="20" y="16" width="280" height="112"/>
+<rect class="dead" x="21" y="17" width="278" height="110"/>
+<text x="38" y="50" class="part stoptext">A process dies</text>
+<text x="38" y="82" class="note">the kernel drops the</text>
+<text x="38" y="106" class="note">lock on its lease file</text>
+<rect class="panel" x="360" y="16" width="280" height="112"/>
+<text x="378" y="50" class="part">Another notices</text>
+<text x="378" y="82" class="note">it can lock that file,</text>
+<text x="378" y="106" class="note">so the owner is dead</text>
+<rect class="panel" x="700" y="16" width="280" height="112"/>
+<text x="718" y="50" class="part">It repairs</text>
+<text x="718" y="82" class="note">holding admin.lock,</text>
+<text x="718" y="106" class="note">slot by slot</text>
+<path class="wire" d="M300 72 L360 72" marker-end="url(#a)"/>
+<path class="wire" d="M640 72 L700 72" marker-end="url(#a)"/>
+<text x="20" y="156" class="note">Processes look when they open the region, about every 500 ms, and when stuck on one slot for 10 ms.</text>
+<rect class="panel" x="20" y="178" width="960" height="158"/>
+<text x="40" y="212" class="part">Died while sending</text>
+<text x="40" y="240" class="note">tail had moved past 13</text>
+<rect class="hi" x="330" y="230" width="190" height="88"/>
+<rect class="dead" x="331" y="231" width="188" height="86"/>
+<text x="425" y="268" class="code on" text-anchor="middle">seq 13</text>
+<text x="425" y="298" class="note on" text-anchor="middle">not published</text>
+<rect class="cell" x="590" y="230" width="190" height="88"/>
+<text x="685" y="268" class="code" text-anchor="middle">seq 14</text>
+<text x="685" y="298" class="note" text-anchor="middle">skip marker</text>
+<path class="wire" d="M520 274 L590 274" marker-end="url(#a)"/>
+<text x="330" y="212" class="note">slot left behind</text>
+<text x="590" y="212" class="note">after the repair</text>
+<text x="800" y="268">Never arrives</text>
+<text x="800" y="294" class="note">receivers skip it</text>
+<rect class="panel" x="20" y="350" width="960" height="158"/>
+<text x="40" y="384" class="part">Died while receiving</text>
+<text x="40" y="412" class="note">head had moved past 13</text>
+<rect class="hi" x="330" y="402" width="190" height="88"/>
+<rect class="dead" x="331" y="403" width="188" height="86"/>
+<text x="425" y="440" class="code on" text-anchor="middle">seq 14</text>
+<text x="425" y="470" class="note on" text-anchor="middle">not released</text>
+<rect class="cell" x="590" y="402" width="190" height="88"/>
+<text x="685" y="440" class="code" text-anchor="middle">seq 21</text>
+<text x="685" y="470" class="note" text-anchor="middle">free: 13 + 8</text>
+<path class="wire" d="M520 446 L590 446" marker-end="url(#a)"/>
+<text x="330" y="384" class="note">slot left behind</text>
+<text x="590" y="384" class="note">after the repair</text>
+<text x="800" y="440">Lost</text>
+<text x="800" y="466" class="note">and counted</text>
+<text x="20" y="540" class="note">A slot that a live process’s claim cell covers is left alone, however long it takes.</text>
+<text x="20" y="576" class="part">Each repair</text>
+<rect class="cell" x="20" y="590" width="300" height="62"/>
+<text x="36" y="616">1  Write the recovery log</text>
+<text x="60" y="640" class="note">what to repair, new counts</text>
+<rect class="cell" x="350" y="590" width="300" height="62"/>
+<text x="366" y="616">2  Repair the slot</text>
+<text x="390" y="640" class="note">and set the counters</text>
+<rect class="cell" x="680" y="590" width="300" height="62"/>
+<text x="696" y="616">3  Clear the log</text>
+<text x="720" y="640" class="note">the repair is done</text>
+<path class="wire" d="M320 621 L350 621" marker-end="url(#a)"/>
+<path class="wire" d="M650 621 L680 621" marker-end="url(#a)"/>
+<text x="20" y="678" class="note">If the repairing process dies too, whoever gets admin.lock next finishes the logged repair first.</text>
+</svg>
