@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased
+
+**Breaking.** Stop every program that uses a region, and reset it, before you update: programs of both
+versions can't use the same region.
+
+- The Rust package and library are called `dmxp`, and the C library `libdmxp`.
+- A channel can have a name: `Producer::open("jobs")`. A new name gets the highest free number. A
+  channel with a name can't be opened by its number. Shared-memory layout version 4.
+- Programs can start in any order: a Rust consumer also creates the region and the channel.
+- A capacity means "at least". Opening a smaller channel with it grows the channel.
+- `send` and `send_batch` wait up to 5 seconds for room in a full channel. New: `send_timeout`,
+  `send_batch_timeout`, and `try_send` and `try_send_batch`, which never wait. A full channel is
+  `DmxpError::ChannelFull`, still of the kind `WouldBlock`.
+- `receive` waits for a message, for ever. What was `receive` is `try_receive`, and what was
+  `receive_blocking` is `receive`. It fails when every producer is gone only if you ask for it with
+  `ChannelBuilder::disconnect_after`. `peek_blocking` is now `peek_timeout(Duration::MAX)`.
+- `ChannelBuilder::new` takes the channel, and the methods have shorter names: `region`, `capacity`,
+  `region_size`, `max_store_chunks`, `disconnect_after`, `producer`, `consumer`.
+- Everything a program needs is in the root of the crate: `use dmxp::{Consumer, Producer};`.
+- Growing or removing a channel that doesn't exist fails with `DmxpError::ChannelNotFound`.
+- The monitor shows the names of channels.
+
 ## 0.1.0 (2026-12-30)
 
 First public beta. The API, the C ABI and the shared-memory layout may still change.

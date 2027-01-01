@@ -1,4 +1,4 @@
-use dmxp::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use std::env;
 
 fn main() -> std::io::Result<()> {

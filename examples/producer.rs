@@ -1,6 +1,6 @@
 // In examples/producer.rs
 use dmxp::Core::alloc::SharedMemoryAllocator;
-use dmxp::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::sync::atomic::Ordering;
