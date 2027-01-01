@@ -41,7 +41,7 @@ fn a_consumer_can_start_first() {
     let mut sender = TestChild::with_region(&region, MB);
     sender.ok("producer jobs");
     sender.ok("send 7 10");
-    assert_eq!(consumer.receive().unwrap(), Some(vec![7; 10]));
+    assert_eq!(consumer.try_receive().unwrap(), Some(vec![7; 10]));
 
     // By number, and in a process that waits before there is a sender.
     let mut waiting = TestChild::with_region(&region, MB);
@@ -100,7 +100,7 @@ fn a_capacity_means_at_least() {
     drop(jobs(&region).capacity(16).consumer().unwrap());
     let consumer = jobs(&region).consumer().unwrap();
     for i in 0..8u8 {
-        assert_eq!(consumer.receive().unwrap(), Some(vec![i]));
+        assert_eq!(consumer.try_receive().unwrap(), Some(vec![i]));
     }
     let err = jobs(&region).capacity(1 << 20).producer().err().unwrap();
     assert_eq!(DmxpError::from_io(&err), Some(&DmxpError::OutOfSharedMemory));
@@ -140,7 +140,7 @@ fn the_short_way_needs_only_a_name() {
     let consumer = Consumer::open("jobs").unwrap();
     let producer = Producer::open(String::from("jobs")).unwrap();
     producer.send("hello").unwrap();
-    assert_eq!(consumer.receive().unwrap().unwrap(), b"hello");
+    assert_eq!(consumer.try_receive().unwrap().unwrap(), b"hello");
     assert_eq!(producer.clone().channel_name(), Some("jobs"));
     assert_eq!(Producer::open("7").unwrap().channel_id(), 7);
     assert_eq!(Consumer::open(7).unwrap().channel_name(), None);

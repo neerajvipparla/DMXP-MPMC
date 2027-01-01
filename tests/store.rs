@@ -115,7 +115,7 @@ fn creating_and_resetting_regions_leaks_nothing() {
         let producer = builder(&region).producer().unwrap();
         let consumer = builder(&region).consumer().unwrap();
         producer.send([1; 5000]).unwrap();
-        assert_eq!(consumer.receive().unwrap().unwrap(), [1; 5000]);
+        assert_eq!(consumer.try_receive().unwrap().unwrap(), [1; 5000]);
         drop((producer, consumer));
         Region::reset(&region.0, false).unwrap();
     };
@@ -207,7 +207,7 @@ fn a_newer_store_is_never_deleted() {
     }
     set_store_version(&region, ours);
     let consumer = builder(&region).consumer().unwrap();
-    assert_eq!(consumer.receive().unwrap().unwrap(), [3; 5000], "nothing was changed");
+    assert_eq!(consumer.try_receive().unwrap().unwrap(), [3; 5000], "nothing was changed");
     drop(consumer);
 
     // Nor may it be replaced when the region itself is gone.
@@ -235,11 +235,11 @@ fn the_store_has_a_limit_and_accepts_messages_again_once_read() {
     producer.send(b"small ones still fit").unwrap();
 
     for _ in 0..2 {
-        assert!(consumer.receive().unwrap().unwrap() == message);
+        assert!(consumer.try_receive().unwrap().unwrap() == message);
     }
-    assert_eq!(consumer.receive().unwrap().unwrap(), b"small ones still fit");
+    assert_eq!(consumer.try_receive().unwrap().unwrap(), b"small ones still fit");
     producer.send(&message).unwrap();
-    assert!(consumer.receive().unwrap().unwrap() == message);
+    assert!(consumer.try_receive().unwrap().unwrap() == message);
 
     let other = TestRegion::new("nolimit");
     let stats = Region::open(&other.0, MB).unwrap().store().shared_stats();
@@ -266,7 +266,7 @@ fn every_path_acknowledges_a_message_exactly_once() {
     producer.send(large).unwrap();
     assert!(consumer.peek().unwrap().is_some());
     assert_eq!(unread(), 2);
-    consumer.receive().unwrap().unwrap();
+    consumer.try_receive().unwrap().unwrap();
     assert_eq!(unread(), 1);
 
     // Batches that fail early, and a full channel.
@@ -274,12 +274,12 @@ fn every_path_acknowledges_a_message_exactly_once() {
     producer.send_batch(&[large, &too_large]).unwrap_err();
     assert_eq!(unread(), 1);
     producer.send_batch(&[large; 4]).unwrap();
-    producer.send(large).unwrap_err();
-    producer.send_batch(&[large; 2]).unwrap_err();
+    producer.try_send(large).unwrap_err();
+    producer.try_send_batch(&[large; 2]).unwrap_err();
     assert_eq!(unread(), 5);
 
     // Removing a channel with one message read and three unread.
-    consumer.receive().unwrap().unwrap();
+    consumer.try_receive().unwrap().unwrap();
     drop((producer, consumer));
     allocator.remove_channel(0).unwrap();
     assert_eq!(unread(), 1);
@@ -287,6 +287,6 @@ fn every_path_acknowledges_a_message_exactly_once() {
     assert_eq!(unread(), 1);
 
     let consumer = channel(&region, 1).consumer().unwrap();
-    assert_eq!(consumer.receive().unwrap().unwrap(), [7; 5000]);
+    assert_eq!(consumer.try_receive().unwrap().unwrap(), [7; 5000]);
     assert_eq!(unread(), 0);
 }

@@ -3,13 +3,24 @@ use crate::ChannelKey;
 use crate::Core::alloc::ChannelPartition;
 use crate::MPMC::Buffer::MSG_INLINE;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// A producer for sending messages through a shared memory channel.
-/// The producer is responsible for writing messages to the ring buffer
-/// and managing the lifecycle of the shared memory region.
+/// How long a send without a limit of its own waits for room.
+const SEND_LIMIT: Duration = Duration::from_secs(5);
+
+/// Sends messages to a channel. A clone sends to the same channel, and threads can share one.
+///
+/// ```no_run
+/// # fn main() -> std::io::Result<()> {
+/// use dmxp::Producer;
+/// let producer = Producer::open("jobs")?;
+/// producer.send("hello")?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Clone)]
 pub struct Producer {
     channel: ChannelPartition,
@@ -24,7 +35,7 @@ pub struct Producer {
 impl Producer {
     /// Open a channel for sending, by its name or its number. Creates the region and the channel
     /// if they don't exist. [`ChannelBuilder`](crate::ChannelBuilder) has more settings.
-    pub fn open(channel: impl Into<ChannelKey>) -> std::io::Result<Self> {
+    pub fn open(channel: impl Into<ChannelKey>) -> io::Result<Self> {
         ChannelBuilder::new(channel).producer()
     }
 
@@ -37,12 +48,51 @@ impl Producer {
         }
     }
 
-    /// Send a batch of messages.
+    /// Send a message. If the channel is full, wait up to 5 seconds for room.
+    ///
+    /// Fails with one of these, and then nothing was sent:
+    /// * [`DmxpError::ChannelFull`](crate::DmxpError) if there was no room in time
+    /// * [`DmxpError::MessageTooLarge`](crate::DmxpError) if it can never be sent
+    /// * [`DmxpError::OutOfSharedMemory`](crate::DmxpError) at once if the store for messages that
+    ///   don't fit in a slot is full
+    pub fn send(&self, message: impl AsRef<[u8]>) -> io::Result<()> {
+        self.send_within(SEND_LIMIT, message.as_ref())
+    }
+
+    /// Like [`send`](Self::send), but wait for room for as long as `limit`. `Duration::MAX` waits
+    /// for ever.
+    pub fn send_timeout(&self, message: impl AsRef<[u8]>, limit: Duration) -> io::Result<()> {
+        self.send_within(limit, message.as_ref())
+    }
+
+    /// Like [`send`](Self::send), but never wait. A full channel is an error of the kind
+    /// `WouldBlock`.
+    pub fn try_send(&self, message: impl AsRef<[u8]>) -> io::Result<()> {
+        self.send_within(Duration::ZERO, message.as_ref())
+    }
+
+    /// Send several messages, in this order and with nothing from others in between. Waits for
+    /// room for all of them as [`send`](Self::send) does, and fails for the same reasons.
     ///
     /// Either every message is sent or none is, unless this process is killed on the way: then
-    /// a first part of the batch can still arrive. Errors are as for [`send`](Self::send),
-    /// plus `InvalidInput` if the batch has more messages than the channel has slots.
-    pub fn send_batch(&self, messages: &[&[u8]]) -> std::io::Result<()> {
+    /// a first part of the batch can still arrive. A batch with more messages than the channel has
+    /// slots fails at once with `InvalidInput`.
+    pub fn send_batch(&self, messages: &[&[u8]]) -> io::Result<()> {
+        self.send_batch_within(SEND_LIMIT, messages)
+    }
+
+    /// Like [`send_batch`](Self::send_batch), but wait for room for as long as `limit`.
+    /// `Duration::MAX` waits for ever.
+    pub fn send_batch_timeout(&self, messages: &[&[u8]], limit: Duration) -> io::Result<()> {
+        self.send_batch_within(limit, messages)
+    }
+
+    /// Like [`send_batch`](Self::send_batch), but never wait.
+    pub fn try_send_batch(&self, messages: &[&[u8]]) -> io::Result<()> {
+        self.send_batch_within(Duration::ZERO, messages)
+    }
+
+    fn send_batch_within(&self, limit: Duration, messages: &[&[u8]]) -> io::Result<()> {
         if messages.is_empty() {
             return self.channel.region().check_usable();
         }
@@ -82,27 +132,12 @@ impl Producer {
             .map(|(i, msg)| (&meta_storage[i], *msg))
             .collect();
 
-        self.channel.buffer().enqueue_batch(&batch_args)?;
+        self.channel.buffer().enqueue_batch_within(limit, &batch_args)?;
         self.channel.buffer().signal_consumers(batch_size);
         Ok(())
     }
 
-    /// Sends a message through the channel.
-    ///
-    /// Messages smaller than 90% of MSG_INLINE are stored inline in the slot.
-    /// Larger messages are automatically overflowed to SFB (Stable Fragmented Buffer).
-    ///
-    /// # Arguments
-    /// * `message` - The message to send
-    ///
-    /// # Returns
-    /// * `Ok(())` if the message was sent successfully
-    /// * `WouldBlock` if the channel is full; try again later
-    /// * [`DmxpError::MessageTooLarge`](crate::DmxpError) if it can never be sent
-    /// * [`DmxpError::OutOfSharedMemory`](crate::DmxpError) if the large-message store is full
-    pub fn send<T: AsRef<[u8]>>(&self, message: T) -> std::io::Result<()> {
-        let message = message.as_ref();
-
+    fn send_within(&self, limit: Duration, message: &[u8]) -> io::Result<()> {
         let buffer = self.channel.buffer();
 
         // Create metadata
@@ -125,7 +160,7 @@ impl Producer {
             payload_len: message.len() as u32,
         };
 
-        buffer.enqueue(meta, message)?;
+        buffer.enqueue_within(limit, meta, message)?;
         buffer.signal_consumers(1);
         Ok(())
     }

@@ -29,7 +29,7 @@ fn pair(channel: u32) -> (Producer, Consumer) {
 }
 
 fn send(p: &Producer, msg: &[u8]) {
-    while let Err(e) = p.send(msg) {
+    while let Err(e) = p.try_send(msg) {
         assert_eq!(e.kind(), ErrorKind::WouldBlock, "{e}");
         std::hint::spin_loop();
     }
@@ -50,7 +50,7 @@ fn round_trip(channel: u32, size: usize, n: usize) {
     for _ in 0..n {
         let t = Instant::now();
         send(&p, &msg);
-        assert_eq!(c.receive().unwrap().unwrap().len(), size);
+        assert_eq!(c.try_receive().unwrap().unwrap().len(), size);
         ns.push(t.elapsed().as_nanos() as u64);
     }
     let rate = n as f64 / start.elapsed().as_secs_f64();
@@ -67,7 +67,7 @@ fn throughput(channel: u32, size: usize, n: usize) {
         s.spawn(|| (0..n).for_each(|_| send(&p, &msg)));
         let mut got = 0;
         while got < n {
-            match c.receive().unwrap() {
+            match c.try_receive().unwrap() {
                 Some(m) => {
                     assert_eq!(m.len(), size);
                     got += 1;

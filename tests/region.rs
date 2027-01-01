@@ -169,7 +169,7 @@ fn a_different_size_never_destroys_data() {
         assert!(!opened.was_created());
     }
     let consumer = builder(&region).region_size(64 * MB).consumer().unwrap();
-    assert_eq!(consumer.receive().unwrap(), Some(vec![7; 100]));
+    assert_eq!(consumer.try_receive().unwrap(), Some(vec![7; 100]));
 }
 
 #[test]
@@ -253,7 +253,7 @@ fn damaged_ready_magic_preserves_the_region_and_store() {
     unsafe { (*header).magic = MAGIC_NUMBER };
     assert_eq!(Region::attach(&region.0).unwrap().id(), id);
     let reader = builder(&region).consumer().unwrap();
-    assert_eq!(reader.receive().unwrap(), Some(payload));
+    assert_eq!(reader.try_receive().unwrap(), Some(payload));
 }
 
 #[test]
@@ -306,7 +306,7 @@ fn a_creator_killed_at_any_step_doesnt_block_the_next_process() {
         let consumer = builder(&region).consumer().unwrap();
         for size in [10, 100_000] {
             producer.send(vec![1; size]).unwrap();
-            assert_eq!(consumer.receive().unwrap(), Some(vec![1; size]), "{step}");
+            assert_eq!(consumer.try_receive().unwrap(), Some(vec![1; size]), "{step}");
         }
     }
 }
@@ -351,12 +351,12 @@ fn a_channel_creator_killed_at_any_step_leaves_no_trace() {
         let producer = channel(&region, 2).producer().unwrap();
         let consumer = channel(&region, 2).consumer().unwrap();
         producer.send(b"new").unwrap();
-        assert_eq!(consumer.receive().unwrap().unwrap(), b"new", "{step}");
+        assert_eq!(consumer.try_receive().unwrap().unwrap(), b"new", "{step}");
         assert_eq!(allocator.channel_count(), 2, "{step}");
         // SAFETY: the header stays mapped while `allocator` lives.
         assert_eq!(unsafe { (*allocator.header_ptr()).channel_count }, 2, "{step}");
         let consumer = channel(&region, 1).consumer().unwrap();
-        assert_eq!(consumer.receive().unwrap().unwrap(), b"keep me", "{step}");
+        assert_eq!(consumer.try_receive().unwrap().unwrap(), b"keep me", "{step}");
     }
 }
 
@@ -428,15 +428,15 @@ fn a_forced_reset_tells_old_handles() {
         producer.send(b"lost").unwrap_err(),
         producer.send_batch(&[b"lost"]).unwrap_err(),
         producer.send_batch(&[]).unwrap_err(),
-        consumer.receive().unwrap_err(),
-        consumer.receive_with_meta().unwrap_err(),
+        consumer.try_receive().unwrap_err(),
+        consumer.try_receive_with_meta().unwrap_err(),
         consumer.peek().unwrap_err(),
     ] {
         assert_eq!(dmxp_error(&error), &DmxpError::RegionReset);
     }
     fresh.send(b"new").unwrap();
-    assert_eq!(reader.receive().unwrap().unwrap(), b"new");
-    assert_eq!(reader.receive().unwrap(), None);
+    assert_eq!(reader.try_receive().unwrap().unwrap(), b"new");
+    assert_eq!(reader.try_receive().unwrap(), None);
     drop((producer, consumer));
     drop(old);
     assert_eq!(new.processes().len(), 1);
@@ -482,7 +482,7 @@ fn forced_reset_wakes_blocked_receivers_and_peekers() {
         let tx = tx.clone();
         workers.push(std::thread::spawn(move || {
             let result = match mode {
-                0 => consumer.receive_blocking().map(drop),
+                0 => consumer.receive().map(drop),
                 1 => consumer.receive_timeout(Duration::MAX).map(drop),
                 _ => consumer.peek_timeout(Duration::MAX).map(drop),
             };
@@ -520,15 +520,15 @@ fn regions_are_isolated() {
         builder(&b).consumer().unwrap(),
     );
     send_a.send(vec![1; 5000]).unwrap();
-    assert_eq!(recv_b.receive().unwrap(), None);
+    assert_eq!(recv_b.try_receive().unwrap(), None);
     send_b.send(vec![2; 5000]).unwrap();
-    assert_eq!(recv_a.receive().unwrap(), Some(vec![1; 5000]));
-    assert_eq!(recv_b.receive().unwrap(), Some(vec![2; 5000]));
+    assert_eq!(recv_a.try_receive().unwrap(), Some(vec![1; 5000]));
+    assert_eq!(recv_b.try_receive().unwrap(), Some(vec![2; 5000]));
 
     drop((send_a, recv_a));
     Region::reset(&a.0, false).unwrap();
     send_b.send(vec![3; 5000]).unwrap();
-    assert_eq!(recv_b.receive().unwrap(), Some(vec![3; 5000]));
+    assert_eq!(recv_b.try_receive().unwrap(), Some(vec![3; 5000]));
 }
 
 #[test]
@@ -546,7 +546,7 @@ fn test_setup_preserves_an_externally_selected_region() {
     }
     std::env::remove_var("DMXP_REGION");
     let reader = builder(&application).consumer().unwrap();
-    assert_eq!(reader.receive().unwrap().unwrap(), b"keep");
+    assert_eq!(reader.try_receive().unwrap().unwrap(), b"keep");
 }
 
 #[test]
@@ -619,7 +619,7 @@ fn a_list_of_channels_doesnt_keep_them_open() {
     for _ in 0..2 {
         producer.send(b"x").unwrap();
     }
-    consumer.receive().unwrap().unwrap();
+    consumer.try_receive().unwrap().unwrap();
     drop((producer, consumer));
 
     let list = allocator.list_channels().unwrap();
@@ -687,7 +687,7 @@ fn removal_acknowledges_only_unread_overflow_payloads() {
     // A consumed entry, an unread one and an entry for another channel
     // share the first chunk. Advance this thread's writer to the next chunk.
     removed.send([1; 2048]).unwrap();
-    assert_eq!(reader.receive().unwrap().unwrap(), vec![1; 2048]);
+    assert_eq!(reader.try_receive().unwrap().unwrap(), vec![1; 2048]);
     kept.send([2; 2048]).unwrap();
     let blob = vec![3; 17 * MB];
     removed.send(&blob).unwrap();
@@ -698,7 +698,7 @@ fn removal_acknowledges_only_unread_overflow_payloads() {
     drop((removed, reader));
     allocator.remove_channel(0).unwrap();
     assert_eq!(sweep.cleanup_shared(), 0, "channel 1 still owns a payload");
-    assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
+    assert_eq!(other.try_receive().unwrap().unwrap(), vec![2; 2048]);
     assert_eq!(sweep.cleanup_shared(), 1, "the first chunk is fully acknowledged");
 }
 
@@ -720,7 +720,7 @@ fn fill_first_chunk(region: &TestRegion) {
     let consumer = channel(region, 9).consumer().unwrap();
     for _ in 0..2 {
         producer.send(vec![9; 17 * MB]).unwrap();
-        consumer.receive().unwrap().unwrap();
+        consumer.try_receive().unwrap().unwrap();
     }
 }
 
@@ -749,7 +749,7 @@ fn a_removal_killed_halfway_never_acknowledges_twice() {
     let retry = allocator.remove_channel(0);
     let sweep = store_of(&region);
     assert_eq!(sweep.cleanup_shared(), 0, "channel 1 still owns a payload");
-    assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
+    assert_eq!(other.try_receive().unwrap().unwrap(), vec![2; 2048]);
     assert_eq!(retry.unwrap_err().kind(), io::ErrorKind::NotFound);
     assert_eq!(sweep.cleanup_shared(), 1, "the child acknowledged its payload");
 }
@@ -779,7 +779,7 @@ fn removal_ignores_inline_messages_that_look_like_handles() {
 
     allocator.remove_channel(0).unwrap();
     assert_eq!(store_of(&region).cleanup_shared(), 0, "channel 1 still owns the payload");
-    assert_eq!(other.receive().unwrap().unwrap(), vec![2; 2048]);
+    assert_eq!(other.try_receive().unwrap().unwrap(), vec![2; 2048]);
 }
 
 #[test]
@@ -812,9 +812,9 @@ fn a_reused_channel_starts_clean() {
 
     let producer = builder(&region).producer().unwrap();
     let consumer = builder(&region).consumer().unwrap();
-    assert_eq!(consumer.receive().unwrap(), None);
+    assert_eq!(consumer.try_receive().unwrap(), None);
     producer.send(b"hello").unwrap();
-    assert_eq!(consumer.receive().unwrap().unwrap(), b"hello");
+    assert_eq!(consumer.try_receive().unwrap().unwrap(), b"hello");
 }
 
 #[test]
@@ -833,9 +833,9 @@ fn processes_creating_the_same_channel_share_it() {
     }
     let consumer = channel(&region, 5).consumer().unwrap();
     for _ in 0..8 {
-        assert_eq!(consumer.receive().unwrap(), Some(vec![9; 10]));
+        assert_eq!(consumer.try_receive().unwrap(), Some(vec![9; 10]));
     }
-    assert_eq!(consumer.receive().unwrap(), None);
+    assert_eq!(consumer.try_receive().unwrap(), None);
 }
 
 #[test]

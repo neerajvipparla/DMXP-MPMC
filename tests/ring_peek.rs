@@ -30,7 +30,7 @@ fn peek_returns_the_next_message_and_leaves_it() {
                 assert!(data == msg);
                 assert_eq!(meta.payload_len as usize, size);
             }
-            assert!(c.receive().unwrap().unwrap() == msg);
+            assert!(c.try_receive().unwrap().unwrap() == msg);
             assert!(c.peek().unwrap().is_none(), "nothing left after receiving");
         }
     });
@@ -105,7 +105,7 @@ fn peek_never_returns_a_torn_message_while_others_consume() {
             let c = ch.consumer();
             for i in 0..N {
                 let msg = loop {
-                    if let Some(m) = c.receive().unwrap() {
+                    if let Some(m) = c.try_receive().unwrap() {
                         break m;
                     }
                     std::hint::spin_loop();

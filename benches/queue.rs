@@ -95,7 +95,7 @@ fn produce(producer: &Producer, load: Load, count: usize, interval_ns: Option<u6
             }
         }
         message[..8].copy_from_slice(&now_ns().to_le_bytes());
-        while let Err(e) = producer.send(&message) {
+        while let Err(e) = producer.try_send(&message) {
             assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "send: {e}");
             assert!(now_ns() - start < DEADLINE_NS, "producer timed out");
             std::hint::spin_loop();
@@ -117,7 +117,7 @@ fn consume(consumer: &Consumer, load: Load, received: &AtomicUsize) -> Received 
         ..Received::default()
     };
     loop {
-        match consumer.receive().expect("receive") {
+        match consumer.try_receive().expect("receive") {
             Some(message) => {
                 let now = now_ns();
                 assert_eq!(message.len(), load.size, "wrong message length");
@@ -287,7 +287,7 @@ fn main() {
     criterion.bench_function("send_receive_64B", |b| {
         b.iter(|| {
             producer.send(message).expect("send");
-            consumer.receive().expect("receive").expect("message")
+            consumer.try_receive().expect("receive").expect("message")
         })
     });
     criterion.final_summary();

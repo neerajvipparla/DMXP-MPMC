@@ -118,7 +118,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let msg = vec![0x01u8; SMALL_SIZE];
         while !s0.load(Ordering::Relaxed) {
-            if sent(0, p0.send(&msg)) {
+            if sent(0, p0.try_send(&msg)) {
                 counter0.fetch_add(1, Ordering::Relaxed);
             }
             thread::sleep(Duration::from_millis(10));
@@ -132,7 +132,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s1.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if sent(1, p1.send(&msg)) {
+            if sent(1, p1.try_send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter1.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch1] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -149,7 +149,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s2.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if sent(2, p2.send(&msg)) {
+            if sent(2, p2.try_send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter2.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch2] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -166,7 +166,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s3.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if sent(3, p3.send(&msg)) {
+            if sent(3, p3.try_send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter3.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch3] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -180,7 +180,7 @@ fn main() -> std::io::Result<()> {
     let s0 = stop.clone();
     thread::spawn(move || {
         while !s0.load(Ordering::Relaxed) {
-            let _ = c0.receive();
+            let _ = c0.try_receive();
             thread::sleep(Duration::from_micros(100));
         }
     });
@@ -189,7 +189,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let mut count = 0u64;
         while !s1.load(Ordering::Relaxed) {
-            if let Ok(Some(data)) = c1.receive() {
+            if let Ok(Some(data)) = c1.try_receive() {
                 count += 1;
                 println!("[Ch1] Consumed message #{} ({} bytes)", count, data.len());
             }
@@ -201,7 +201,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let mut count = 0u64;
         while !s2.load(Ordering::Relaxed) {
-            if let Ok(Some(data)) = c2.receive() {
+            if let Ok(Some(data)) = c2.try_receive() {
                 count += 1;
                 println!("[Ch2] Consumed message #{} ({} bytes)", count, data.len());
             }
@@ -213,7 +213,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let mut count = 0u64;
         while !s3.load(Ordering::Relaxed) {
-            if let Ok(Some(data)) = c3.receive() {
+            if let Ok(Some(data)) = c3.try_receive() {
                 count += 1;
                 println!("[Ch3] Consumed message #{} ({} bytes)", count, data.len());
             }

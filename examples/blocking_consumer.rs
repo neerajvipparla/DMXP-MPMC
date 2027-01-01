@@ -17,7 +17,7 @@ fn main() -> std::io::Result<()> {
     println!("Blocking Consumer: Waiting for messages...");
 
     loop {
-        match consumer.receive_blocking() {
+        match consumer.receive() {
             Ok(data) => {
                 let msg = String::from_utf8_lossy(&data);
                 println!("Received: {}", msg);

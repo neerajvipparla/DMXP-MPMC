@@ -153,7 +153,7 @@ fn main() -> std::io::Result<()> {
             let max_retries = 10;
 
             loop {
-                match producer.send(&message) {
+                match producer.try_send(&message) {
                     Ok(()) => {
                         total_sent += 1;
                         channel_sent[channel_id] += 1;

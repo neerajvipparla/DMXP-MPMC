@@ -145,6 +145,7 @@ fn error_code(err: &io::Error) -> i32 {
     use DmxpError as E;
     match DmxpError::from_io(err) {
         Some(E::MessageTooLarge { .. }) => DMXP_ERROR_MESSAGE_TOO_LARGE,
+        Some(E::ChannelFull) => DMXP_ERROR_CHANNEL_FULL,
         Some(E::CorruptMessage(_) | E::PayloadMissing) => DMXP_ERROR_CORRUPT,
         Some(E::Disconnected) => DMXP_ERROR_DISCONNECTED,
         Some(E::IncompatibleVersion { .. } | E::IncompatibleStore) => DMXP_ERROR_INCOMPATIBLE_VERSION,
@@ -394,7 +395,7 @@ pub unsafe extern "C" fn dmxp_producer_send(
             Ok(data) => data,
             Err(code) => return code,
         };
-        match handle.inner.send(data) {
+        match handle.inner.try_send(data) {
             Ok(()) => DMXP_SUCCESS,
             Err(e) => fail_io(&e),
         }
@@ -420,7 +421,7 @@ pub unsafe extern "C" fn dmxp_producer_send_batch(
             return null_argument();
         };
         if count == 0 {
-            return match handle.inner.send_batch(&[]) {
+            return match handle.inner.try_send_batch(&[]) {
                 Ok(()) => DMXP_SUCCESS,
                 Err(err) => fail_io(&err),
             };
@@ -440,7 +441,7 @@ pub unsafe extern "C" fn dmxp_producer_send_batch(
                 Err(code) => return code,
             }
         }
-        match handle.inner.send_batch(&messages) {
+        match handle.inner.try_send_batch(&messages) {
             Ok(()) => DMXP_SUCCESS,
             Err(e) => fail_io(&e),
         }
@@ -599,8 +600,8 @@ pub unsafe extern "C" fn dmxp_consumer_receive_ext(
         }
         let consumer = &handle.inner;
         let received = match u64::try_from(timeout_ms) {
-            Err(_) => consumer.receive_blocking_with_meta().map(Some),
-            Ok(0) => consumer.receive_with_meta(),
+            Err(_) => consumer.receive_with_meta().map(Some),
+            Ok(0) => consumer.try_receive_with_meta(),
             Ok(ms) => consumer.receive_timeout_with_meta(Duration::from_millis(ms)),
         };
         match received {
@@ -786,6 +787,7 @@ mod tests {
         for (err, code) in cases {
             assert_eq!(error_code(&err.clone().into()), code, "{err:?}");
         }
+        assert_eq!(error_code(&DmxpError::ChannelFull.into()), -4);
         assert_eq!(error_code(&io::ErrorKind::WouldBlock.into()), -4);
         assert_eq!(error_code(&io::ErrorKind::OutOfMemory.into()), -12);
         assert_eq!(error_code(&io::ErrorKind::NotFound.into()), -6);

@@ -247,18 +247,24 @@ pub fn run_child() {
             "send" => producer
                 .as_ref()
                 .unwrap()
-                .send(vec![number(1) as u8; number(2)])
+                .try_send(vec![number(1) as u8; number(2)])
+                .map(|()| "ok".into()),
+            // send_blocking <byte> <length>: wait for room, for ever
+            "send_blocking" => producer
+                .as_ref()
+                .unwrap()
+                .send_timeout(vec![number(1) as u8; number(2)], Duration::MAX)
                 .map(|()| "ok".into()),
             // batch <byte> <length> <count>
             "batch" => {
                 let message = vec![number(1) as u8; number(2)];
                 let batch = vec![&message[..]; number(3)];
-                producer.as_ref().unwrap().send_batch(&batch).map(|()| "ok".into())
+                producer.as_ref().unwrap().try_send_batch(&batch).map(|()| "ok".into())
             }
             "receive_blocking" => consumer
                 .as_ref()
                 .unwrap()
-                .receive_blocking()
+                .receive()
                 .map(|data| format!("{} {}", data[0], data.len())),
             // hold <channel>: receive a message through the C interface into a buffer that is
             // too small, so that the handle keeps it
@@ -277,7 +283,7 @@ pub fn run_child() {
             }
             // drain <file>: receive until killed
             "drain" => drain(consumer.as_ref().unwrap(), words[1]),
-            "receive" => consumer.as_ref().unwrap().receive().map(|message| match message {
+            "receive" => consumer.as_ref().unwrap().try_receive().map(|message| match message {
                 Some(data) => format!("{} {}", data[0], data.len()),
                 None => "empty".into(),
             }),
@@ -362,7 +368,9 @@ fn flood(producer: &Producer, number: u64, path: &str, end: Option<Instant>) {
     let over = || end.is_some_and(|end| Instant::now() >= end);
     for id in (number << 32).. {
         let message = stress_message(id);
-        while let Err(err) = producer.send(&message) {
+        // Some wait for room, and some look again at once.
+        let limit = Duration::from_millis(id % 4);
+        while let Err(err) = producer.send_timeout(&message, limit) {
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
             if over() {
                 return;
@@ -428,7 +436,7 @@ fn fork_and_report(region: &Arc<Region>, producer: &Producer, consumer: &Consume
             check(producer.send(b"inherited")),
             check(producer.send_batch(&[b"inherited"])),
             check(producer.send_batch(&[])),
-            check(consumer.receive_with_meta().map(drop)),
+            check(consumer.try_receive_with_meta().map(drop)),
             check(consumer.peek().map(drop)),
         ];
         let own = match Region::attach(region.name()) {

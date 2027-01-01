@@ -20,10 +20,10 @@ fn round_trip(ch: &Channel) {
         for size in [4usize, 1000, 5000] {
             let msg = vec![i as u8; size];
             p.send(&msg).unwrap();
-            assert!(c.receive().unwrap().unwrap() == msg);
+            assert!(c.try_receive().unwrap().unwrap() == msg);
         }
     }
-    assert!(c.receive().unwrap().is_none());
+    assert!(c.try_receive().unwrap().is_none());
 }
 
 fn assert_too_large(err: std::io::Error) {
@@ -54,7 +54,7 @@ fn batch_with_an_oversize_message_sends_nothing() {
         let big = vec![1; TOO_LARGE];
         let batch: [&[u8]; 4] = [b"small", &[2; 5000], &big, b"last"];
         assert_too_large(ch.producer().send_batch(&batch).unwrap_err());
-        assert!(ch.consumer().receive().unwrap().is_none(), "all or nothing");
+        assert!(ch.consumer().try_receive().unwrap().is_none(), "all or nothing");
         round_trip(&ch);
     });
 }
@@ -73,7 +73,7 @@ fn oversize_messages_are_too_large_even_when_the_channel_is_full() {
         // Nor does it matter that the batch has too many messages.
         assert_too_large(p.send_batch(&[b"a", b"b", b"c", b"d", &big]).unwrap_err());
         for i in 0..4u8 {
-            assert_eq!(ch.consumer().receive().unwrap().unwrap(), [i]);
+            assert_eq!(ch.consumer().try_receive().unwrap().unwrap(), [i]);
         }
         round_trip(&ch);
     });
@@ -86,14 +86,14 @@ fn full_channel_reports_would_block() {
         let ch = Channel::new(4);
         let p = ch.producer();
         (0..3u8).for_each(|i| p.send([i]).unwrap());
-        assert_eq!(p.send_batch(&[b"a", b"b"]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(p.try_send_batch(&[b"a", b"b"]).unwrap_err().kind(), ErrorKind::WouldBlock);
         p.send([3]).unwrap();
         for size in [1usize, 5000] {
-            assert_eq!(p.send(vec![0; size]).unwrap_err().kind(), ErrorKind::WouldBlock);
+            assert_eq!(p.try_send(vec![0; size]).unwrap_err().kind(), ErrorKind::WouldBlock);
         }
         // Dropping one handle says nothing about the channel.
         drop(p.clone());
-        assert_eq!(p.send([4]).unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(p.try_send([4]).unwrap_err().kind(), ErrorKind::WouldBlock);
         // Waiting can't help a batch that is larger than the channel.
         let batch: Vec<&[u8]> = vec![b"x"; 5];
         assert_eq!(p.send_batch(&batch).unwrap_err().kind(), ErrorKind::InvalidInput);

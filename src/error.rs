@@ -14,6 +14,8 @@ use crate::ChannelKey;
 pub enum DmxpError {
     /// The message can never fit, however empty the store is.
     MessageTooLarge { size: usize, max: usize },
+    /// The channel has no free slot, and none became free while the call waited. Nothing was sent.
+    ChannelFull,
     /// A slot held impossible metadata. The slot was released; keep receiving.
     CorruptMessage(&'static str),
     /// A large message's data is gone. The slot was released; keep receiving.
@@ -62,6 +64,7 @@ impl DmxpError {
             Self::MessageTooLarge { .. }
             | Self::DeliveryModeMismatch
             | Self::ChannelHasName { .. } => K::InvalidInput,
+            Self::ChannelFull => K::WouldBlock,
             Self::CorruptMessage(_)
             | Self::PayloadMissing
             | Self::ChannelDamaged { .. }
@@ -87,6 +90,7 @@ impl fmt::Display for DmxpError {
             Self::MessageTooLarge { size, max } => {
                 write!(f, "message is {size} bytes; the maximum is {max}")
             }
+            Self::ChannelFull => write!(f, "the channel is full"),
             Self::CorruptMessage(why) => write!(f, "corrupt message skipped: {why}"),
             Self::PayloadMissing => write!(f, "large message data is missing; message skipped"),
             Self::ChannelDamaged { channel } => write!(

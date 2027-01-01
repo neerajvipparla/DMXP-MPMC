@@ -92,12 +92,12 @@ fn random_kills_lose_only_what_is_counted() {
         let sending = Instant::now();
         loop {
             // The queue may be full of messages, or of dead consumers' slots.
-            match producer.send(marker.to_le_bytes()) {
+            match producer.try_send(marker.to_le_bytes()) {
                 Ok(()) => break,
                 Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}"),
             }
             assert!(sending.elapsed() < PATIENCE, "the channel is blocked for senders");
-            if let Some(message) = consumer.receive().unwrap() {
+            if let Some(message) = consumer.try_receive().unwrap() {
                 rest.push(checked_id(&message));
             }
         }
@@ -109,7 +109,7 @@ fn random_kills_lose_only_what_is_counted() {
             }
             rest.push(checked_id(&message));
         }
-        assert_eq!(consumer.receive().unwrap(), None);
+        assert_eq!(consumer.try_receive().unwrap(), None);
         received.push(rest);
 
         // Nothing twice, nothing damaged, and in order from each producer to each consumer.

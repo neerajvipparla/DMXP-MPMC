@@ -32,7 +32,7 @@ fn test_overflow_with_shared_backend() {
     let small_data = vec![0x11u8; 100];
     producer.send(&small_data).expect("Failed to send small message");
 
-    let received = consumer.receive()
+    let received = consumer.try_receive()
         .expect("Failed to receive")
         .expect("No message available");
     assert_eq!(received, small_data);
@@ -42,7 +42,7 @@ fn test_overflow_with_shared_backend() {
     let large_data = vec![0x22u8; OVERFLOW_SIZE];
     producer.send(&large_data).expect("Failed to send large message");
 
-    let received = consumer.receive()
+    let received = consumer.try_receive()
         .expect("Failed to receive")
         .expect("No message available");
     assert_eq!(received.len(), OVERFLOW_SIZE);
@@ -58,7 +58,7 @@ fn test_overflow_with_shared_backend() {
     }
 
     for i in 0..3 {
-        let received = consumer.receive()
+        let received = consumer.try_receive()
             .expect("Failed to receive")
             .expect("No message available");
         assert_eq!(received.len(), OVERFLOW_SIZE);
@@ -105,7 +105,7 @@ fn test_overflow_in_separate_threads() {
         for i in 0..5 {
             let mut attempts = 0;
             loop {
-                match consumer.receive() {
+                match consumer.try_receive() {
                     Ok(Some(data)) => {
                         assert_eq!(data.len(), OVERFLOW_SIZE);
                         assert_eq!(data[0], i);

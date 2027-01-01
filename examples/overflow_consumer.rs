@@ -31,7 +31,7 @@ fn main() {
     for i in 0..NUM_MESSAGES {
         println!("Waiting for message {}...", i);
 
-        match consumer.receive_blocking() {
+        match consumer.receive() {
             Ok(data) => {
                 // Verify the message
                 if data.len() != MESSAGE_SIZE {

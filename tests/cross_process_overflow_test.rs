@@ -97,7 +97,7 @@ fn run_consumer_process() -> bool {
     const MAX_ATTEMPTS: usize = 20;
 
     while received_count < NUM_MESSAGES && attempts < MAX_ATTEMPTS {
-        match consumer.receive() {
+        match consumer.try_receive() {
             Ok(Some(data)) => {
                 // Verify message structure
                 assert_eq!(data.len(), OVERFLOW_SIZE, "Incorrect message size");
@@ -154,7 +154,7 @@ fn test_same_process_overflow() {
     let data = vec![0x42u8; OVERFLOW_SIZE];
     producer.send(&data).expect("Failed to send");
 
-    let received = consumer.receive()
+    let received = consumer.try_receive()
         .expect("Failed to receive")
         .expect("No message available");
     assert_eq!(received.len(), OVERFLOW_SIZE);

@@ -91,7 +91,7 @@ impl Setup {
 
     /// Large messages still get through.
     fn check_healthy(&self) {
-        assert_eq!(self.consumer.receive().unwrap(), None, "an extra message");
+        assert_eq!(self.consumer.try_receive().unwrap(), None, "an extra message");
         for byte in 0..4 {
             self.producer.send(vec![byte; BIG]).unwrap();
             assert_eq!(self.receive(), (byte, BIG));
@@ -262,7 +262,7 @@ fn unread_messages_in_any_channel_survive() {
     }
     assert_eq!(setup.free(), 0);
     for (byte, channel) in (1..4).enumerate() {
-        let message = other(channel).consumer().unwrap().receive().unwrap().unwrap();
+        let message = other(channel).consumer().unwrap().try_receive().unwrap().unwrap();
         assert!(message == vec![byte as u8; BIG]);
     }
 }
@@ -481,7 +481,7 @@ fn a_busy_cleaner_never_frees_a_message_in_transit() {
                     if stop.load(SeqCst) {
                         return;
                     }
-                    if let Err(err) = setup.producer.send(message) {
+                    if let Err(err) = setup.producer.try_send(message) {
                         assert!(is_full(&err), "{err}");
                     }
                 }
@@ -502,14 +502,14 @@ fn a_busy_cleaner_never_frees_a_message_in_transit() {
         });
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
-            if let Some(message) = setup.consumer.receive().unwrap() {
+            if let Some(message) = setup.consumer.try_receive().unwrap() {
                 // Checking every byte would take most of the time.
                 assert_eq!((message[0], message.last()), (message[message.len() / 2], message.first()));
                 received.fetch_add(1, SeqCst);
             }
         }
     });
-    while setup.consumer.receive().unwrap().is_some() {}
+    while setup.consumer.try_receive().unwrap().is_some() {}
     println!("{received:?} received here, {searches:?} searches");
     assert_eq!(setup.freed_chunks(), 0, "nothing was left over");
     assert_eq!(setup.mine.store().shared_stats().unacked_entries, 0);

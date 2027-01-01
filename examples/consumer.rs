@@ -75,7 +75,7 @@ fn main() -> std::io::Result<()> {
 
         // Try to receive from each channel
         for (channel_id, consumer) in consumers.iter().enumerate() {
-            match consumer.receive() {
+            match consumer.try_receive() {
                 Ok(Some(_data)) => {
                     total_received += 1;
                     channel_received[channel_id] += 1;

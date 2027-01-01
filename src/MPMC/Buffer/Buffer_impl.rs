@@ -9,6 +9,7 @@ use std::time::Duration;
 use sfb::PinnedBlobStore;
 
 use super::layout::{tail_growths, tail_position, ChannelEntry};
+use super::patience::Patience;
 use super::stall::STALL_LIMIT;
 use super::view::{Band, View, Views};
 use super::Buffer::{RingBuffer, Slot, MSG_INLINE};
@@ -205,16 +206,33 @@ impl RingBuffer {
 
     /// Add one message. Returns the index of its slot.
     ///
-    /// Fails with `WouldBlock` if the ring is full. Other errors carry a [`DmxpError`].
-    /// A failed call leaves nothing behind.
+    /// Fails with [`DmxpError::ChannelFull`] if the ring is full. A failed call leaves nothing
+    /// behind.
     pub fn enqueue(&self, meta: MessageMeta, payload: &[u8]) -> io::Result<usize> {
-        self.with_room(|| self.try_enqueue(meta, payload))
+        self.enqueue_within(Duration::ZERO, meta, payload)
     }
 
-    /// Try to send. If the store is full, free what dead processes left there and try once more.
-    /// If the channel has grown, try again in the new ring.
-    fn with_room(&self, send: impl Fn() -> Result<usize, Refused>) -> io::Result<usize> {
+    /// Like `enqueue`, but if the ring is full, waits for room for as long as `limit`.
+    /// `Duration::MAX` waits for ever.
+    pub(crate) fn enqueue_within(
+        &self,
+        limit: Duration,
+        meta: MessageMeta,
+        payload: &[u8],
+    ) -> io::Result<usize> {
+        self.with_room(limit, || self.try_enqueue(meta, payload))
+    }
+
+    /// Try to send. If the ring is full, try again until `limit` is over. Each attempt also
+    /// notices a reset and a fork. If the store is full, free what dead processes left there and
+    /// try once more. If the channel has grown, try again in the new ring.
+    fn with_room(
+        &self,
+        limit: Duration,
+        send: impl Fn() -> Result<usize, Refused>,
+    ) -> io::Result<usize> {
         let mut made_room = false;
+        let mut patience = Patience::new(limit);
         loop {
             match (send(), &self.handle) {
                 (Ok(index), _) => return Ok(index),
@@ -227,7 +245,15 @@ impl RingBuffer {
                     handle.region().make_room();
                 }
                 (Err(Refused::Failed(err)), _) => return Err(err),
-                (Err(Refused::Full(position)), _) => return Err(self.explain_full(position)),
+                (Err(Refused::Full(position)), _) => {
+                    self.check_send_stall(position);
+                    if patience.is_thin() && self.is_full_by_damage(position) {
+                        return Err(self.damaged());
+                    }
+                    if !patience.pause() {
+                        return Err(DmxpError::ChannelFull.into());
+                    }
+                }
             }
         }
     }
@@ -250,7 +276,16 @@ impl RingBuffer {
     ///
     /// Only a crash can split a batch: the messages published by then are delivered.
     pub fn enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> io::Result<usize> {
-        self.with_room(|| self.try_enqueue_batch(messages))
+        self.enqueue_batch_within(Duration::ZERO, messages)
+    }
+
+    /// As `enqueue_within` is to `enqueue`.
+    pub(crate) fn enqueue_batch_within(
+        &self,
+        limit: Duration,
+        messages: &[(&MessageMeta, &[u8])],
+    ) -> io::Result<usize> {
+        self.with_room(limit, || self.try_enqueue_batch(messages))
     }
 
     fn try_enqueue_batch(&self, messages: &[(&MessageMeta, &[u8])]) -> Result<usize, Refused> {
@@ -292,9 +327,9 @@ impl RingBuffer {
         self.commit(&mut claims, &items)
     }
 
-    /// The caller's error for a full ring. Our own claim cell must be idle by now. If the
-    /// ring is full because a dead consumer never released a slot, this is where that ends.
-    fn explain_full(&self, position: u64) -> io::Error {
+    /// The slot at `position` isn't free. If that is because a dead consumer never released it,
+    /// this is where that ends. Our own claim cell must be idle.
+    fn check_send_stall(&self, position: u64) {
         // Unread messages are the usual reason, and not a consumer's fault.
         let taken_but_not_released = || {
             let view = self.view();
@@ -308,7 +343,36 @@ impl RingBuffer {
                 handle.region().unblock(handle.channel());
             }
         }
-        io::ErrorKind::WouldBlock.into()
+    }
+
+    /// Whether the slot at `position` isn't free for a reason that no receiver can change, because
+    /// its number or a cursor is one that DMXP never writes there. Reads what others are writing,
+    /// so only for a sender that has waited for a while.
+    fn is_full_by_damage(&self, position: u64) -> bool {
+        // SAFETY: `metadata` points at a live channel entry for the life of this view.
+        let (head, tail) = unsafe { (&(*self.metadata).head, &(*self.metadata).tail) };
+        let view = self.view();
+        // Acquire, in this order: a later `tail` is never below an earlier `head`, and a later
+        // `head` is never more than the ring behind an earlier `tail`.
+        let head_before = head.load(Acquire);
+        let word = tail.load(Acquire);
+        let tail = tail_position(word);
+        let head_after = head.load(Acquire).min(tail);
+        if tail_growths(word) != view.growths {
+            return false; // Or growing. The next attempt finds out.
+        }
+        if head_before > tail || !view.can_hold(head_after, tail) {
+            return true;
+        }
+        let capacity = view.current.capacity as u64;
+        if position.wrapping_sub(tail) >= capacity {
+            return false; // Others have sent something meanwhile.
+        }
+        // Everything before `tail` is claimed, so the slot's previous message is either being
+        // written or published. Anything later than that is free or already in use again.
+        let previous = position.wrapping_sub(capacity);
+        view.sequence_distance(position, 0) < 0
+            && !(0..=1).contains(&view.sequence_distance(position, previous.wrapping_sub(position)))
     }
 
     /// Nothing was ready at `head`. If that is because a dead producer never published the
