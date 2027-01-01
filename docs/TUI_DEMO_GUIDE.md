@@ -1,6 +1,6 @@
 # Terminal monitor
 
-`dmxp-tui` shows the channels of a region and the use of its large-message store.
+`dmxp-tui` shows the channels of a region, with their names, and the use of its large-message store.
 It reads the region named by `DMXP_REGION`, or the default one, and waits until it exists.
 
 ```sh
