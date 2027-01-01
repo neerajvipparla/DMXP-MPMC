@@ -145,13 +145,13 @@ In Rust, calls return `std::io::Error`; `DmxpError::from_io` gives the exact cau
 | `shared memory has layout version ...` | -11 | Stop all programs on the region, reset it, start one version. |
 | `the large-message store has an incompatible layout version; ...` | -11 | Stop all programs, then reset with the newest version that used the region. |
 | `the large-message store doesn't match its region: ...` | -6 | Reset the region. |
-| `region ... doesn't exist yet` / `has no channel ... yet` | -13 | From calls that look after a region, such as growing. Check `DMXP_REGION` and the name or number. |
+| `region ... doesn't exist; ...` / `region ... has no channel ...; ...` | -13 | From calls that look after a region, such as growing. Check `DMXP_REGION` and the name or number. |
 | `out of shared memory` | -12 | Consume large messages, or give `/dev/shm` more room. When growing a channel, ask for fewer slots, or reset the region and make it larger. |
 | `channel N still holds messages from before it last grew; ...` | -14 | Receive them, then grow again. |
 | `too many channels` / `processes ...` / `threads ...` | -12 | Limits are 256 channels, 128 processes, 1024 threads. Use fewer. |
-| `region is in use by a live process` | -6 | Stop that process before resetting, or force. |
-| `channel is in use by a live process` | -6 | Close its handles before removing it. |
-| `large-message store is in use by a live process` | -6 | A process may be frozen. Resume or stop it, then retry. |
+| `region is in use by a live process` | -14 | Stop that process before resetting, or force. |
+| `channel is in use by a live process` | -14 | Close its handles before removing it. |
+| `large-message store is in use by a live process` | -14 | A process may be frozen. Resume or stop it, then retry. |
 | `handle was created before fork(); open a new one` | -6 | Open handles in the child. |
 | `the region was reset; open it again` | -6 | Close the handles and open new ones. |
 | `waited 10s for .../admin.lock; it was last taken by process N` | -6 | Process N is probably frozen. Resume or stop it. |
@@ -162,4 +162,5 @@ message (non-blocking); -7 no message before the timeout.
 ## Lost messages
 
 Rust can read per-channel counters with `Region::channel_counters` (`lost_messages`,
-`recovered_slots`, `corrupt_messages`). C and Python cannot yet.
+`recovered_slots`, `corrupt_messages`). For other languages, `dmxp status --json` and
+`dmxp_status_json` in C show `lost` and `corrupt` for each channel.

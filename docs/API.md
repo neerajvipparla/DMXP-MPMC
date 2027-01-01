@@ -150,8 +150,8 @@ Module `dmxp`. A channel is a `str` or an `int`.
 | `consumer.peek(timeout=0)` | The same. The message stays in the channel. |
 | `for message in consumer` | Receives until the consumer is closed. With `disconnect_after` it also ends when the senders are gone. |
 | `close()`, `closed`, `with` | Close a producer or consumer. Safe to call twice. |
-| `channel_count()`, `list_channels()` | The number of channels, and their numbers |
-| `grow_channel(channel, capacity)` | The capacity the channel has now, at least `capacity`. See [Grow a channel](GUIDE.md#grow-a-channel). |
+| `grow_channel(channel, capacity, *, region=None)` | The capacity the channel has now, at least `capacity`. See [Grow a channel](GUIDE.md#grow-a-channel). |
+| `remove_channel(channel, *, region=None)` | Removes a channel, its name and its messages. Raises `Busy` if it is open. |
 
 A `Message` has `data` (bytes), `meta`, `text()` and `json()`. `bytes(message)` and
 `len(message)` work. `meta` has the fields of `FFIMessageMeta` in [dmxp.h](../include/dmxp.h).
@@ -224,7 +224,6 @@ ConsumerHandle *dmxp_consumer_open(const char *channel, const dmxp_options *opti
 | `dmxp_channel_remove(region, channel)` | Removes a channel, its name and its messages |
 | `dmxp_region_reset(region, force)` | Deletes the region |
 | `dmxp_status_json(region, buf, len)` | Writes the state of the region as JSON. Returns the length needed, as `snprintf` does, or a negative code. |
-| `dmxp_channel_count`, `dmxp_list_channels` | The channels of a region |
 | `dmxp_last_error`, `dmxp_last_error_code` | Text and code of this thread's last failure |
 
 In the calls on a whole region, a `NULL` region means `DMXP_REGION` or the default. The table
