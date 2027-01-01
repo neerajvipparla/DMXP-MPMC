@@ -301,12 +301,17 @@ class Usage(Case):
 
 
 class Doctor(Case):
+    def setUp(self):
+        super().setUp()
+        # Tests also run in containers, where the doctor can rightly complain about /dev/shm.
+        self.room = len(problems(_doctor.check_shared_memory(Machine())))
+
     def test_all_is_well(self):
         self.program("send:jobs", "put:jobs:1")
         self.program("receive:jobs")
-        out, _ = self.dmxp("doctor")
-        self.assertIn("No problems found.", out)
-        self.assertNotIn("PROBLEM", out)
+        out, _ = self.dmxp("doctor", code=min(self.room, 1))
+        self.assertEqual(out.count(PROBLEM), self.room, out)
+        self.assertEqual("No problems found." in out, self.room == 0)
 
     def test_looking_for_a_missing_region_creates_none(self):
         out, _ = self.dmxp("doctor", code=1)
@@ -327,14 +332,14 @@ class Doctor(Case):
         self.assertIn('Did you mean "jobs"?', out)
         self.assertIn('"jobs" has 1 sender but no receiver.', out)
         self.assertIn('Did you mean "job"?', out)
-        self.assertIn("2 problems found.", out)
+        self.assertIn(f"{2 + self.room} problems found.", out)
         self.assertNotIn("SECRET", out)
 
     def test_dead_and_paused_programs(self):
         dead = self.program("send:jobs")
         dead.kill()
         dead.wait()
-        out = words(self.dmxp("doctor")[0])
+        out = words(self.dmxp("doctor", code=min(self.room, 1))[0])
         self.assertIn(f"NOTE No program uses the region now. The last to do so, process {dead.pid}", out)
         paused = self.program("send:jobs")
         paused.send_signal(signal.SIGSTOP)

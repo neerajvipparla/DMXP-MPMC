@@ -71,6 +71,18 @@ The old slots' memory stays taken until the region is reset.
 Set `DMXP_REGION` to give a group of programs a queue of their own, and `DMXP_REGION_SIZE` (for
 example `64M`) to choose the size of a new one. `DMXP_LIB` loads another build of the library.
 
+## The `dmxp` command
+
+```sh
+dmxp status             # channels, waiting messages, who sends and receives
+dmxp doctor             # what is wrong, and what to do
+dmxp send jobs "hello"  # try a channel without writing code
+dmxp peek jobs          # show the next message without taking it
+dmxp reset              # delete the region with all its messages
+```
+
+More in [Operating DMXP](https://github.com/neerajvipparla/DMXP-MPMC/blob/main/docs/OPERATIONS.md#the-dmxp-command).
+
 ## Limits
 
 - **One machine only.** There is no networking.

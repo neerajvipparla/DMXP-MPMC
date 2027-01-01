@@ -58,17 +58,38 @@ Containers that should talk to each other must share one `/dev/shm` (for example
 `--ipc=shareable` on one and `--ipc=container:<name>` on the others, or a shared volume
 mounted at `/dev/shm`) and run as the same user ID.
 
+## The `dmxp` command
+
+It comes with the Python package. `python -m dmxp` is the same.
+
+| Command | What it does |
+|---|---|
+| `dmxp status` | Shows the channels, what waits in them, and which processes send and receive. `--json` is for programs; the fields are described in [`dmxp.h`](../include/dmxp.h). |
+| `dmxp doctor` | Looks for problems and says what to do. Exit code 0: none, 1: found some, 2: wrong usage. |
+| `dmxp send CHANNEL TEXT` | Sends one message, creating the channel if needed. With `-` as the text, sends standard input. |
+| `dmxp peek CHANNEL` | Shows the next message and leaves it there. Creates nothing. |
+| `dmxp reset` | See [below](#resetting-a-region). |
+
+All take `--region NAME`; without it they use `DMXP_REGION`, or the default region. Only `peek`
+shows what is in a message. `status` and `doctor` change nothing in the region and don't count as a
+program that uses it.
+
 ## Resetting a region
 
 A reset destroys the region and all its messages. The next program that opens it creates an
-empty one. From a source checkout:
+empty one. With the command of the Python package:
 
 ```sh
-DMXP_REGION=myname cargo run --release --example reset_region
+dmxp reset --region myname
 ```
 
-It refuses while a live process has the region open. Add `-- force` to reset anyway; programs
-that were using it must then be restarted. In Rust, call `Region::reset(name, force)`.
+It refuses while a live process has the region open, and names it. Add `--force` to reset anyway;
+programs that were using it must then be restarted. `--force` asks first. In a script, where nobody
+can answer, add `--yes`.
+
+Without Python, run `DMXP_REGION=myname cargo run --release --example reset_region` in a source
+checkout, adding `-- force` if needed. In code, call `Region::reset(name, force)` in Rust or
+`dmxp_region_reset` in C.
 
 A single channel can be removed from Rust with `SharedMemoryAllocator::remove_channel`, when
 nothing has it open.
