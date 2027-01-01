@@ -10,6 +10,20 @@
 
 Processes talk only if they use the same region, as the same user.
 
+## The `dmxp` command
+
+The Python package installs a `dmxp` command.
+
+| Command | Does |
+|---|---|
+| `dmxp status` | Shows the channels, the waiting messages, and who sends and receives |
+| `dmxp send jobs "hi"` | Sends a message to channel `jobs` |
+| `dmxp peek jobs` | Shows the next message of a channel, and removes nothing |
+| `dmxp reset` | Deletes the region. Refuses while programs are running. |
+| `dmxp doctor` | Checks shared-memory size, user ID, library version and channels with receivers but no sender, and says how to fix each |
+
+Set `DMXP_REGION` to use it on another region than the default.
+
 ## Where things are
 
 `<region>` is `dmxp_alloc_v2` for the default region. For another name it is `dmxp_r_` plus
@@ -38,7 +52,7 @@ chunks (1 GB) unless the Rust creator chose another limit. Unread messages never
 The region's size and the store's limit are fixed when the region is created. To change one,
 reset the region.
 
-A channel can be [grown](GUIDE.md#grow-a-channel) while it is in use. The region needs room for
+A channel can be [grown](GUIDE.md#grow-a-channel) while it is in use, also by opening it with a larger capacity. The region needs room for
 all the new slots. The space of the old ones stays taken until the channel is removed or the
 region is reset.
 
@@ -54,6 +68,8 @@ docker run --shm-size=2g your-image
 
 Count 128 MB for each region plus up to 1 GB for its large messages.
 
+`dmxp doctor` checks the size of shared memory and the user ID.
+
 Containers that should talk to each other must share one `/dev/shm` (for example
 `--ipc=shareable` on one and `--ipc=container:<name>` on the others, or a shared volume
 mounted at `/dev/shm`) and run as the same user ID.
@@ -61,33 +77,43 @@ mounted at `/dev/shm`) and run as the same user ID.
 ## Resetting a region
 
 A reset destroys the region and all its messages. The next program that opens it creates an
-empty one. From a source checkout:
+empty one. Stop your programs first.
+
+```sh
+DMXP_REGION=myname dmxp reset
+```
+
+Without the Python package, from a source checkout:
 
 ```sh
 DMXP_REGION=myname cargo run --release --example reset_region
 ```
 
-It refuses while a live process has the region open. Add `-- force` to reset anyway; programs
-that were using it must then be restarted. In Rust, call `Region::reset(name, force)`.
+It refuses while a live process has the region open. Add `-- force` to the cargo command to reset
+anyway; programs that were using the region must then be restarted. In Rust, call
+`Region::reset(name, force)`, and in C `dmxp_region_reset(region, force)`.
 
-A single channel can be removed from Rust with `SharedMemoryAllocator::remove_channel`, when
-nothing has it open.
+A single channel, with its name and messages, can be removed with `Region::remove_channel` in
+Rust or `dmxp_channel_remove` in C, when nothing has it open.
 
 ## Upgrading
 
 During the beta the memory layout can change between versions, and all processes sharing a
 region must run the same version.
 
+The current layout is version 4. An earlier build used version 3. A region of another version is
+refused (error -11), so after this update you must stop all programs and reset the region:
+
 1. Stop the producers.
 2. Let the consumers empty the channels, if the messages matter.
 3. Stop all programs.
-4. Reset the region with the version that was running.
-5. Start the new version.
+4. Update every program. The Rust crate is now `dmxp`, and the C library `libdmxp` (`-ldmxp`).
+5. Reset the region.
+6. Start the programs.
 
-The current layout is version 3. A version 2 region is refused (error -11): reset it. Versions 2
-and 3 use other shared-memory names than version 1, so version 1 programs and newer ones do not
-see each other's messages. A leftover version 1 queue
-(`dmxp_alloc`, `dmxp_ovf`) is not touched.
+Versions 2 to 4 use other shared-memory names than version 1, so version 1 programs and newer
+ones do not see each other's messages. A leftover version 1 queue (`dmxp_alloc`, `dmxp_ovf`) is
+not touched.
 
 ## Errors
 
@@ -95,15 +121,17 @@ In Rust, calls return `std::io::Error`; `DmxpError::from_io` gives the exact cau
 
 | Message | C code | What to do |
 |---|---|---|
-| (channel full; `WouldBlock`) | -4 | Retry after consumers catch up. |
+| `the channel is full` (kind `WouldBlock` in Rust) | -4 | Nothing was sent. Start more receivers, or send again later. |
 | `message is N bytes; the maximum is M` | -8 | Split the message. |
 | `corrupt message skipped: ...` | -9 | One message was lost. Keep receiving. |
 | `large message data is missing; message skipped` | -9 | Same. |
-| `channel is empty and has no live producer` | -10 | Start a producer, or call again to keep waiting. |
+| `channel is empty and has no live producer` | -10 | Only for consumers that ask for it (`disconnect_after`). Start a producer, or call again to keep waiting. |
+| `channel 255 has the name "jobs"; open it by that name` | -2 | Use the name. |
+| `a channel name must ...`, `a channel number must be 0 to 255, not 256` | -2 | See [Channel names and numbers](GUIDE.md#channel-names-and-numbers). |
 | `shared memory has layout version ...` | -11 | Stop all programs on the region, reset it, start one version. |
 | `the large-message store has an incompatible layout version; ...` | -11 | Stop all programs, then reset with the newest version that used the region. |
 | `the large-message store doesn't match its region: ...` | -6 | Reset the region. |
-| `region ... doesn't exist yet` / `has no channel N yet` | -13 | Start a producer first, or check `DMXP_REGION` and the channel number. |
+| `region ... doesn't exist yet` / `has no channel ... yet` | -13 | From calls that look after a region, such as growing. Check `DMXP_REGION` and the name or number. |
 | `out of shared memory` | -12 | Consume large messages, or give `/dev/shm` more room. When growing a channel, ask for fewer slots, or reset the region and make it larger. |
 | `channel N still holds messages from before it last grew; ...` | -14 | Receive them, then grow again. |
 | `too many channels` / `processes ...` / `threads ...` | -12 | Limits are 256 channels, 128 processes, 1024 threads. Use fewer. |
@@ -119,5 +147,5 @@ message (non-blocking); -7 no message before the timeout.
 
 ## Lost messages
 
-Rust can read per-channel counters with `RegionCore::channel_counters` (`lost_messages`,
+Rust can read per-channel counters with `Region::channel_counters` (`lost_messages`,
 `recovered_slots`, `corrupt_messages`). C and Python cannot yet.

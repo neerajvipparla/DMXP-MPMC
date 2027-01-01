@@ -67,7 +67,7 @@ text{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans",Helveti
 <text x="66" y="358" class="note">“sending, this channel, position 13”</text>
 <text x="38" y="384" class="part">2</text>
 <text x="66" y="384">Move tail from 13 to 14</text>
-<text x="66" y="406" class="note">compare-and-swap; full ring: WouldBlock</text>
+<text x="66" y="406" class="note">compare-and-swap; full ring: send waits</text>
 <text x="38" y="432" class="part">3</text>
 <text x="66" y="432">Write the message into slot 5</text>
 <text x="66" y="454" class="note">metadata and payload</text>

@@ -6,15 +6,35 @@ Details and the reasons for them are in the module documentation under
 
 ## Parts
 
-<img src="diagrams/overview.svg" width="100%" alt="Programs in Rust, C or Go, and Python each load the DMXP library and map the same region of shared memory; there is no server. The region holds, in this order, the header and channel table, the process table, the claim cells, the recovery log, a reserved area and the channel rings. Messages over 921 bytes are kept in a separate shared-memory store made of a control file and 32 MB chunks, and the ring slot holds a handle to them. Lock files outside the region show which processes are alive.">
+<img src="diagrams/overview.svg" width="100%" alt="Programs in Rust, C or Go, and Python each load the DMXP library and map the same region of shared memory; there is no server. The region holds, in this order, the header and channel table, the process table, the claim cells, the recovery log, a reserved area, the channel names and the channel rings. Messages over 921 bytes are kept in a separate shared-memory store made of a control file and 32 MB chunks, and the ring slot holds a handle to them. Lock files outside the region show which processes are alive.">
 
 | Part | What it holds | Code |
 |---|---|---|
-| Region | header, channel table, process table, claim cells, recovery log, channel bands | [layout.rs](../src/MPMC/Buffer/layout.rs) |
+| Region | header, channel table, process table, claim cells, recovery log, channel names, channel bands | [layout.rs](../src/MPMC/Buffer/layout.rs) |
 | Large-message store | 32 MB chunks for messages over 921 bytes | [sfu/mod.rs](../src/Core/sfu/mod.rs), [stable-fragmented-buffer](https://github.com/neerajvipparla/stable-fragmented-buffer) |
 | Lock files | `admin.lock` and one lease file per attached process | [locks.rs](../src/Core/region/locks.rs) |
 
-A region has a name (`default` unless set). Regions share nothing.
+A region has a name (`default` unless set). Regions share nothing. The parts of a region, in
+memory layout version 4:
+
+| Offset | Bytes | Part |
+|---:|---:|---|
+| 0 | 98,432 | header and channel table (256 entries of 384 bytes) |
+| 98,432 | 16,384 | process table (128 entries of 128 bytes) |
+| 114,816 | 131,072 | claim cells (1,024 of 128 bytes) |
+| 245,888 | 128 | recovery log |
+| 246,016 | 896 | reserved, zero |
+| 246,912 | 32,768 | channel names (256 entries of 128 bytes) |
+| 279,680 | rest | channel bands |
+
+[MEMORY_LAYOUT.md](MEMORY_LAYOUT.md) has every field.
+
+## Channel names
+
+A channel is a number from 0 to 255, and may have a name. The name is in the `ChannelInfo` table,
+under the channel's number, and counts only while the channel is active. It is written before the
+channel is marked active, so a process that dies half-way leaves neither. A new name takes the
+highest free number. Sending and receiving never read the table.
 
 ## Sending and receiving
 
@@ -32,7 +52,14 @@ To send, a thread:
 5. clears its claim cell, and wakes a sleeping receiver if there is one.
 
 Receiving is the same with `head`: claim, copy the message out, release the slot. No lock is
-taken on this path. A receiver on an empty channel polls for 2 microseconds and then sleeps
+taken on this path.
+
+A sender on a full channel looks again after pauses that grow from 1 microsecond to at most
+1 millisecond, until its time limit. Receivers don't tell senders that there is room, which
+would cost every receive a look at shared memory. A send that finds room reads no clock for the
+wait. While waiting, each attempt also notices a reset, a fork and damaged memory.
+
+A receiver on an empty channel polls for 2 microseconds and then sleeps
 (futex on Linux, `os_sync_wait_on_address` on macOS, or `__ulock` before macOS 14.4).
 
 A message of 921 bytes or less is stored in the slot. A larger one is written to the store,
@@ -56,7 +83,8 @@ that does it dies, the next one to take the lock finishes it. See
 
 Creating, opening, resetting, and creating, growing or removing channels happen while holding
 `admin.lock`. A region is marked `READY` last, so a half-made one is never used; the next
-opener replaces it. See [mod.rs](../src/Core/region/mod.rs).
+opener replaces it. Producers and consumers both create the region and the channel if they are
+missing, so programs can start in any order. See [mod.rs](../src/Core/region/mod.rs).
 
 ## Who is alive
 
