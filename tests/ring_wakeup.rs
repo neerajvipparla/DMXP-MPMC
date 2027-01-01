@@ -42,9 +42,9 @@ const PINGS: usize = 40;
 #[test]
 fn child_receiver() {
     let Ok(mode) = std::env::var(CHILD) else { return };
-    let channel = |id| ChannelBuilder::new().with_buffer_size(REGION_SIZE).with_channel_id(id);
-    let c: Consumer = channel(0).build_consumer().unwrap();
-    let p = channel(1).build_producer().unwrap();
+    let channel = |id| ChannelBuilder::new(id).region_size(REGION_SIZE);
+    let c: Consumer = channel(0).consumer().unwrap();
+    let p = channel(1).producer().unwrap();
     for _ in 0..PINGS {
         let msg = match mode.as_str() {
             "blocking" => c.receive_blocking().unwrap(),
@@ -68,11 +68,10 @@ fn check_other_process(mode: &'static str) {
         let ch = Channel::new(8);
         ch.region.create_channel(8, Some(1)).unwrap();
         let p = ch.producer();
-        let answers = ChannelBuilder::new()
-            .with_region(ch.region.region().name())
-            .with_buffer_size(REGION_SIZE)
-            .with_channel_id(1)
-            .build_consumer()
+        let answers = ChannelBuilder::new(1)
+            .region(ch.region.region().name())
+            .region_size(REGION_SIZE)
+            .consumer()
             .unwrap();
         let mut child = KillOnDrop(
             Command::new(std::env::current_exe().unwrap())

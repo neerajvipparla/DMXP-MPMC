@@ -7,7 +7,7 @@ use common::{checked_id, read_log, until, TestChild, TestRegion, MB, PATIENCE};
 #[cfg(debug_assertions)]
 use common::NoSweeps;
 use dmxp::Core::alloc::SharedMemoryAllocator;
-use dmxp::Core::region::{ChannelCounters, ChannelInfo, Region};
+use dmxp::Core::region::{ChannelCounters, ChannelStatus, Region};
 use dmxp::DmxpError;
 use dmxp::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
 use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
@@ -44,8 +44,8 @@ impl Setup {
 
     fn over(region: TestRegion, size: usize, capacity: usize) -> Self {
         let mine = Region::open(&region.0, size).unwrap();
-        let producer = builder(&region, 0).with_capacity(capacity).build_producer().unwrap();
-        let consumer = builder(&region, 0).build_consumer().unwrap();
+        let producer = builder(&region, 0).capacity(capacity).producer().unwrap();
+        let consumer = builder(&region, 0).consumer().unwrap();
         Self { producer, consumer, mine, capacity, region }
     }
 
@@ -81,7 +81,7 @@ impl Setup {
     }
 
     /// Takes `admin.lock`, so it waits for a growth and finishes that of a dead process.
-    fn info(&self) -> ChannelInfo {
+    fn info(&self) -> ChannelStatus {
         let info = self.mine.list_channels().unwrap().into_iter().find(|c| c.id == 0).unwrap();
         assert!(info.head <= info.tail && info.tail < 1 << 40, "implausible cursors: {info:?}");
         info
@@ -170,7 +170,7 @@ impl Setup {
 }
 
 fn builder(region: &TestRegion, channel: u32) -> ChannelBuilder {
-    ChannelBuilder::new().with_region(&region.0).with_buffer_size(SIZE).with_channel_id(channel)
+    ChannelBuilder::new(channel).region(&region.0).region_size(SIZE)
 }
 
 /// Message `n`, the same bytes over and over, so that a torn or mixed one shows.
@@ -320,7 +320,7 @@ fn each_error_of_the_contract_leaves_the_channel_alone() {
     for channel in [1, 99, 1 << 20, u32::MAX] {
         let err = allocator.grow_channel(channel, 16).expect_err("no such channel");
         assert!(
-            matches!(DmxpError::from_io(&err), Some(DmxpError::ChannelNotFound { channel: c, .. }) if *c == channel),
+            matches!(DmxpError::from_io(&err), Some(DmxpError::ChannelNotFound { channel: c, .. }) if *c == channel.into()),
             "{channel}: {err:?}"
         );
     }
@@ -335,9 +335,9 @@ fn each_error_of_the_contract_leaves_the_channel_alone() {
     // The same through the region, with the lock held.
     {
         let mut guard = setup.mine.lock_admin().unwrap();
-        let err = setup.mine.grow_channel(&mut guard, 0, 3).unwrap_err();
+        let err = setup.mine.grow_channel_locked(&mut guard, 0, 3).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(setup.mine.grow_channel(&mut guard, 0, 16).unwrap(), 16);
+        assert_eq!(setup.mine.grow_channel_locked(&mut guard, 0, 16).unwrap(), 16);
     }
     setup.refused(32);
     setup.expect(0..3, 12);
@@ -519,8 +519,8 @@ fn peek_crosses_a_growth() {
 fn a_receiver_is_still_told_when_the_producers_are_gone() {
     let Setup { producer, consumer: _keep, mine, region, .. } = Setup::new("gone", 4);
     let consumer = builder(&region, 0)
-        .with_disconnect_after(Some(Duration::from_millis(200)))
-        .build_consumer()
+        .disconnect_after(Duration::from_millis(200))
+        .consumer()
         .unwrap();
     producer.send([1]).unwrap();
     SharedMemoryAllocator::from_region(Arc::clone(&mine)).grow_channel(0, 8).unwrap();
@@ -540,8 +540,8 @@ fn a_receiver_is_still_told_when_the_producers_are_gone() {
 fn other_channels_are_unaffected() {
     let setup = Setup::new("others", 4);
     let open = |id| {
-        let producer = builder(&setup.region, id).with_capacity(4).build_producer().unwrap();
-        (producer, builder(&setup.region, id).build_consumer().unwrap())
+        let producer = builder(&setup.region, id).capacity(4).producer().unwrap();
+        (producer, builder(&setup.region, id).consumer().unwrap())
     };
     let fill = |(producer, _): &(Producer, Consumer), tag: u32, count: u32| {
         for n in 0..count {

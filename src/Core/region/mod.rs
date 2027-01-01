@@ -45,7 +45,7 @@ use crate::Core::SharedMemory::{
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET, MAX_CHANNELS};
 
-pub use channels::{ChannelHandle, ChannelInfo};
+pub use channels::{ChannelHandle, ChannelStatus};
 pub use fork::ForkGeneration;
 pub use leftovers::StoreCounters;
 pub use locks::{AdminGuard, Liveness, ADMIN_LOCK_TIMEOUT};

@@ -1,5 +1,6 @@
-// src/MPMC/consumer.rs
-
+use super::ChannelBuilder;
+use crate::ChannelKey;
+use crate::Core::alloc::ChannelPartition;
 use crate::error::DmxpError;
 use crate::Core::region::claims::HeldMessages;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
@@ -14,44 +15,32 @@ const SPIN: Duration = Duration::from_micros(2);
 /// While blocked on an empty channel, look for live producers this often.
 const PRODUCER_CHECK: Duration = Duration::from_millis(100);
 
-/// How long a blocking receive waits without any live producer, unless configured otherwise.
-pub const DISCONNECT_AFTER: Duration = Duration::from_secs(5);
-
 /// A consumer for receiving messages from a shared memory channel.
 /// The consumer is responsible for reading messages from the ring buffer
 /// and managing the lifecycle of the shared memory region.
+#[derive(Clone)]
 pub struct Consumer {
-    _allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-    channel: crate::Core::alloc::ChannelPartition,
-    channel_id: u32,
-    /// See `ChannelBuilder::with_disconnect_after`.
+    channel: ChannelPartition,
+    /// As in `Producer`.
+    name: Option<Arc<str>>,
+    /// See `ChannelBuilder::disconnect_after`.
     disconnect_after: Option<Duration>,
 }
 
-impl Clone for Consumer {
-    fn clone(&self) -> Self {
-        Self {
-            _allocator: self._allocator.clone(),
-            channel: self.channel.clone(),
-            channel_id: self.channel_id,
-            disconnect_after: self.disconnect_after,
-        }
-    }
-}
-
 impl Consumer {
+    /// Open a channel for receiving, by its name or its number. Creates the region and the channel
+    /// if they don't exist, so the consumer may start first.
+    /// [`ChannelBuilder`](crate::ChannelBuilder) has more settings.
+    pub fn open(channel: impl Into<ChannelKey>) -> std::io::Result<Self> {
+        ChannelBuilder::new(channel).consumer()
+    }
+
     pub(crate) fn new(
-        allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-        channel: crate::Core::alloc::ChannelPartition,
-        channel_id: u32,
+        channel: ChannelPartition,
+        name: Option<&str>,
         disconnect_after: Option<Duration>,
     ) -> Self {
-        Self {
-            _allocator: allocator,
-            channel,
-            channel_id,
-            disconnect_after,
-        }
+        Self { channel, name: name.map(Arc::from), disconnect_after }
     }
 
     pub(crate) fn check_usable(&self) -> std::io::Result<()> {
@@ -94,7 +83,7 @@ impl Consumer {
     /// may still come.
     pub fn is_disconnected(&self) -> bool {
         // In this order: the last producer may send something just before it closes.
-        !self.channel.region().has_producer(self.channel_id) && self.channel.buffer().is_empty()
+        !self.channel.region().has_producer(self.channel_id()) && self.channel.buffer().is_empty()
     }
 
     /// Call `attempt` until it returns something, or until the producers are gone.
@@ -111,7 +100,7 @@ impl Consumer {
             let Some(grace) = self.disconnect_after else {
                 continue;
             };
-            if self.channel.region().has_producer(self.channel_id) {
+            if self.channel.region().has_producer(self.channel_id()) {
                 alone_since = None;
                 continue;
             }
@@ -222,8 +211,13 @@ impl Consumer {
         handle.map(HeldMessages::new).transpose()
     }
 
-    /// Returns the channel ID for this consumer
+    /// The channel's number.
     pub fn channel_id(&self) -> u32 {
-        self.channel_id
+        self.channel.channel_id
+    }
+
+    /// The channel's name, if it has one.
+    pub fn channel_name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 }

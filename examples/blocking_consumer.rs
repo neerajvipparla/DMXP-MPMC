@@ -11,9 +11,8 @@ fn main() -> std::io::Result<()> {
 
     println!("Blocking Consumer: Connecting to channel {}", channel_id);
 
-    let consumer = ChannelBuilder::new()
-        .with_channel_id(channel_id)
-        .build_consumer()?;
+    let consumer = ChannelBuilder::new(channel_id)
+        .consumer()?;
 
     println!("Blocking Consumer: Waiting for messages...");
 

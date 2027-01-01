@@ -3,7 +3,7 @@ mod consumer;
 mod producer;
 
 pub use builder::ChannelBuilder;
-pub use consumer::{Consumer, DISCONNECT_AFTER};
+pub use consumer::Consumer;
 pub use producer::Producer;
 
 pub mod Buffer {

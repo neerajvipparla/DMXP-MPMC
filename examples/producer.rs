@@ -84,10 +84,9 @@ fn main() -> std::io::Result<()> {
 
         if existing_channels.contains(&channel_id_u32) {
             // Channel exists, connect to it
-            match ChannelBuilder::new()
-                .with_channel_id(channel_id_u32)
-                .with_capacity(capacity)
-                .build_producer()
+            match ChannelBuilder::new(channel_id_u32)
+                .capacity(capacity)
+                .producer()
             {
                 Ok(producer) => {
                     println!("Producer: Connected to existing channel {}", channel_id);
@@ -103,10 +102,9 @@ fn main() -> std::io::Result<()> {
             }
         } else {
             // Channel doesn't exist, create it
-            match ChannelBuilder::new()
-                .with_channel_id(channel_id_u32)
-                .with_capacity(capacity)
-                .build_producer()
+            match ChannelBuilder::new(channel_id_u32)
+                .capacity(capacity)
+                .producer()
             {
                 Ok(producer) => {
                     println!("Producer: Created new channel {}", channel_id);

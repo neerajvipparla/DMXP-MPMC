@@ -6,6 +6,8 @@
 use std::fmt;
 use std::io;
 
+use crate::ChannelKey;
+
 /// The specific reason an operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -24,7 +26,9 @@ pub enum DmxpError {
     /// No region has this name. A producer creates it.
     RegionNotFound(String),
     /// The region exists, but has no such channel. A producer creates it.
-    ChannelNotFound { channel: u32, region: String },
+    ChannelNotFound { channel: ChannelKey, region: String },
+    /// A program tried to send or receive on a channel by its number, but it has a name. Use that.
+    ChannelHasName { channel: u32, name: String },
     /// The shared memory was written by an incompatible version.
     IncompatibleVersion { found: u32, expected: u32 },
     /// The region's large-message store has another layout version.
@@ -55,7 +59,9 @@ impl DmxpError {
     pub fn kind(&self) -> io::ErrorKind {
         use io::ErrorKind as K;
         match self {
-            Self::MessageTooLarge { .. } | Self::DeliveryModeMismatch => K::InvalidInput,
+            Self::MessageTooLarge { .. }
+            | Self::DeliveryModeMismatch
+            | Self::ChannelHasName { .. } => K::InvalidInput,
             Self::CorruptMessage(_)
             | Self::PayloadMissing
             | Self::ChannelDamaged { .. }
@@ -98,6 +104,9 @@ impl fmt::Display for DmxpError {
                 "region {region:?} has no channel {channel} yet; start its producer first, \
                  or check the channel number"
             ),
+            Self::ChannelHasName { channel, name } => {
+                write!(f, "channel {channel} has the name {name:?}; open it by that name")
+            }
             Self::IncompatibleVersion { found, expected } => write!(
                 f,
                 "shared memory has layout version {found}, this build needs {expected}; \

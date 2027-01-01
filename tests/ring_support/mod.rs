@@ -46,18 +46,17 @@ impl Channel {
     }
 
     fn builder(&self) -> ChannelBuilder {
-        ChannelBuilder::new()
-            .with_region(self.region.region().name())
-            .with_buffer_size(REGION_SIZE)
-            .with_channel_id(self.id)
+        ChannelBuilder::new(self.id)
+            .region(self.region.region().name())
+            .region_size(REGION_SIZE)
     }
 
     pub fn producer(&self) -> Producer {
-        self.builder().build_producer().expect("producer")
+        self.builder().producer().expect("producer")
     }
 
     pub fn consumer(&self) -> Consumer {
-        self.builder().build_consumer().expect("consumer")
+        self.builder().consumer().expect("consumer")
     }
 
     pub fn entry(&self) -> &ChannelEntry {

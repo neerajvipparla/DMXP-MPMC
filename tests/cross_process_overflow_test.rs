@@ -54,10 +54,9 @@ fn run_producer_process() {
         .expect("Failed to create channel");
 
     // Build producer
-    let producer: Producer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID)
-        .with_capacity(TEST_CAPACITY)
-        .build_producer()
+    let producer: Producer = ChannelBuilder::new(TEST_CHANNEL_ID)
+        .capacity(TEST_CAPACITY)
+        .producer()
         .expect("Failed to build producer");
 
     // Send large messages that will overflow
@@ -87,10 +86,9 @@ fn run_consumer_process() -> bool {
     thread::sleep(Duration::from_millis(100)); // Give producer time to create
 
     // Build consumer
-    let consumer: Consumer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID)
-        .with_capacity(TEST_CAPACITY)
-        .build_consumer()
+    let consumer: Consumer = ChannelBuilder::new(TEST_CHANNEL_ID)
+        .capacity(TEST_CAPACITY)
+        .consumer()
         .expect("Failed to build consumer");
 
     // Read the messages
@@ -142,16 +140,14 @@ fn test_same_process_overflow() {
         .create_channel(TEST_CAPACITY, Some(TEST_CHANNEL_ID + 1))
         .expect("Failed to create channel");
 
-    let producer: Producer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID + 1)
-        .with_capacity(TEST_CAPACITY)
-        .build_producer()
+    let producer: Producer = ChannelBuilder::new(TEST_CHANNEL_ID + 1)
+        .capacity(TEST_CAPACITY)
+        .producer()
         .expect("Failed to build producer");
 
-    let consumer: Consumer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID + 1)
-        .with_capacity(TEST_CAPACITY)
-        .build_consumer()
+    let consumer: Consumer = ChannelBuilder::new(TEST_CHANNEL_ID + 1)
+        .capacity(TEST_CAPACITY)
+        .consumer()
         .expect("Failed to build consumer");
 
     // Test with a large message

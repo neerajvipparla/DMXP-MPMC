@@ -726,16 +726,14 @@ fn messages_round_trip_between_rust_and_python() {
     };
     let region = isolated_default_region();
     let open = |id| {
-        ChannelBuilder::new()
-            .with_channel_id(id)
-            .with_capacity(16)
-            .build_producer()
+        ChannelBuilder::new(id)
+            .capacity(16)
+            .producer()
             .unwrap()
     };
     let (to_python, _from_python) = (open(210), open(211));
-    let replies = ChannelBuilder::new()
-        .with_channel_id(211)
-        .build_consumer()
+    let replies = ChannelBuilder::new(211)
+        .consumer()
         .unwrap();
 
     let sizes = [0usize, 5, 900, 1500, 5000, 1 << 20];

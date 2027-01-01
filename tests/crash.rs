@@ -39,8 +39,8 @@ impl Setup {
 
     fn over(region: TestRegion) -> Self {
         let mine = Region::open(&region.0, MB).unwrap();
-        let producer = builder(&region).with_capacity(CAPACITY).build_producer().unwrap();
-        let consumer = builder(&region).build_consumer().unwrap();
+        let producer = builder(&region).capacity(CAPACITY).producer().unwrap();
+        let consumer = builder(&region).consumer().unwrap();
         Self { producer, consumer, mine, region }
     }
 
@@ -104,7 +104,11 @@ impl Setup {
 }
 
 fn builder(region: &TestRegion) -> ChannelBuilder {
-    ChannelBuilder::new().with_region(&region.0).with_buffer_size(MB)
+    channel(region, 0)
+}
+
+fn channel(region: &TestRegion, id: u32) -> ChannelBuilder {
+    ChannelBuilder::new(id).region(&region.0).region_size(MB)
 }
 
 type Received = (io::Result<Vec<u8>>, Instant);
@@ -336,8 +340,8 @@ impl SharedChunk {
     /// Call after sending what channel 0 needs: this moves the writer on to the next chunk.
     fn new(setup: &Setup) -> Self {
         let open = |id| {
-            let builder = || builder(&setup.region).with_channel_id(id).with_capacity(CAPACITY);
-            (builder().build_producer().unwrap(), builder().build_consumer().unwrap())
+            let builder = || channel(&setup.region, id).capacity(CAPACITY);
+            (builder().producer().unwrap(), builder().consumer().unwrap())
         };
         let (keeper, kept) = open(1);
         keeper.send([42; LARGE]).unwrap();
@@ -705,8 +709,8 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
         child.ok("producer 0 8");
     }
     killed.ok("send 1 10");
-    let consumer = builder(&region).with_disconnect_after(Some(grace)).build_consumer().unwrap();
-    let patient = builder(&region).with_disconnect_after(None).build_consumer().unwrap();
+    let consumer = builder(&region).disconnect_after(grace).consumer().unwrap();
+    let patient = builder(&region).consumer().unwrap();
     paused.signal(libc::SIGSTOP);
     killed.kill();
     closed.ok("close");
@@ -733,9 +737,9 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
     let blocked = receive_blocking(&patient);
     std::thread::sleep(grace * 2);
     assert!(is_blocked(&blocked));
-    builder(&region).build_producer().unwrap().send([5]).unwrap();
+    builder(&region).producer().unwrap().send([5]).unwrap();
     assert_eq!(finish(blocked).0.unwrap(), vec![5]);
-    builder(&region).build_producer().unwrap().send([6]).unwrap();
+    builder(&region).producer().unwrap().send([6]).unwrap();
     assert_eq!(finish(receive_blocking(&consumer)).0.unwrap(), vec![6]);
 }
 
@@ -750,7 +754,7 @@ fn a_dead_producer_counts_as_gone_before_it_is_recovered() {
     let Setup { producer, mine, region, .. } = setup;
     drop(producer);
     let grace = Duration::from_millis(200);
-    let consumer = builder(&region).with_disconnect_after(Some(grace)).build_consumer().unwrap();
+    let consumer = builder(&region).disconnect_after(grace).consumer().unwrap();
     child.kill();
     assert!(is_disconnected(finish(receive_blocking(&consumer)).0));
     assert_eq!(mine.processes().len(), 2, "the test needs it to be still listed");

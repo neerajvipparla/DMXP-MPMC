@@ -44,9 +44,8 @@ fn main() -> std::io::Result<()> {
     // Create consumers for all channels
     let mut consumers = Vec::new();
     for channel_id in 0..num_channels {
-        match ChannelBuilder::new()
-            .with_channel_id(channel_id as u32)
-            .build_consumer()
+        match ChannelBuilder::new(channel_id as u32)
+            .consumer()
         {
             Ok(consumer) => {
                 consumers.push(consumer);

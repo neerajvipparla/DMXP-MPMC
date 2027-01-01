@@ -21,12 +21,11 @@ fn now_ns() -> u64 {
 
 fn pair(channel: u32) -> (Producer, Consumer) {
     let build = || {
-        ChannelBuilder::new()
-            .with_buffer_size(REGION)
-            .with_capacity(CAPACITY)
-            .with_channel_id(channel)
+        ChannelBuilder::new(channel)
+            .region_size(REGION)
+            .capacity(CAPACITY)
     };
-    (build().build_producer().unwrap(), build().build_consumer().unwrap())
+    (build().producer().unwrap(), build().consumer().unwrap())
 }
 
 fn send(p: &Producer, msg: &[u8]) {

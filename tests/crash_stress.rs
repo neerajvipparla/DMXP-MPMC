@@ -44,9 +44,9 @@ fn random_kills_lose_only_what_is_counted() {
     let logs = std::env::temp_dir().join(format!("dmxp_stress_{}", std::process::id()));
     std::fs::create_dir_all(&logs).unwrap();
     let mine = Region::open(&region.0, SIZE).unwrap();
-    let channel = || ChannelBuilder::new().with_region(&region.0).with_capacity(CAPACITY);
-    let producer = channel().build_producer().unwrap();
-    let consumer = channel().build_consumer().unwrap();
+    let channel = || ChannelBuilder::new(0).region(&region.0).capacity(CAPACITY);
+    let producer = channel().producer().unwrap();
+    let consumer = channel().consumer().unwrap();
 
     let mut number = 0;
     let mut start = |sends: bool| {

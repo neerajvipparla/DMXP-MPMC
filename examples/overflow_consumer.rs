@@ -15,11 +15,10 @@ fn main() {
     thread::sleep(Duration::from_secs(1));
 
     println!("Creating consumer...");
-    let consumer = ChannelBuilder::new()
-        .with_channel_id(99)
-        .with_capacity(16)
-        .with_buffer_size(2 * 1024 * 1024) // 2MB
-        .build_consumer()
+    let consumer = ChannelBuilder::new(99)
+        .capacity(16)
+        .region_size(2 * 1024 * 1024) // 2MB
+        .consumer()
         .expect("Failed to build consumer");
 
     println!("Consumer ready. Waiting for messages...");

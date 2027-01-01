@@ -4,9 +4,9 @@
 //! be shared between threads, but must not be used during or after `free`.
 
 use crate::error::DmxpError;
-use crate::Core::alloc::SharedMemoryAllocator;
+use crate::Core::alloc::{ChannelPartition, SharedMemoryAllocator};
 use crate::Core::region::claims::HeldMessages;
-use crate::MPMC::ChannelBuilder;
+use crate::Core::region::{default_region_size, CreateOptions, Region, RegionName, Role};
 use crate::MPMC::Consumer;
 use crate::MPMC::Producer;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
@@ -151,7 +151,7 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
         Some(E::RegionNotFound(_) | E::ChannelNotFound { .. }) => DMXP_ERROR_NOT_FOUND,
         Some(E::GrowthPending { .. }) => DMXP_ERROR_BUSY,
-        Some(E::DeliveryModeMismatch) => DMXP_ERROR_INVALID_ARG,
+        Some(E::DeliveryModeMismatch | E::ChannelHasName { .. }) => DMXP_ERROR_INVALID_ARG,
         Some(
             // Not CORRUPT, which means: keep receiving.
             E::ChannelDamaged { .. }
@@ -336,17 +336,35 @@ unsafe fn message<'a>(data: *const u8, len: usize) -> Result<&'a [u8], i32> {
     Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
+/// How long a blocking receive waits without any live producer.
+const DISCONNECT_AFTER: Duration = Duration::from_secs(5);
+
+/// Open a channel the way these functions promise, which isn't how `ChannelBuilder` does it: a
+/// producer doesn't grow a channel that exists, and a consumer creates nothing.
+fn open_channel(channel_id: u32, create_capacity: Option<usize>, role: Role) -> io::Result<ChannelPartition> {
+    let options = match create_capacity {
+        Some(_) => Some(CreateOptions::new(default_region_size()?)),
+        None => None,
+    };
+    let region = Region::open_with(&RegionName::from_env()?, options)?;
+    let allocator = SharedMemoryAllocator::from_region(region);
+    // Kept until the end, so that nobody can remove the channel in between.
+    let _exists = match create_capacity {
+        Some(capacity) => allocator.create_channel(capacity, Some(channel_id))?,
+        None => allocator
+            .get_channel(channel_id)
+            .ok_or_else(|| allocator.region().channel_not_found(channel_id))?,
+    };
+    allocator.open_channel(channel_id, None, role)
+}
+
 /// Open a producer on `channel_id`, creating the region and the channel if
 /// needed. `capacity` is in messages, a power of two. Returns null on failure.
 #[no_mangle]
 pub extern "C" fn dmxp_producer_new(channel_id: u32, capacity: u32) -> *mut ProducerHandle {
     guard(ptr::null_mut(), || {
-        match ChannelBuilder::new()
-            .with_channel_id(channel_id)
-            .with_capacity(capacity as usize)
-            .build_producer()
-        {
-            Ok(inner) => Box::into_raw(Box::new(ProducerHandle { inner })),
+        match open_channel(channel_id, Some(capacity as usize), Role::Producer) {
+            Ok(channel) => Box::into_raw(Box::new(ProducerHandle { inner: Producer::new(channel, None) })),
             Err(e) => {
                 fail(error_code(&e), format!("failed to build producer: {e}"));
                 ptr::null_mut()
@@ -529,12 +547,9 @@ impl ConsumerHandle {
 #[no_mangle]
 pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
     guard(ptr::null_mut(), || {
-        match ChannelBuilder::new()
-            .with_channel_id(channel_id)
-            .build_consumer()
-        {
-            Ok(inner) => Box::into_raw(Box::new(ConsumerHandle {
-                inner,
+        match open_channel(channel_id, None, Role::Consumer) {
+            Ok(channel) => Box::into_raw(Box::new(ConsumerHandle {
+                inner: Consumer::new(channel, None, Some(DISCONNECT_AFTER)),
                 pending: Mutex::default(),
                 pending_len: AtomicUsize::new(0),
             })),
@@ -750,7 +765,8 @@ mod tests {
             (E::ChannelDamaged { channel: 1 }, -6),
             (E::Disconnected, -10),
             (E::RegionNotFound("r".into()), -13),
-            (E::ChannelNotFound { channel: 1, region: "r".into() }, -13),
+            (E::ChannelNotFound { channel: 1.into(), region: "r".into() }, -13),
+            (E::ChannelHasName { channel: 1, name: "n".into() }, -2),
             (
                 E::IncompatibleVersion {
                     found: 1,

@@ -39,9 +39,9 @@ impl Setup {
         let region = TestRegion::new(tag);
         let options = CreateOptions { max_store_chunks, ..CreateOptions::new(MB) };
         let mine = Region::open_with(&region.names(), Some(options)).unwrap();
-        let builder = || ChannelBuilder::new().with_region(&region.0).with_buffer_size(MB);
-        let producer = builder().with_capacity(CAPACITY).build_producer().unwrap();
-        let consumer = builder().build_consumer().unwrap();
+        let builder = || ChannelBuilder::new(0).region(&region.0).region_size(MB);
+        let producer = builder().capacity(CAPACITY).producer().unwrap();
+        let consumer = builder().consumer().unwrap();
         Self { producer, consumer, mine, region }
     }
 
@@ -254,15 +254,15 @@ fn an_old_unread_message_survives() {
 fn unread_messages_in_any_channel_survive() {
     let setup = Setup::new("channels", 8);
     let other = |channel| {
-        ChannelBuilder::new().with_region(&setup.region.0).with_channel_id(channel).with_capacity(2)
+        ChannelBuilder::new(channel).region(&setup.region.0).capacity(2)
     };
-    let producers: Vec<_> = (1..4).map(|channel| other(channel).build_producer().unwrap()).collect();
+    let producers: Vec<_> = (1..4).map(|channel| other(channel).producer().unwrap()).collect();
     for (byte, producer) in producers.iter().enumerate() {
         producer.send(vec![byte as u8; BIG]).unwrap();
     }
     assert_eq!(setup.free(), 0);
     for (byte, channel) in (1..4).enumerate() {
-        let message = other(channel).build_consumer().unwrap().receive().unwrap().unwrap();
+        let message = other(channel).consumer().unwrap().receive().unwrap().unwrap();
         assert!(message == vec![byte as u8; BIG]);
     }
 }

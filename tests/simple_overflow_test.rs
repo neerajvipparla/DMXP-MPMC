@@ -15,19 +15,17 @@ fn test_overflow_with_shared_backend() {
     let _region = isolated_default_region();
 
     // Create producer first - this will create the shared memory
-    let producer: Producer = ChannelBuilder::new()
-        .with_channel_id(55)
-        .with_capacity(16)
-        .with_buffer_size(1024 * 1024)  // 1MB - much smaller
-        .build_producer()
+    let producer: Producer = ChannelBuilder::new(55)
+        .capacity(16)
+        .region_size(1024 * 1024)  // 1MB - much smaller
+        .producer()
         .expect("Failed to build producer");
 
     // Create consumer - will attach to the same channel
-    let consumer: Consumer = ChannelBuilder::new()
-        .with_channel_id(55)
-        .with_capacity(16)
-        .with_buffer_size(1024 * 1024)  // 1MB
-        .build_consumer()
+    let consumer: Consumer = ChannelBuilder::new(55)
+        .capacity(16)
+        .region_size(1024 * 1024)  // 1MB
+        .consumer()
         .expect("Failed to build consumer");
 
     // Test 1: Send small message (no overflow)
@@ -78,11 +76,10 @@ fn test_overflow_in_separate_threads() {
     let _region = isolated_default_region();
 
     let producer_thread = thread::spawn(|| {
-        let producer: Producer = ChannelBuilder::new()
-            .with_channel_id(56)
-            .with_capacity(8)
-            .with_buffer_size(8 * 1024 * 1024)  // 8MB
-            .build_producer()
+        let producer: Producer = ChannelBuilder::new(56)
+            .capacity(8)
+            .region_size(8 * 1024 * 1024)  // 8MB
+            .producer()
             .expect("Failed to build producer");
 
         for i in 0..5 {
@@ -99,11 +96,10 @@ fn test_overflow_in_separate_threads() {
         // Give producer time to create the channel
         thread::sleep(Duration::from_millis(100));
 
-        let consumer: Consumer = ChannelBuilder::new()
-            .with_channel_id(56)
-            .with_capacity(8)
-            .with_buffer_size(8 * 1024 * 1024)  // 8MB
-            .build_consumer()
+        let consumer: Consumer = ChannelBuilder::new(56)
+            .capacity(8)
+            .region_size(8 * 1024 * 1024)  // 8MB
+            .consumer()
             .expect("Failed to build consumer");
 
         for i in 0..5 {

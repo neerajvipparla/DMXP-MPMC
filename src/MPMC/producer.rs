@@ -1,4 +1,6 @@
-// In src/MPMC/producer.rs
+use super::ChannelBuilder;
+use crate::ChannelKey;
+use crate::Core::alloc::ChannelPartition;
 use crate::MPMC::Buffer::MSG_INLINE;
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -8,38 +10,28 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// A producer for sending messages through a shared memory channel.
 /// The producer is responsible for writing messages to the ring buffer
 /// and managing the lifecycle of the shared memory region.
+#[derive(Clone)]
 pub struct Producer {
-    _allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-    channel: crate::Core::alloc::ChannelPartition,
-    channel_id: u32,
+    channel: ChannelPartition,
+    /// `None` if the channel was opened by its number. Then it has no name.
+    name: Option<Arc<str>>,
     /// Asking the system each time can cost a system call. It can't change: after a fork the
     /// child may not use this producer.
     pid: u32,
     sequence_counter: Arc<AtomicU64>,
 }
 
-impl Clone for Producer {
-    fn clone(&self) -> Self {
-        Self {
-            _allocator: self._allocator.clone(),
-            channel: self.channel.clone(),
-            channel_id: self.channel_id,
-            pid: self.pid,
-            sequence_counter: self.sequence_counter.clone(),
-        }
-    }
-}
-
 impl Producer {
-    pub(crate) fn new(
-        allocator: Arc<crate::Core::alloc::SharedMemoryAllocator>,
-        channel: crate::Core::alloc::ChannelPartition,
-        channel_id: u32,
-    ) -> Self {
+    /// Open a channel for sending, by its name or its number. Creates the region and the channel
+    /// if they don't exist. [`ChannelBuilder`](crate::ChannelBuilder) has more settings.
+    pub fn open(channel: impl Into<ChannelKey>) -> std::io::Result<Self> {
+        ChannelBuilder::new(channel).producer()
+    }
+
+    pub(crate) fn new(channel: ChannelPartition, name: Option<&str>) -> Self {
         Self {
-            _allocator: allocator,
             channel,
-            channel_id,
+            name: name.map(Arc::from),
             pid: std::process::id(),
             sequence_counter: Arc::new(AtomicU64::new(0)),
         }
@@ -73,7 +65,7 @@ impl Producer {
             meta_storage.push(MessageMeta {
                 message_id: base_msg_id + i as u64,
                 timestamp_ns: now,
-                channel_id: self.channel_id,
+                channel_id: self.channel.channel_id,
                 message_type: 1,
                 sender_pid: self.pid,
                 sender_runtime: 1,
@@ -124,7 +116,7 @@ impl Producer {
         let meta = MessageMeta {
             message_id: self.sequence_counter.fetch_add(1, Ordering::Relaxed),
             timestamp_ns: now,
-            channel_id: self.channel_id,
+            channel_id: self.channel.channel_id,
             message_type: 1,
             sender_pid: self.pid,
             sender_runtime: 1,
@@ -149,8 +141,13 @@ impl Producer {
         }
     }
 
-    /// Returns the channel ID for this producer
+    /// The channel's number.
     pub fn channel_id(&self) -> u32 {
-        self.channel_id
+        self.channel.channel_id
+    }
+
+    /// The channel's name, if it has one.
+    pub fn channel_name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
 }

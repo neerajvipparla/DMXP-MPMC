@@ -216,9 +216,13 @@ pub fn run_child() {
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let words: Vec<&str> = line.split_whitespace().collect();
         let number = |i: usize| words[i].parse::<usize>().unwrap();
-        let builder = |channel: usize| {
-            let name = region.as_ref().unwrap().name().to_string();
-            ChannelBuilder::new().with_region(name).with_channel_id(channel as u32)
+        // The channel is a name or a number, and the capacity can be missing.
+        let builder = || {
+            let builder = ChannelBuilder::new(words[1]).region(region.as_ref().unwrap().name());
+            match words.get(2) {
+                Some(capacity) => builder.capacity(capacity.parse().unwrap()),
+                None => builder,
+            }
         };
         let answer = match words[0] {
             // open <region> <size>: answers with the region ID and whether we created it
@@ -227,21 +231,18 @@ pub fn run_child() {
                 region = Some(opened);
                 answer
             }),
-            // producer <channel> <capacity>
-            "producer" => builder(number(1)).with_capacity(number(2)).build_producer().map(|p| {
+            // producer <channel> [capacity]
+            "producer" => builder().producer().map(|p| {
                 producer = Some(p);
                 "ok".into()
             }),
-            // consumer <channel>
-            "consumer" => builder(number(1)).build_consumer().map(|c| {
+            // consumer <channel> [capacity]
+            "consumer" => builder().consumer().map(|c| {
                 consumer = Some(c);
                 "ok".into()
             }),
             // remove <channel>
-            "remove" => region.as_ref().unwrap().lock_admin().and_then(|mut guard| {
-                region.as_ref().unwrap().remove_channel(&mut guard, number(1) as u32)?;
-                Ok("ok".into())
-            }),
+            "remove" => region.as_ref().unwrap().remove_channel(words[1]).map(|()| "ok".into()),
             // send <byte> <length>
             "send" => producer
                 .as_ref()
@@ -272,7 +273,7 @@ pub fn run_child() {
             // grow <channel> <capacity>: answers with the capacity that the channel has now
             "grow" => {
                 let allocator = SharedMemoryAllocator::from_region(Arc::clone(region.as_ref().unwrap()));
-                allocator.grow_channel(number(1) as u32, number(2)).map(|capacity| capacity.to_string())
+                allocator.grow_channel(words[1], number(2)).map(|capacity| capacity.to_string())
             }
             // drain <file>: receive until killed
             "drain" => drain(consumer.as_ref().unwrap(), words[1]),
@@ -316,6 +317,12 @@ pub fn run_child() {
                 producer.as_ref().unwrap(),
                 consumer.as_ref().unwrap(),
             )),
+            // close-channel: keep the region open
+            "close-channel" => {
+                producer = None;
+                consumer = None;
+                Ok("ok".into())
+            }
             "close" | "exit" => {
                 producer = None;
                 consumer = None;

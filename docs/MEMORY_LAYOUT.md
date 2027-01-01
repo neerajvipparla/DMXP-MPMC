@@ -1,4 +1,4 @@
-# Memory layout, version 3
+# Memory layout, version 4
 
 This is for people who work on DMXP or inspect a region. It is not a way to write your own
 client: a process that only reads and writes these bytes takes no lease and no claim cells, so
@@ -17,7 +17,8 @@ machine's (x86-64 and arm64 are little-endian).
 | 114,816 | 131,072 | 1,024 `ClaimCell` |
 | 245,888 | 128 | `RecoveryLog` |
 | 246,016 | 896 | reserved, zero |
-| 246,912 | rest | channel bands: arrays of `Slot` |
+| 246,912 | 32,768 | 256 `ChannelInfo` |
+| 279,680 | rest | channel bands: arrays of `Slot` |
 
 A band is `capacity * 1088` bytes rounded up to 128. Capacity is a power of two, at least 2.
 
@@ -26,7 +27,7 @@ A band is `capacity * 1088` bytes rounded up to 128. Capacity is a power of two,
 | Offset | Type | Field |
 |---:|---|---|
 | 0 | u64 | `magic` = `0x444D58505F4D454D` |
-| 8 | u32 | `version` = 3 |
+| 8 | u32 | `version` = 4 |
 | 12 | u32 | `max_channels` |
 | 16 | u32 | `channel_count` |
 | 20 | atomic u32 | `state`: 0 empty, 1 initialising, 2 ready, 3 retired (reset) |
@@ -81,6 +82,23 @@ A band is `capacity * 1088` bytes rounded up to 128. Capacity is a power of two,
 `capacity` and `band_offset` describe the current ring. If `growths` is not 0, positions before
 `band_start` are in the old ring. The slot of a position is `position % capacity` of its ring. See
 [growth.rs](../src/Core/region/growth.rs).
+
+## ChannelInfo (128 bytes)
+
+Entry `n` belongs to channel `n`. It is written under `admin.lock` while the channel's `state` is
+1 (initialising), and means nothing unless the `state` is 2 (active).
+
+| Offset | Type | Field |
+|---:|---|---|
+| 0 | u32 | `name_len`: 1 to 64, or 0 if the channel has only a number |
+| 4 | u32 | reserved |
+| 8 | 64 bytes | `name`: UTF-8, padded with zeros |
+| 72 | 32 bytes | `schema`: reserved for message schemas, zero |
+| 104 | 3 × u64 | `delivery`: reserved for at-least-once delivery, zero |
+
+A `name_len` above 64, or a `name` that no program could have chosen, counts as no name. A name has
+no control characters, no white space at its ends, and isn't only ASCII digits. A new name gets the
+highest free channel, from 255 down. If damage gives two channels the same name, the higher one has it.
 
 ## Slot (1088 bytes, aligned to 64)
 

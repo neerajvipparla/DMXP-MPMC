@@ -69,54 +69,46 @@ fn main() -> std::io::Result<()> {
     let ch3_sent = Arc::new(AtomicU64::new(0));
 
     // Build producers
-    let p0 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(0)
-        .with_capacity(1024)
-        .build_producer()?;
+    let p0 = ChannelBuilder::new(0)
+        .region_size(SHM_SIZE)
+        .capacity(1024)
+        .producer()?;
 
-    let p1 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(1)
-        .with_capacity(128)
-        .build_producer()?;
+    let p1 = ChannelBuilder::new(1)
+        .region_size(SHM_SIZE)
+        .capacity(128)
+        .producer()?;
 
-    let p2 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(2)
-        .with_capacity(64)
-        .build_producer()?;
+    let p2 = ChannelBuilder::new(2)
+        .region_size(SHM_SIZE)
+        .capacity(64)
+        .producer()?;
 
-    let p3 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(3)
-        .with_capacity(32)
-        .build_producer()?;
+    let p3 = ChannelBuilder::new(3)
+        .region_size(SHM_SIZE)
+        .capacity(32)
+        .producer()?;
 
     // Build consumers
-    let c0 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(0)
-        .with_capacity(1024)
-        .build_consumer()?;
+    let c0 = ChannelBuilder::new(0)
+        .region_size(SHM_SIZE)
+        .capacity(1024)
+        .consumer()?;
 
-    let c1 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(1)
-        .with_capacity(128)
-        .build_consumer()?;
+    let c1 = ChannelBuilder::new(1)
+        .region_size(SHM_SIZE)
+        .capacity(128)
+        .consumer()?;
 
-    let c2 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(2)
-        .with_capacity(64)
-        .build_consumer()?;
+    let c2 = ChannelBuilder::new(2)
+        .region_size(SHM_SIZE)
+        .capacity(64)
+        .consumer()?;
 
-    let c3 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(3)
-        .with_capacity(32)
-        .build_consumer()?;
+    let c3 = ChannelBuilder::new(3)
+        .region_size(SHM_SIZE)
+        .capacity(32)
+        .consumer()?;
 
     println!("✓ All channels ready. Starting traffic generation...\n");
 

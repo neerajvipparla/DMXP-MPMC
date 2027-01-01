@@ -22,10 +22,14 @@ fn child_process() {
 }
 
 fn builder(region: &TestRegion) -> ChannelBuilder {
-    ChannelBuilder::new()
-        .with_region(&region.0)
-        .with_buffer_size(MB)
-        .with_capacity(16)
+    channel(region, 0)
+}
+
+fn channel(region: &TestRegion, id: u32) -> ChannelBuilder {
+    ChannelBuilder::new(id)
+        .region(&region.0)
+        .region_size(MB)
+        .capacity(16)
 }
 
 fn dmxp_error<T>(result: io::Result<T>) -> DmxpError {
@@ -57,7 +61,7 @@ fn a_process_from_before_a_forced_reset_cant_delete_new_messages() {
     }
 
     Region::reset(&region.0, true).unwrap();
-    let producer = builder(&region).build_producer().unwrap();
+    let producer = builder(&region).producer().unwrap();
     for i in 0..3 {
         producer.send(vec![10 + i; BIG]).unwrap();
     }
@@ -108,8 +112,8 @@ fn creating_and_resetting_regions_leaks_nothing() {
     const ROUNDS: usize = 20;
     let region = TestRegion::new("leak");
     let round = || {
-        let producer = builder(&region).build_producer().unwrap();
-        let consumer = builder(&region).build_consumer().unwrap();
+        let producer = builder(&region).producer().unwrap();
+        let consumer = builder(&region).consumer().unwrap();
         producer.send([1; 5000]).unwrap();
         assert_eq!(consumer.receive().unwrap().unwrap(), [1; 5000]);
         drop((producer, consumer));
@@ -192,7 +196,7 @@ fn an_older_store_is_refused_and_can_be_reset() {
 #[serial]
 fn a_newer_store_is_never_deleted() {
     let region = TestRegion::new("storenew");
-    let producer = builder(&region).build_producer().unwrap();
+    let producer = builder(&region).producer().unwrap();
     producer.send([3; 5000]).unwrap();
     drop(producer);
     let ours = set_store_version(&region, 99);
@@ -202,7 +206,7 @@ fn a_newer_store_is_never_deleted() {
         assert_eq!(dmxp_error(Region::reset(&region.0, force)), DmxpError::IncompatibleStore);
     }
     set_store_version(&region, ours);
-    let consumer = builder(&region).build_consumer().unwrap();
+    let consumer = builder(&region).consumer().unwrap();
     assert_eq!(consumer.receive().unwrap().unwrap(), [3; 5000], "nothing was changed");
     drop(consumer);
 
@@ -218,12 +222,12 @@ fn a_newer_store_is_never_deleted() {
 #[serial]
 fn the_store_has_a_limit_and_accepts_messages_again_once_read() {
     let region = TestRegion::new("limit");
-    let err = builder(&region).with_max_store_chunks(0).build_producer().err().unwrap();
+    let err = builder(&region).max_store_chunks(0).producer().err().unwrap();
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-    let producer = builder(&region).with_max_store_chunks(2).build_producer().unwrap();
+    let producer = builder(&region).max_store_chunks(2).producer().unwrap();
     // Only the creator decides.
-    let consumer = builder(&region).with_max_store_chunks(9).build_consumer().unwrap();
+    let consumer = builder(&region).max_store_chunks(9).consumer().unwrap();
     let message = vec![5; BIG];
     producer.send(&message).unwrap();
     producer.send(&message).unwrap();
@@ -249,13 +253,13 @@ fn the_store_has_a_limit_and_accepts_messages_again_once_read() {
 fn every_path_acknowledges_a_message_exactly_once() {
     let region = TestRegion::new("ackonce");
     let allocator = SharedMemoryAllocator::from_region(Region::open(&region.0, MB).unwrap());
-    let kept = builder(&region).with_channel_id(1).build_producer().unwrap();
+    let kept = channel(&region, 1).producer().unwrap();
     kept.send([7; 5000]).unwrap();
     let unread = || allocator.sfu().shared_stats().unacked_entries;
     assert_eq!(unread(), 1);
 
-    let producer = builder(&region).with_capacity(4).build_producer().unwrap();
-    let consumer = builder(&region).build_consumer().unwrap();
+    let producer = builder(&region).capacity(4).producer().unwrap();
+    let consumer = builder(&region).capacity(4).consumer().unwrap();
     let large: &[u8] = &[1; 5000];
 
     // Peeking doesn't acknowledge; receiving does.
@@ -282,7 +286,7 @@ fn every_path_acknowledges_a_message_exactly_once() {
     allocator.remove_channel(0).unwrap_err();
     assert_eq!(unread(), 1);
 
-    let consumer = builder(&region).with_channel_id(1).build_consumer().unwrap();
+    let consumer = channel(&region, 1).consumer().unwrap();
     assert_eq!(consumer.receive().unwrap().unwrap(), [7; 5000]);
     assert_eq!(unread(), 0);
 }

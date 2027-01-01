@@ -1,108 +1,119 @@
-use super::{Consumer, Producer, DISCONNECT_AFTER};
-use crate::Core::alloc::SharedMemoryAllocator;
-use crate::Core::sfu::DEFAULT_MAX_CHUNKS;
+use super::{Consumer, Producer};
+use crate::ChannelKey;
+use crate::Core::alloc::{ChannelPartition, SharedMemoryAllocator};
 use crate::Core::region::{default_region_size, CreateOptions, Region, RegionName, Role};
-use std::sync::Arc;
+use crate::Core::sfu::DEFAULT_MAX_CHUNKS;
+use std::io;
 use std::time::Duration;
 
+/// Opens a [`Producer`] or a [`Consumer`] with settings of your own. For the usual ones, use
+/// [`Producer::open`] or [`Consumer::open`].
+///
+/// ```no_run
+/// # fn main() -> std::io::Result<()> {
+/// use dmxp::ChannelBuilder;
+/// let producer = ChannelBuilder::new("jobs").region("myapp").capacity(4096).producer()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// Opening creates the region and the channel if they don't exist, so programs can start in any
+/// order. What exists keeps its messages.
+#[derive(Clone, Debug)]
+#[must_use]
 pub struct ChannelBuilder {
-    buffer_size: Option<usize>,
-    channel_id: u32,
-    capacity: usize,
+    channel: ChannelKey,
     region: Option<String>,
+    region_size: Option<usize>,
     max_store_chunks: u32,
+    capacity: Option<usize>,
     disconnect_after: Option<Duration>,
 }
 
-impl Default for ChannelBuilder {
-    fn default() -> Self {
+impl ChannelBuilder {
+    /// A channel is a name, or a number from 0 to 255. See [`ChannelKey`].
+    ///
+    /// The same name always means the same channel. A channel with a name can't be opened by its
+    /// number: that fails with [`DmxpError::ChannelHasName`](crate::DmxpError).
+    pub fn new(channel: impl Into<ChannelKey>) -> Self {
         Self {
-            buffer_size: None,              // DMXP_REGION_SIZE, or 128 MB
-            channel_id: 0,                  // Default channel ID
-            capacity: 1024,                 // Default capacity
-            region: None,                   // DMXP_REGION, or the default region
+            channel: channel.into(),
+            region: None,
+            region_size: None,
             max_store_chunks: DEFAULT_MAX_CHUNKS,
-            disconnect_after: Some(DISCONNECT_AFTER),
+            capacity: None,
+            disconnect_after: None,
         }
     }
-}
 
-impl ChannelBuilder {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Size of the region in bytes. Only matters if this call creates the region. The default
-    /// is [`default_region_size`](crate::Core::region::default_region_size).
-    pub fn with_buffer_size(mut self, size: usize) -> Self {
-        self.buffer_size = Some(size);
-        self
-    }
-
-    /// Limit on the memory for messages that don't fit in a slot, in chunks of 32 MB. The
-    /// default is 32, or 1 GB. Only matters if this call creates the region.
+    /// Use the region with this name, of 1 to 40 bytes. The default is the one named by the
+    /// environment variable `DMXP_REGION`, or else `default`.
     ///
-    /// Unread messages never expire. Once the limit is reached, sending a large message fails
-    /// with [`DmxpError::OutOfSharedMemory`](crate::DmxpError) until consumers catch up.
-    pub fn with_max_store_chunks(mut self, chunks: u32) -> Self {
-        self.max_store_chunks = chunks;
-        self
-    }
-
-    pub fn with_channel_id(mut self, channel_id: u32) -> Self {
-        self.channel_id = channel_id;
-        self
-    }
-
-    /// Use the region with this name instead of `DMXP_REGION` or the default one.
-    ///
-    /// Regions are fully separate: channel 0 of one has nothing to do with channel 0 of
-    /// another. Names can be up to 40 bytes long.
-    pub fn with_region(mut self, name: impl Into<String>) -> Self {
+    /// Regions are fully separate: a channel of one has nothing to do with a channel of the same
+    /// name in another.
+    pub fn region(mut self, name: impl Into<String>) -> Self {
         self.region = Some(name.into());
         self
     }
 
-    pub fn with_capacity(mut self, capacity: usize) -> Self {
-        self.capacity = capacity;
+    /// Give the channel at least this many slots, for one message each: a power of two, at least
+    /// 2. A channel that exists and is smaller grows, while others use it; see
+    /// [`Region::grow_channel`] for when that fails.
+    ///
+    /// Without this, a new channel gets 1,024 slots, and one that exists stays as it is.
+    pub fn capacity(mut self, slots: usize) -> Self {
+        self.capacity = Some(slots);
         self
     }
 
-    /// For consumers: a blocking receive fails with `DmxpError::Disconnected` once the channel
-    /// is empty and has had no live producer for this long. `None` waits forever. The default
-    /// is 5 seconds. A paused producer is alive.
-    pub fn with_disconnect_after(mut self, grace: Option<Duration>) -> Self {
-        self.disconnect_after = grace;
+    /// Size of the region in bytes, if this creates it. The default is the environment variable
+    /// `DMXP_REGION_SIZE`, or else 128 MB, or less where shared memory is small.
+    pub fn region_size(mut self, bytes: usize) -> Self {
+        self.region_size = Some(bytes);
         self
     }
 
-    fn region_name(&self) -> std::io::Result<RegionName> {
-        match &self.region {
-            Some(name) => RegionName::new(name),
-            None => RegionName::from_env(),
-        }
+    /// Limit on the memory for messages that don't fit in a slot, in chunks of 32 MB, if this
+    /// creates the region. The default is 32, or 1 GB.
+    ///
+    /// Unread messages never expire. Once the limit is reached, sending a large message fails
+    /// with [`DmxpError::OutOfSharedMemory`](crate::DmxpError) until consumers catch up.
+    pub fn max_store_chunks(mut self, chunks: u32) -> Self {
+        self.max_store_chunks = chunks;
+        self
     }
 
-    /// Open the channel for sending. Creates the region and the channel if they don't exist;
-    /// existing ones keep their size and capacity.
-    pub fn build_producer(self) -> std::io::Result<Producer> {
+    /// For consumers: let [`Consumer::receive`] fail with
+    /// [`DmxpError::Disconnected`](crate::DmxpError) once the channel is empty and has had no live
+    /// producer for this long. Without this, it waits for ever. A paused producer is alive.
+    pub fn disconnect_after(mut self, grace: Duration) -> Self {
+        self.disconnect_after = Some(grace);
+        self
+    }
+
+    /// Open the channel for sending.
+    pub fn producer(self) -> io::Result<Producer> {
+        Ok(Producer::new(self.open(Role::Producer)?, self.channel.name()))
+    }
+
+    /// Open the channel for receiving.
+    pub fn consumer(self) -> io::Result<Consumer> {
+        let channel = self.open(Role::Consumer)?;
+        Ok(Consumer::new(channel, self.channel.name(), self.disconnect_after))
+    }
+
+    fn open(&self, role: Role) -> io::Result<ChannelPartition> {
+        // Before creating anything.
+        self.channel.check()?;
+        let region = match &self.region {
+            Some(name) => RegionName::new(name)?,
+            None => RegionName::from_env()?,
+        };
         let options = CreateOptions {
-            size: self.buffer_size.map_or_else(default_region_size, Ok)?,
+            size: self.region_size.map_or_else(default_region_size, Ok)?,
             max_store_chunks: self.max_store_chunks,
         };
-        let region = Region::open_with(&self.region_name()?, Some(options))?;
-        let allocator = SharedMemoryAllocator::from_region(region);
-        let channel =
-            allocator.open_channel(self.channel_id, Some(self.capacity), Role::Producer)?;
-        Ok(Producer::new(Arc::new(allocator), channel, self.channel_id))
-    }
-
-    /// Open the channel for receiving. Returns `NotFound` if the region or channel doesn't
-    /// exist yet.
-    pub fn build_consumer(self) -> std::io::Result<Consumer> {
-        let region = Region::open_named(&self.region_name()?, None)?;
-        let allocator = SharedMemoryAllocator::from_region(region);
-        let channel = allocator.open_channel(self.channel_id, None, Role::Consumer)?;
-        Ok(Consumer::new(Arc::new(allocator), channel, self.channel_id, self.disconnect_after))
+        let region = Region::open_with(&region, Some(options))?;
+        SharedMemoryAllocator::from_region(region).open_channel(self.channel.clone(), self.capacity, role)
     }
 }

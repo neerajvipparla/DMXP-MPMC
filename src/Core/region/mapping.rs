@@ -5,11 +5,13 @@ use std::mem::size_of;
 use std::ptr::{addr_of, addr_of_mut};
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::failpoint::failpoint;
 use super::locks::{AdminGuard, FileId};
 use super::name::RegionName;
 use crate::Core::SharedMemory::{
     attach_shared_memory, shared_memory_size, SharedMemoryBackend,
 };
+use crate::channel_key::broken_rule;
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::*;
 use crate::MPMC::Buffer::view::{Band, View};
@@ -275,6 +277,44 @@ impl Mapping {
     pub(super) fn channel_ext(&self, channel: usize) -> &ChannelExt {
         // SAFETY: valid pointer, and the changing fields are atomic.
         unsafe { &*addr_of!((*self.channel_ptr(channel)).ext) }
+    }
+
+    /// Panics if `channel` is out of range, like `process`.
+    fn channel_info_ptr(&self, channel: usize) -> *mut ChannelInfo {
+        assert!(channel < MAX_CHANNELS);
+        let offset = CHANNEL_INFO_OFFSET + channel * size_of::<ChannelInfo>();
+        // SAFETY: as for `process`.
+        unsafe { self.shm.as_ptr().add(offset).cast() }
+    }
+
+    /// The name of an `ACTIVE` channel. `None` if it has none, or if what is there can't be one.
+    pub(super) fn channel_name(&self, _guard: &AdminGuard, channel: usize) -> Option<String> {
+        if channel >= MAX_CHANNELS || !self.is_active(channel) {
+            return None;
+        }
+        // SAFETY: inside the mapping and aligned, admin.lock excludes every writer, and any bytes
+        // are valid for these types.
+        let info = unsafe { self.channel_info_ptr(channel).read_volatile() };
+        let bytes = info.name.get(..info.name_len as usize)?;
+        let name = std::str::from_utf8(bytes).ok()?;
+        broken_rule(name).is_none().then(|| name.to_owned())
+    }
+
+    /// Name a channel that isn't `ACTIVE` yet. Whatever a removed channel, or one that was never
+    /// finished, left in the entry is replaced.
+    pub(super) fn store_channel_info(&self, _guard: &AdminGuard, channel: usize, name: Option<&str>) {
+        let name = name.unwrap_or_default().as_bytes();
+        let info = self.channel_info_ptr(channel);
+        let mut padded = [0; MAX_CHANNEL_NAME];
+        padded[..name.len()].copy_from_slice(name);
+        // SAFETY: inside the mapping and aligned. We hold admin.lock, and nobody reads the entry
+        // of a channel that isn't ACTIVE.
+        unsafe {
+            info.write_bytes(0, 1);
+            addr_of_mut!((*info).name).write_volatile(padded);
+            failpoint!("channel.naming");
+            addr_of_mut!((*info).name_len).write_volatile(name.len() as u32);
+        }
     }
 
     /// Panics if `channel` is out of range, like `process`.
