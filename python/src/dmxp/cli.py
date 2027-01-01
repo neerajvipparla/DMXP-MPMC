@@ -299,13 +299,22 @@ def doctor(args: argparse.Namespace) -> int:
 # ---- main -------------------------------------------------------------------
 
 
+def _name(text: str) -> str:
+    """An argument that names something."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise argparse.ArgumentTypeError("not valid UTF-8") from None
+    return text
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="dmxp", description="Look at DMXP channels and find out why messages don't arrive."
     )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
-        "--region", metavar="R", help="default: DMXP_REGION, or else the region \"default\""
+        "--region", metavar="R", type=_name, help="default: DMXP_REGION, or else the region \"default\""
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
@@ -317,10 +326,10 @@ def _parser() -> argparse.ArgumentParser:
     sub = add("status", show_status, "Show the channels, what waits in them, and who uses them.")
     sub.add_argument("--json", action="store_true", help="for programs; see dmxp.h for the fields")
     sub = add("send", send, "Send one message. Creates the channel if it is missing.")
-    sub.add_argument("channel", help="name or number")
+    sub.add_argument("channel", type=_name, help="name or number")
     sub.add_argument("text", help="the message, or - to read it from standard input")
     sub = add("peek", peek, "Show the next message of a channel, without taking it.")
-    sub.add_argument("channel", help="name or number")
+    sub.add_argument("channel", type=_name, help="name or number")
     sub = add("reset", reset, "Delete a region with all its channels and messages.")
     sub.add_argument("--force", action="store_true", help="even while programs use it")
     sub.add_argument("--yes", action="store_true", help="with --force: don't ask")

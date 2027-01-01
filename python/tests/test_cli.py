@@ -290,7 +290,8 @@ class Reset(Case):
 
 class Usage(Case):
     def test_wrong_usage(self):
-        for args in ([], ["nothing"], ["send", "jobs"], ["status", "--what"]):
+        for args in ([], ["nothing"], ["send", "jobs"], ["status", "--what"], ["peek", b"\xff"],
+                     ["status", "--region", b"\xff"]):
             self.assertEqual(
                 subprocess.run([sys.executable, "-m", "dmxp", *args], capture_output=True,
                                env=environment()).returncode, 2, args)
