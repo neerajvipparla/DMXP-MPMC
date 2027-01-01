@@ -93,8 +93,13 @@ def count(number: int, thing: str) -> str:
 
 
 def printable(name: str) -> str:
-    """Names can hold characters that would confuse a terminal."""
-    return "".join(ch if ch.isprintable() else f"\\u{ord(ch):04x}" for ch in name)
+    """Names can hold characters that would confuse a terminal, or that it can't show."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+
+    def can_show(ch: str) -> bool:
+        return ch.isprintable() and ch.encode(encoding, "ignore") != b""
+
+    return "".join(ch if can_show(ch) else f"\\u{ord(ch):04x}" for ch in name)
 
 
 def quoted(name: str) -> str:
@@ -317,13 +322,18 @@ def check_processes(
     for process in status["processes"]:
         by_state.setdefault(process["state"], []).append(process["pid"])
     findings = []
-    if by_state["dead"]:
+    dead = processes(by_state["dead"])
+    if by_state["dead"] and by_state["alive"]:
         findings.append(Finding(
             PROBLEM,
-            f"{processes(by_state['dead']).capitalize()} died without closing the region, and "
-            "nobody has cleaned up yet.",
-            "Find out why (killed, crashed, out of memory?) and start it again. The next program "
-            "that opens the region cleans up.",
+            f"The programs that run should have cleaned up after {dead}, which died, but haven't.",
+            "One of them is probably paused. Resume it, or restart them all.",
+        ))
+    elif by_state["dead"]:
+        findings.append(Finding(
+            NOTE,
+            f"No program uses the region now. The last to do so, {dead}, ended without closing "
+            "it: stopped by a signal, or crashed. The next program that opens it cleans up.",
         ))
     if by_state["unknown"]:
         findings.append(Finding(
@@ -340,8 +350,8 @@ def check_processes(
             f"Resume it (kill -CONT {pid}) or stop it.",
         ))
     if not findings:
-        text = f"{count(len(by_state['alive']), 'process')} using the region."
-        findings.append(Finding(OK, f"Programs: {text}"))
+        text = f"Programs: {count(len(by_state['alive']), 'process')} using the region."
+        findings.append(Finding(OK, text))
     return findings
 
 

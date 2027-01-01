@@ -25,13 +25,13 @@ from dmxp._doctor import MB, NOTE, OK, PROBLEM, Machine
 LIMIT = 30  # seconds for any command
 
 # A program that opens channels ("send:jobs", "receive:jobs"), sends ("put:jobs:3"), says that it is
-# ready, and goes on until its input closes. It uses the C interface only.
+# ready, goes on until its input closes, and then closes everything. It uses the C interface only.
 PROGRAM = """
 import ctypes, sys
 from dmxp import _ffi
 lib = _ffi.library()
 options = _ffi.Options(ctypes.sizeof(_ffi.Options), sys.argv[1].encode(), 0, 0)
-opened = {}
+opened, closing = {}, []
 for word in sys.argv[2:]:
     what, channel, *number = word.split(":")
     if what == "put":
@@ -43,8 +43,11 @@ for word in sys.argv[2:]:
     handle = function(channel.encode(), options)
     assert handle, _ffi.last_error()
     opened.setdefault(channel, handle)
+    closing.append((lib.dmxp_producer_free if what == "send" else lib.dmxp_consumer_free, handle))
 print("ready", flush=True)
 sys.stdin.read()
+for free, handle in closing:
+    free(handle)
 """
 
 
@@ -330,12 +333,13 @@ class Doctor(Case):
         dead = self.program("send:jobs")
         dead.kill()
         dead.wait()
-        self.assertIn(f"Process {dead.pid} died", words(self.dmxp("doctor", code=1)[0]))
+        out = words(self.dmxp("doctor")[0])
+        self.assertIn(f"NOTE No program uses the region now. The last to do so, process {dead.pid}", out)
         paused = self.program("send:jobs")
         paused.send_signal(signal.SIGSTOP)
         out = words(self.dmxp("doctor", code=1)[0])
         self.assertIn(f"kill -CONT {paused.pid}", out)
-        self.assertNotIn(f"{dead.pid} died", out)
+        self.assertNotIn(str(dead.pid), out)
 
     def test_wrong_settings(self):
         self.assertIn(
@@ -408,6 +412,18 @@ class Checks(unittest.TestCase):
         self.assertIn("no channels", self.only_problem(check()))
         # A number has no similar names.
         self.only_problem(check(channel(None, 7, receivers=[])))
+
+    def test_processes(self):
+        machine = Machine(platform="linux", root=Path("/nowhere"))
+
+        def check(*states):
+            processes = [{"pid": pid, "state": state} for pid, state in enumerate(states)]
+            return _doctor.check_processes(status(processes=processes), machine, None)
+
+        self.assertEqual(check("alive"), [(OK, "Programs: 1 process using the region.", "")])
+        self.assertEqual([finding.level for finding in check("dead", "dead")], [NOTE])
+        self.assertIn("after process 1, which died", self.only_problem(check("alive", "dead")))
+        self.assertIn("lock files of process 0", self.only_problem(check("unknown")))
 
     def test_similar_names(self):
         names = ["jobs", "Orders", "mail", "jobs-done"]
