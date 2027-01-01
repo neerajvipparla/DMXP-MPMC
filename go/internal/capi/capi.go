@@ -1,7 +1,6 @@
 // Package capi is the only place that calls the C library (dmxp.h).
 //
 // It adds no locking: the caller makes sure that no call overlaps or follows Free.
-// Comments that start with "contract:" mark what changes with the next C interface.
 package capi
 
 /*
@@ -32,24 +31,21 @@ static dmxpgo_opened dmxpgo_open_result(void *handle) {
     return r;
 }
 
-// contract: dmxp_producer_open(channel, options)
-static dmxpgo_opened dmxpgo_producer_open(uint32_t channel, uint32_t capacity) {
-    return dmxpgo_open_result(dmxp_producer_new(channel, capacity));
+// Go may not keep a pointer in C memory, so the options are built here. Takes strings that Go
+// allocated with malloc, and frees them.
+static dmxpgo_opened dmxpgo_open(bool producer, char *channel, char *region, uint32_t capacity) {
+    dmxp_options options = { .size = sizeof options, .region = region, .capacity = capacity };
+    dmxpgo_opened r = dmxpgo_open_result(
+        producer ? (void *)dmxp_producer_open(channel, &options)
+                 : (void *)dmxp_consumer_open(channel, &options));
+    free(channel);
+    free(region);
+    return r;
 }
 
-// contract: dmxp_consumer_open(channel, options)
-static dmxpgo_opened dmxpgo_consumer_open(uint32_t channel) {
-    return dmxpgo_open_result(dmxp_consumer_new(channel));
-}
-
-static dmxpgo_status dmxpgo_grow(uint32_t channel, uint32_t capacity) {
-    return dmxpgo_result(dmxp_channel_grow(channel, capacity, NULL));
-}
-
-// contract: dmxp_producer_send_timeout(handle, data, len, 0), because dmxp_producer_send
-// will wait for room. The Go package waits by itself, without keeping an OS thread.
+// Never waits. The Go package waits by itself, without keeping an OS thread.
 static dmxpgo_status dmxpgo_try_send(ProducerHandle *handle, const uint8_t *data, size_t len) {
-    return dmxpgo_result(dmxp_producer_send(handle, data, len));
+    return dmxpgo_result(dmxp_producer_send_timeout(handle, data, len, 0));
 }
 
 static dmxpgo_received dmxpgo_receive(ConsumerHandle *handle, int32_t timeout_ms,
@@ -74,9 +70,6 @@ static dmxpgo_status dmxpgo_disconnected(ConsumerHandle *handle) {
 import "C"
 
 import (
-	"errors"
-	"fmt"
-	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -144,72 +137,35 @@ func take(s C.dmxpgo_status) error {
 	return e
 }
 
-// contract: dmxp_producer_open and dmxp_consumer_open take the name and the region, so that
-// only the check for zero bytes stays, which C can't see.
-func channelNumber(channel string, o Options) (C.uint32_t, error) {
+func open(producer bool, channel string, o Options) (unsafe.Pointer, error) {
+	// C would take a zero byte for the end.
 	if strings.IndexByte(channel, 0) >= 0 || strings.IndexByte(o.Region, 0) >= 0 {
-		return 0, &Error{InvalidArg, "a channel or region name can't contain a zero byte"}
+		return nil, &Error{InvalidArg, "a channel or region name can't contain a zero byte"}
 	}
+	var region *C.char
 	if o.Region != "" {
-		return 0, fmt.Errorf("this version can't choose a region in code; set DMXP_REGION: %w", errors.ErrUnsupported)
+		region = C.CString(o.Region)
 	}
-	if channel == "" {
-		return 0, &Error{InvalidArg, "the channel name is empty"}
-	}
-	if strings.Trim(channel, "0123456789") != "" {
-		return 0, fmt.Errorf("channel %q: this version supports only numbers, such as \"7\": %w", channel, errors.ErrUnsupported)
-	}
-	number, err := strconv.ParseUint(channel, 10, 32)
-	if err != nil {
-		return 0, &Error{InvalidArg, "channel numbers are 0 to 255, not " + channel}
-	}
-	return C.uint32_t(number), nil
+	opened := C.dmxpgo_open(C.bool(producer), C.CString(channel), region, C.uint32_t(o.Capacity))
+	return opened.handle, take(opened.status)
 }
-
-const defaultCapacity = 1024
 
 // OpenProducer opens a producer, creating the region and the channel if needed.
 func OpenProducer(channel string, o Options) (*Producer, error) {
-	number, err := channelNumber(channel, o)
+	handle, err := open(true, channel, o)
 	if err != nil {
 		return nil, err
 	}
-	// contract: dmxp_producer_open takes capacity 0 for the default, and grows the channel.
-	capacity := C.uint32_t(o.Capacity)
-	if capacity == 0 {
-		capacity = defaultCapacity
-	}
-	opened := C.dmxpgo_producer_open(number, capacity)
-	if err := take(opened.status); err != nil {
-		return nil, err
-	}
-	p := &Producer{(*C.ProducerHandle)(opened.handle)}
-	if o.Capacity != 0 {
-		if err := take(C.dmxpgo_grow(number, capacity)); err != nil {
-			p.Free()
-			return nil, err
-		}
-	}
-	return p, nil
+	return &Producer{(*C.ProducerHandle)(handle)}, nil
 }
 
 // OpenConsumer opens a consumer, creating the region and the channel if needed.
 func OpenConsumer(channel string, o Options) (*Consumer, error) {
-	number, err := channelNumber(channel, o)
+	handle, err := open(false, channel, o)
 	if err != nil {
 		return nil, err
 	}
-	// contract: dmxp_consumer_open creates what is missing. Today only a producer does.
-	p, err := OpenProducer(channel, o)
-	if err != nil {
-		return nil, err
-	}
-	defer p.Free()
-	opened := C.dmxpgo_consumer_open(number)
-	if err := take(opened.status); err != nil {
-		return nil, err
-	}
-	return &Consumer{(*C.ConsumerHandle)(opened.handle)}, nil
+	return &Consumer{(*C.ConsumerHandle)(handle)}, nil
 }
 
 func pointer(b []byte) *C.uint8_t { return (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(b))) }

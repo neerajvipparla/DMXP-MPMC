@@ -13,16 +13,20 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// The tests use the region DMXP_REGION, or "dmxp-go-tests", and a channel each.
+// The tests use the region DMXP_REGION, or this one, and a channel each. Its number is the
+// version of the memory layout, because a region that an older version left can't be opened.
+const testRegion = "dmxp-go-tests-4"
+
 func TestMain(m *testing.M) {
 	if os.Getenv("DMXP_REGION") == "" {
-		os.Setenv("DMXP_REGION", "dmxp-go-tests")
+		os.Setenv("DMXP_REGION", testRegion)
 	}
 	if channel := os.Getenv("DMXP_GO_TEST_SEND"); channel != "" {
 		sendUntilKilled(channel)
@@ -449,9 +453,10 @@ func TestErrors(t *testing.T) {
 		{"1", []Option{WithCapacity(3)}, ErrInvalidArgument},
 		{"1", []Option{WithCapacity(-1)}, ErrInvalidArgument},
 		{"1", []Option{WithCapacity(1 << 40)}, ErrInvalidArgument},
-		// contract: names and regions in code will work; test that they do instead.
-		{"jobs", nil, errors.ErrUnsupported},
-		{"1", []Option{WithRegion("other")}, errors.ErrUnsupported},
+		{" a", nil, ErrInvalidArgument},
+		{"caf\xe9", nil, ErrInvalidArgument},
+		{"1", []Option{WithRegion("")}, ErrInvalidArgument},
+		{"1", []Option{WithRegion("12345678901234567890123456789012345678901")}, ErrInvalidArgument},
 	} {
 		if p, err := NewProducer(test.channel, test.options...); p != nil || !errors.Is(err, test.want) {
 			t.Errorf("producer %q: %v, want %v", test.channel, err, test.want)
@@ -469,6 +474,104 @@ func TestErrors(t *testing.T) {
 	var e *Error
 	if !errors.As(err, &e) || e.Code != -8 || errors.Is(err, ErrChannelFull) {
 		t.Errorf("wrong error: %#v", err)
+	}
+}
+
+// drained opens a channel by name and empties it.
+func drained(t *testing.T, channel string, options ...Option) *Consumer {
+	t.Helper()
+	c, err := NewConsumer(channel, options...)
+	check(t, err)
+	t.Cleanup(func() { c.Close() })
+	for {
+		if _, ok, err := c.TryReceive(); err != nil || !ok {
+			check(t, err)
+			return c
+		}
+	}
+}
+
+func TestNames(t *testing.T) {
+	// The consumer starts first, and waits for its sender.
+	c := drained(t, "go names é")
+	received := make(chan Message)
+	go func() {
+		m, err := c.Receive()
+		if err != nil {
+			t.Error(err)
+		}
+		received <- m
+	}()
+	time.Sleep(50 * time.Millisecond)
+	p, err := NewProducer("go names é")
+	check(t, err)
+	defer p.Close()
+	check(t, p.Send([]byte("hello")))
+	m := <-received
+	if string(m.Data) != "hello" {
+		t.Fatalf("got %q", m.Data)
+	}
+
+	other := drained(t, "go other name")
+	check(t, p.Send([]byte("not for the other")))
+	if _, ok, err := other.TryReceive(); ok || err != nil {
+		t.Error("two names share a channel", err)
+	}
+	check(t, func() error { _, err := c.Receive(); return err }())
+
+	_, err = NewProducer(strconv.Itoa(int(m.Meta.ChannelID)))
+	wantError(t, err, ErrInvalidArgument)
+	if !strings.Contains(err.Error(), "go names é") {
+		t.Errorf("the error doesn't say the name: %v", err)
+	}
+}
+
+func TestRegions(t *testing.T) {
+	here := drained(t, "regions")
+	there := drained(t, "regions", WithRegion(testRegion+"-other"))
+	p, err := NewProducer("regions", WithRegion(testRegion+"-other"))
+	check(t, err)
+	defer p.Close()
+	check(t, p.Send([]byte("x")))
+	if _, ok, err := here.TryReceive(); ok || err != nil {
+		t.Error("arrived in the wrong region", err)
+	}
+	if m, ok, err := there.TryReceive(); !ok || err != nil || string(m.Data) != "x" {
+		t.Error(m, ok, err)
+	}
+}
+
+// A Python program answers on the channel that we name. Skipped without Python or the shared
+// library.
+func TestWithPython(t *testing.T) {
+	const script = `
+import dmxp
+with dmxp.Consumer("go-to-python") as requests, dmxp.Producer("python-to-go") as replies:
+    replies.send(requests.receive(10).text().upper())
+`
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("no Python")
+	}
+	replies := drained(t, "python-to-go")
+	drained(t, "go-to-python")
+	command := exec.Command(python, "-B", "-c", script)
+	command.Env = append(os.Environ(), "PYTHONPATH=../python/src")
+	if out, err := exec.Command(python, "-B", "-c",
+		"import sys; sys.path.insert(0, '../python/src'); import dmxp; dmxp._ffi.library()").CombinedOutput(); err != nil {
+		t.Skipf("no Python package with its library: %s", out)
+	}
+	p, err := NewProducer("go-to-python")
+	check(t, err)
+	defer p.Close()
+	check(t, p.Send([]byte("from go é")))
+	out, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	m, ok, err := replies.TryReceive()
+	if !ok || err != nil || string(m.Data) != "FROM GO É" {
+		t.Errorf("got %q, %v, %v", m.Data, ok, err)
 	}
 }
 

@@ -29,7 +29,8 @@ type Consumer struct {
 }
 
 // NewConsumer opens a channel for receiving, creating the region and the channel if needed.
-// The channel is a number from "0" to "255".
+// The channel is a name of 1 to 64 bytes, such as "jobs", or a number from "0" to "255". A
+// channel that has a name can't be opened by its number.
 func NewConsumer(channel string, opts ...Option) (*Consumer, error) {
 	o, err := apply(opts)
 	if err != nil {
