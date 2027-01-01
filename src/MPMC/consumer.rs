@@ -186,15 +186,6 @@ impl Consumer {
         Ok(found)
     }
 
-    /// Like [`peek`](Self::peek), but waits, and ends as [`receive`](Self::receive) does. Only for
-    /// the C interface.
-    pub(crate) fn peek_blocking(&self) -> io::Result<(MessageMeta, Vec<u8>)> {
-        let message = self.block_on(|| self.peek())?;
-        // As in `peek_timeout`.
-        self.channel.buffer().pass_on_wake();
-        Ok(message)
-    }
-
     /// Keep count of messages that were received but not handed on. See `HeldMessages`.
     pub(crate) fn held_messages(&self) -> io::Result<Option<HeldMessages>> {
         let handle = self.channel.buffer().handle.clone();

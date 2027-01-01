@@ -51,6 +51,17 @@ class Meta(c.Structure):
     ]
 
 
+class Options(c.Structure):
+    """Settings for opening a channel (dmxp_options in dmxp.h)."""
+
+    _fields_ = [
+        ("size", c.c_size_t),
+        ("region", c.c_char_p),
+        ("capacity", c.c_uint32),
+        ("disconnect_after_ms", c.c_int32),
+    ]
+
+
 _library: Optional[c.CDLL] = None
 
 
@@ -82,19 +93,19 @@ def library() -> c.CDLL:
     except OSError as e:
         raise DMXPError(f"cannot load the DMXP library: {e}") from e
     handle, size, psize = c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)
-    pmeta = c.POINTER(Meta)
-    code = c.c_int32
+    pmeta, poptions = c.POINTER(Meta), c.POINTER(Options)
+    code, text = c.c_int32, c.c_char_p
     for name, restype, argtypes in [
         ("dmxp_last_error", size, [c.c_char_p, size]),
         ("dmxp_last_error_code", code, []),
-        ("dmxp_channel_count", code, []),
-        ("dmxp_list_channels", code, [c.POINTER(c.c_uint32), size, psize]),
-        ("dmxp_channel_grow", code, [c.c_uint32, c.c_uint32, c.POINTER(c.c_uint32)]),
-        ("dmxp_producer_new", handle, [c.c_uint32, c.c_uint32]),
-        ("dmxp_producer_send", code, [handle, c.c_char_p, size]),
-        ("dmxp_producer_send_batch", code, [handle, c.POINTER(c.c_char_p), psize, size]),
+        ("dmxp_channel_grow", code, [text, text, c.c_uint32, c.POINTER(c.c_uint32)]),
+        ("dmxp_channel_remove", code, [text, text]),
+        ("dmxp_producer_open", handle, [text, poptions]),
+        ("dmxp_producer_send_timeout", code, [handle, c.c_char_p, size, c.c_int32]),
+        ("dmxp_producer_send_batch_timeout", code,
+         [handle, c.POINTER(c.c_char_p), psize, size, c.c_int32]),
         ("dmxp_producer_free", None, [handle]),
-        ("dmxp_consumer_new", handle, [c.c_uint32]),
+        ("dmxp_consumer_open", handle, [text, poptions]),
         ("dmxp_consumer_receive_ext", code, [handle, c.c_int32, c.c_char_p, psize, pmeta]),
         ("dmxp_consumer_peek_timeout", code, [handle, c.c_int32, c.c_char_p, psize, pmeta]),
         ("dmxp_consumer_disconnected", code, [handle]),

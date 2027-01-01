@@ -13,8 +13,8 @@ Build the library first with `cargo build --release`.
 #include "dmxp.h"
 
 int main(void) {
-    ProducerHandle *producer = dmxp_producer_new(7, 1024); /* channel, slots */
-    ConsumerHandle *consumer = producer ? dmxp_consumer_new(7) : NULL;
+    ProducerHandle *producer = dmxp_producer_open("jobs", NULL);
+    ConsumerHandle *consumer = producer ? dmxp_consumer_open("jobs", NULL) : NULL;
     if (!consumer) {
         char error[256];
         dmxp_last_error(error, sizeof error);

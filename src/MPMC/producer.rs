@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long a send without a limit of its own waits for room.
-const SEND_LIMIT: Duration = Duration::from_secs(5);
+pub(crate) const SEND_LIMIT: Duration = Duration::from_secs(5);
 
 /// Sends messages to a channel. A clone sends to the same channel, and threads can share one.
 ///

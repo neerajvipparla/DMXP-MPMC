@@ -15,7 +15,7 @@ import math
 import os
 import threading
 import time
-from typing import Iterable, List, Optional, Tuple, Union
+from typing import Iterable, Optional, Tuple, Union
 
 from ._ffi import (
     ERROR_BUSY,
@@ -34,6 +34,7 @@ from ._ffi import (
     SUCCESS,
     DMXPError,
     Meta,
+    Options,
     last_error,
     library,
 )
@@ -42,7 +43,7 @@ __version__ = "0.1.0"
 MAX_CHANNELS = 256  # channel IDs are 0 to 255
 
 __all__ = [
-    "Producer", "Consumer", "Meta", "DMXPError", "channel_count", "list_channels",
+    "Producer", "Consumer", "Meta", "DMXPError",
     "grow_channel",
     "last_error", "library", "MAX_CHANNELS", "SUCCESS", "ERROR_NULL_POINTER",
     "ERROR_INVALID_ARG", "ERROR_CHANNEL_FULL", "ERROR_EMPTY", "ERROR_INTERNAL",
@@ -70,22 +71,6 @@ def _after_fork_in_child() -> None:
 os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
-def channel_count() -> int:
-    """The number of channels in the region, which must exist."""
-    count = library().dmxp_channel_count()
-    if count < 0:
-        raise DMXPError(last_error(), count)
-    return count
-
-
-def list_channels() -> List[int]:
-    """The IDs of the channels in the region."""
-    ids = (c.c_uint32 * MAX_CHANNELS)()
-    count = c.c_size_t()
-    _check(library().dmxp_list_channels(ids, MAX_CHANNELS, c.byref(count)))
-    return list(ids[: count.value])
-
-
 def grow_channel(channel: int, capacity: int) -> int:
     """Make sure that a channel has at least capacity slots (a power of two), while
     programs use it, and return the capacity that it has now. The channel must exist.
@@ -95,7 +80,7 @@ def grow_channel(channel: int, capacity: int) -> int:
     """
     now = c.c_uint32()
     channel, capacity = _u32("channel", channel), _u32("capacity", capacity)
-    _check(library().dmxp_channel_grow(channel, capacity, c.byref(now)))
+    _check(library().dmxp_channel_grow(None, b"%d" % channel, capacity, c.byref(now)))
     return now.value
 
 
@@ -124,13 +109,15 @@ class _Handle:
     _kind = ""  # "producer" or "consumer"
     _ptr: Optional[int] = None
 
-    def _open(self, *args: int) -> None:
+    def _open(self, channel: int, capacity: int = 0) -> None:
         self._lib = library()
         self._lock = threading.RLock()
         self._active = 0  # calls now using the handle
         self._closed = False
         self._generation = _fork_generation
-        self._ptr = getattr(self._lib, f"dmxp_{self._kind}_new")(*args)
+        self._ptr = getattr(self._lib, f"dmxp_{self._kind}_open")(
+            b"%d" % channel, Options(size=c.sizeof(Options), capacity=capacity)
+        )
         if not self._ptr:
             raise DMXPError(last_error(), self._lib.dmxp_last_error_code())
 
@@ -203,7 +190,7 @@ class Producer(_Handle):
         data = _as_bytes(data)
         handle = self._acquire()
         try:
-            _check(self._lib.dmxp_producer_send(handle, data, len(data)))
+            _check(self._lib.dmxp_producer_send_timeout(handle, data, len(data), 0))
         finally:
             self._release()
 
@@ -215,7 +202,8 @@ class Producer(_Handle):
         lengths = (c.c_size_t * count)(*map(len, items))
         handle = self._acquire()
         try:
-            _check(self._lib.dmxp_producer_send_batch(handle, pointers, lengths, count))
+            _check(self._lib.dmxp_producer_send_batch_timeout(
+                handle, pointers, lengths, count, 0))
         finally:
             self._release()
 

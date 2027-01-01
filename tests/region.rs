@@ -451,10 +451,15 @@ fn reset_rejects_even_a_pending_ffi_message() {
     let region = TestRegion::new("pending");
     let producer = builder(&region).producer().unwrap();
     producer.send(b"pending").unwrap();
-    // As in the environment test, serialize all users of the default API.
-    std::env::set_var("DMXP_REGION", &region.0);
-    let consumer = dmxp_consumer_new(0);
-    std::env::remove_var("DMXP_REGION");
+    let name = std::ffi::CString::new(region.0.as_str()).unwrap();
+    let options = DmxpOptions {
+        size: size_of::<DmxpOptions>(),
+        region: name.as_ptr(),
+        capacity: 0,
+        disconnect_after_ms: 0,
+    };
+    // SAFETY: the strings and the options are valid.
+    let consumer = unsafe { dmxp_consumer_open(c"0".as_ptr(), &options) };
     assert!(!consumer.is_null());
     let mut buf = [0; 16];
     let mut len = 1;
