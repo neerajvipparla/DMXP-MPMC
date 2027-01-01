@@ -166,6 +166,66 @@ int32_t dmxp_consumer_disconnected(ConsumerHandle *handle);
  */
 void dmxp_consumer_free(ConsumerHandle *handle);
 
+/* ---- Whole regions ----------------------------------------------------- */
+
+/*
+ * Describe a region (NULL: DMXP_REGION, or the default) as a JSON object. Only looks:
+ * it creates and changes nothing, and doesn't count as a program that uses the region.
+ * Handles that the calling process has open do count.
+ *
+ * Copies the text to buf, truncated to fit and null-terminated (buf may be null if len
+ * is 0). Returns the length of the whole text without the terminator, as snprintf does,
+ * or a negative code: DMXP_ERROR_NOT_FOUND if there is no such region,
+ * DMXP_ERROR_INCOMPATIBLE_VERSION if another version of DMXP made it. The text can be
+ * longer on the next call, so repeat until the result is less than len.
+ *
+ * Later versions may add fields. These keep their names and meaning:
+ *
+ *   region            its name
+ *   layout_version    of its memory
+ *   size_bytes        fixed when it was created
+ *   used_bytes        by tables and channels; null if a damaged channel hides it
+ *   store             where messages over 921 bytes go; null if it can't be read:
+ *     chunks, max_chunks  blocks of memory in use, and the limit (null: none)
+ *     chunk_bytes         size of a block
+ *     used_bytes          message bytes in those blocks, also of messages that were
+ *                         received but whose block is not free yet
+ *   store_error       why it can't be read, or null
+ *   limits            { "used", "max" } for each of processes, threads, channels
+ *   processes         those that have the region open:
+ *     pid                 as the process sees it; may differ in another container
+ *     state               "alive" (maybe paused), "dead" (not cleaned up yet), or
+ *                         "unknown" (may be alive)
+ *     started_at_ms       when it opened the region, since the Unix epoch
+ *     sends_to, receives_from  channel numbers
+ *   channels          in order of number:
+ *     number, name        name is null if it has only a number
+ *     state               "ok"; "interrupted" (a process died while growing it; the
+ *                         next program that opens the region finishes that); "damaged".
+ *                         Unless "ok", the next seven are null.
+ *     capacity            in messages
+ *     full                whether a sender has to wait now
+ *     waiting             messages sent and not received yet
+ *     waiting_from_before_growth  of those, how many must be received before the
+ *                         channel can grow again
+ *     sent                messages since the channel was created, including any being
+ *                         sent now. 0: nothing was ever sent.
+ *     lost                messages lost because a receiver died
+ *     corrupt             messages skipped because they were damaged
+ *     senders, receivers  pid of each process that isn't dead. Whether a channel had
+ *                         senders before is not recorded; see "sent".
+ */
+int32_t dmxp_status_json(const char *region, char *buf, size_t len);
+
+/*
+ * Destroy a region and all its messages. The next program that opens it creates a new
+ * one. Fails if a process that may be alive has it open, unless force is true; restart
+ * such processes afterwards. Succeeds if there is no such region. A region of another
+ * layout version can be reset too, but who uses it is not checked: stop those programs
+ * first.
+ */
+int32_t dmxp_region_reset(const char *region, bool force);
+
 #ifdef __cplusplus
 }
 #endif

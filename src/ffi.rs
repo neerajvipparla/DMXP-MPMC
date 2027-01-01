@@ -23,20 +23,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 // Error codes. Keep in step with include/dmxp.h; never renumber.
-const DMXP_SUCCESS: i32 = 0;
-const DMXP_ERROR_NULL_POINTER: i32 = -1;
-const DMXP_ERROR_INVALID_ARG: i32 = -2;
-const DMXP_ERROR_CHANNEL_FULL: i32 = -4;
-const DMXP_ERROR_EMPTY: i32 = -5;
-const DMXP_ERROR_INTERNAL: i32 = -6;
-const DMXP_ERROR_TIMEOUT: i32 = -7;
-const DMXP_ERROR_MESSAGE_TOO_LARGE: i32 = -8;
-const DMXP_ERROR_CORRUPT: i32 = -9;
-const DMXP_ERROR_DISCONNECTED: i32 = -10;
-const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
-const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
-const DMXP_ERROR_NOT_FOUND: i32 = -13;
-const DMXP_ERROR_BUSY: i32 = -14;
+pub(crate) const DMXP_SUCCESS: i32 = 0;
+pub(crate) const DMXP_ERROR_NULL_POINTER: i32 = -1;
+pub(crate) const DMXP_ERROR_INVALID_ARG: i32 = -2;
+pub(crate) const DMXP_ERROR_CHANNEL_FULL: i32 = -4;
+pub(crate) const DMXP_ERROR_EMPTY: i32 = -5;
+pub(crate) const DMXP_ERROR_INTERNAL: i32 = -6;
+pub(crate) const DMXP_ERROR_TIMEOUT: i32 = -7;
+pub(crate) const DMXP_ERROR_MESSAGE_TOO_LARGE: i32 = -8;
+pub(crate) const DMXP_ERROR_CORRUPT: i32 = -9;
+pub(crate) const DMXP_ERROR_DISCONNECTED: i32 = -10;
+pub(crate) const DMXP_ERROR_INCOMPATIBLE_VERSION: i32 = -11;
+pub(crate) const DMXP_ERROR_OUT_OF_MEMORY: i32 = -12;
+pub(crate) const DMXP_ERROR_NOT_FOUND: i32 = -13;
+pub(crate) const DMXP_ERROR_BUSY: i32 = -14;
 
 /// Handle to a producer instance (opaque pointer)
 pub struct ProducerHandle {
@@ -125,7 +125,7 @@ fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
     code
 }
 
-fn fail_io(err: &io::Error) -> i32 {
+pub(crate) fn fail_io(err: &io::Error) -> i32 {
     fail(error_code(err), err.to_string())
 }
 
@@ -174,7 +174,7 @@ fn error_code(err: &io::Error) -> i32 {
 
 /// Run the body of an exported function. A panic records its message and
 /// yields `on_panic` instead of unwinding into C.
-fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T>(on_panic: T, body: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload: Box<dyn Any + Send>| {
         let text = payload
             .downcast_ref::<&str>()

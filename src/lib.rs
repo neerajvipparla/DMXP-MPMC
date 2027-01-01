@@ -43,6 +43,10 @@ mod channel_key;
 pub mod error;
 #[doc(hidden)]
 pub mod ffi;
+#[doc(hidden)]
+pub mod ffi_status;
+#[doc(hidden)]
+pub mod status;
 
 pub use channel_key::ChannelKey;
 pub use error::DmxpError;

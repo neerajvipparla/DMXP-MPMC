@@ -10,6 +10,7 @@
 //! - `channels`: creating, opening and removing channels
 //! - `claims`: what each thread is claiming
 //! - `maintenance`: the background thread
+//! - `snapshot`: looking at a region without opening it
 //!
 //! Lock order: registry slot, then `admin.lock`, then the handle counts.
 
@@ -27,6 +28,7 @@ mod process;
 mod recovery;
 mod registry;
 mod size;
+pub(crate) mod snapshot;
 
 use std::fs::File;
 use std::io::{self, Read};

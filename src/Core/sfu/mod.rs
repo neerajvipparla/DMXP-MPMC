@@ -142,7 +142,7 @@ fn is_lock_timeout(err: &io::Error) -> bool {
 }
 
 /// Why a store can't be opened, created or removed.
-fn open_error(err: BlobError) -> io::Error {
+pub(crate) fn open_error(err: BlobError) -> io::Error {
     match err {
         BlobError::OutOfMemory => DmxpError::OutOfSharedMemory.into(),
         BlobError::IncompatibleVersion => DmxpError::IncompatibleStore.into(),
