@@ -4,7 +4,7 @@ package capi
 // "How releases will work" in the README. Until then it comes from this checkout.
 
 /*
-#cgo LDFLAGS: ${SRCDIR}/../../../target/release/libdmxp_mpmc.a
+#cgo LDFLAGS: ${SRCDIR}/../../../target/release/libdmxp.a
 #cgo linux LDFLAGS: -lgcc_s -lrt -lpthread -ldl -lm
 */
 import "C"
