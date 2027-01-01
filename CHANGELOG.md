@@ -28,6 +28,12 @@ versions can't use the same region.
   `dmxp_producer_channel_id`, `dmxp_consumer_channel_id`. `dmxp_channel_grow` takes the region and the
   channel as strings. `dmxp_channel_count` and `dmxp_list_channels` are gone. A channel that can't be
   removed because it is in use is `DMXP_ERROR_BUSY`.
+- Python: `Producer("jobs", region=..., capacity=...)`, and `Consumer` with the same and
+  `disconnect_after`. `receive` returns a `Message` with `data`, `meta`, `text()` and `json()` instead of a
+  tuple, and waits for ever unless told otherwise. `send` waits up to 5 seconds for room. New:
+  `try_send`, `send_json`, `try_receive`, `for message in consumer`, `remove_channel`, and an exception
+  class for each common error. Handles work in a forked child. Ctrl-C no longer loses a message that
+  arrives at the same time. `channel_count` and `list_channels` are gone.
 
 ## 0.1.0 (2026-12-30)
 
