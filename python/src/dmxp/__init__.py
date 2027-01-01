@@ -546,6 +546,13 @@ class Consumer(_Handle):
         # there, only look while waiting, and take the message in a call that doesn't wait.
         look_first = take and threading.current_thread() is threading.main_thread()
         look = self._lib.dmxp_consumer_peek_timeout
+        if look_first:
+            # Messages often come close together, and looking first costs an extra call. So try
+            # a little longer before that, as the library does before it sleeps.
+            for _ in range(3):
+                message = target.read(call, handle, 0)
+                if message is not None:
+                    return message
         while True:
             if look_first:
                 code = look(handle, millis, None, c.byref(target.length), None)
