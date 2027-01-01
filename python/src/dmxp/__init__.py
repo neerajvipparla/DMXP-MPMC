@@ -257,7 +257,8 @@ class _Handle:
     def _release(self) -> None:
         with self._lock:
             self._active -= 1
-            self._free_if_unused()
+            if self._closed:
+                self._free_if_unused()
 
     def _free_if_unused(self) -> None:
         if self._closed and not self._active and self._ptr:
@@ -337,7 +338,8 @@ class Producer(_Handle):
         If the channel is full, wait for room for timeout seconds, or for ever if it is None,
         and then raise ChannelFull. Then, as with every other error, nothing was sent.
         """
-        data = _as_bytes(data)
+        if type(data) is not bytes:
+            data = _as_bytes(data)
         self._send(self._lib.dmxp_producer_send_timeout, timeout, data, len(data))
 
     def try_send(self, data: Data) -> None:
@@ -394,12 +396,14 @@ class _Target:
         self.meta = Meta()
 
     def read(self, call: Callable[..., int], handle: int, millis: int) -> Optional[Message]:
+        length, meta = self.length, self.meta
         while True:
-            self.length.value = len(self.buf)
-            code = call(handle, millis, self.buf, c.byref(self.length), c.byref(self.meta))
+            buf = self.buf
+            length.value = len(buf)
+            code = call(handle, millis, buf, c.byref(length), c.byref(meta))
             if code == SUCCESS:
-                return self.message()
-            if code == ERROR_INVALID_ARG and self.length.value > len(self.buf):
+                return Message(c.string_at(buf, length.value), meta)
+            if code == ERROR_INVALID_ARG and length.value > len(buf):
                 # The library keeps the message for us; ask again with room for it.
                 self.make_room()
             elif code in (ERROR_EMPTY, ERROR_TIMEOUT):
