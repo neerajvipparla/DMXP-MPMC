@@ -3,7 +3,7 @@
 
 #[cfg(target_os = "linux")]
 mod linux_tests {
-    use dmxp_mpmc::Core::SharedMemory::{
+    use dmxp::Core::SharedMemory::{
         attach_shared_memory, create_shared_memory, unlink_shared_memory,
     };
 
@@ -77,7 +77,7 @@ mod linux_tests {
         let handle = shm.raw_handle();
 
         match handle {
-            dmxp_mpmc::Core::RawHandle::Fd(fd) => {
+            dmxp::Core::RawHandle::Fd(fd) => {
                 assert!(fd > 0, "File descriptor should be positive");
             }
         }
@@ -142,7 +142,7 @@ mod linux_tests {
 
 #[cfg(target_os = "macos")]
 mod macos_tests {
-    use dmxp_mpmc::Core::{attach_shared_memory, create_shared_memory};
+    use dmxp::Core::{attach_shared_memory, create_shared_memory};
     use std::io::ErrorKind;
 
     /// A per-test region name, unlinked on drop. macOS allows 31 characters
@@ -239,7 +239,7 @@ mod macos_tests {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod exclusive_and_unlink {
-    use dmxp_mpmc::Core::SharedMemory::{
+    use dmxp::Core::SharedMemory::{
         attach_shared_memory, create_shared_memory, create_shared_memory_exclusive,
         shared_memory_size, unlink_shared_memory,
     };
@@ -345,8 +345,8 @@ mod exclusive_and_unlink {
 /// `cargo test --test shared_memory -- --ignored`
 #[cfg(target_os = "linux")]
 mod full_dev_shm {
-    use dmxp_mpmc::Core::SharedMemory::{create_shared_memory, create_shared_memory_exclusive};
-    use dmxp_mpmc::DmxpError;
+    use dmxp::Core::SharedMemory::{create_shared_memory, create_shared_memory_exclusive};
+    use dmxp::DmxpError;
 
     #[test]
     #[ignore = "needs a small /dev/shm"]
@@ -372,8 +372,8 @@ mod full_dev_shm {
 #[test]
 #[ignore = "needs a small /dev/shm"]
 fn full_dev_shm_is_reported_when_opening_a_region() {
-    use dmxp_mpmc::Core::region::Region;
-    use dmxp_mpmc::DmxpError;
+    use dmxp::Core::region::Region;
+    use dmxp::DmxpError;
 
     let name = format!("full_{}", std::process::id());
     let err = Region::open(&name, 1 << 30).err().unwrap();
@@ -386,7 +386,7 @@ fn full_dev_shm_is_reported_when_opening_a_region() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn huge_page_hint_is_optional_and_leaves_the_memory_usable() {
-    use dmxp_mpmc::Core::SharedMemory::{advise_huge_pages, create_shared_memory};
+    use dmxp::Core::SharedMemory::{advise_huge_pages, create_shared_memory};
 
     let shm = create_shared_memory(4 << 20, None).unwrap();
     let result = advise_huge_pages(shm.as_ref());

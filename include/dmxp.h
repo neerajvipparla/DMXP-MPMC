@@ -1,7 +1,7 @@
 /*
  * C interface to the DMXP shared-memory message queue (src/ffi.rs).
  *
- * Link with -ldmxp_mpmc.
+ * Link with -ldmxp.
  *
  * Threads may share a handle, but no call may overlap the handle's free.
  * A function that fails records why; see dmxp_last_error().

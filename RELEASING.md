@@ -1,6 +1,6 @@
 # Releasing
 
-Two crates and a Python package. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp-mpmc`, which depends on it.
+Two crates and a Python package. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp`, which depends on it.
 A published version can be yanked but never replaced or removed, so do the checks first.
 
 Run these from the folder that holds both repositories side by side.
@@ -12,7 +12,7 @@ green, and `git status` is clean in both.
 
 Set the release date in both `CHANGELOG.md` files (replace `unreleased`) and commit.
 
-Put the registry install commands into both repositories' `README.md`: `cargo add dmxp-mpmc` and
+Put the registry install commands into both repositories' `README.md`: `cargo add dmxp` and
 `pip install dmxp` here, `cargo add stable-fragmented-buffer` there. Do the same in
 `python/README.md` (the PyPI page), `docs/GETTING_STARTED.md` and `docs/TROUBLESHOOTING.md`, and
 remove the sentences that say nothing is published yet. Commit this before tagging, because the
@@ -23,7 +23,7 @@ crates and wheels carry their README with them.
 Run this now, not days ahead. `404` means free, `200` means taken. crates.io treats `-` and `_` as the same.
 
 ```sh
-for name in stable-fragmented-buffer dmxp-mpmc; do
+for name in stable-fragmented-buffer dmxp; do
   printf '%s: ' "$name"
   curl -s -o /dev/null -w '%{http_code}\n' -A 'release-name-check' "https://crates.io/api/v1/crates/$name"
 done
@@ -51,15 +51,15 @@ git push origin v0.1.0
 cd ..
 ```
 
-## 5. Publish `dmxp-mpmc`
+## 5. Publish `dmxp`
 
 `cargo publish` in step 4 waits until the crate is in the index, so this can follow directly.
 
 ```sh
 cd DMXP-MPMC
 cargo test -- --test-threads=1
-cargo publish --dry-run -p dmxp-mpmc
-cargo publish -p dmxp-mpmc
+cargo publish --dry-run -p dmxp
+cargo publish -p dmxp
 git tag v0.1.0
 git push origin v0.1.0
 cd ..
@@ -89,11 +89,11 @@ In an empty folder outside both repositories:
 ```sh
 cargo new release-check
 cd release-check
-cargo add dmxp-mpmc@0.1.0
+cargo add dmxp@0.1.0
 cargo build
 ```
 
-Then check that https://docs.rs/dmxp-mpmc and https://docs.rs/stable-fragmented-buffer built.
+Then check that https://docs.rs/dmxp and https://docs.rs/stable-fragmented-buffer built.
 
 ## Later releases
 

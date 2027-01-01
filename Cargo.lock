@@ -366,7 +366,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "dmxp-mpmc"
+name = "dmxp"
 version = "0.1.0"
 dependencies = [
  "criterion",
@@ -388,7 +388,7 @@ name = "dmxp-tui"
 version = "0.1.0"
 dependencies = [
  "crossterm",
- "dmxp-mpmc",
+ "dmxp",
  "ratatui",
  "stable-fragmented-buffer",
 ]

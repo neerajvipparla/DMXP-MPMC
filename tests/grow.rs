@@ -6,11 +6,11 @@ mod common;
 use common::{checked_id, read_log, until, TestChild, TestRegion, MB, PATIENCE};
 #[cfg(debug_assertions)]
 use common::NoSweeps;
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{ChannelCounters, ChannelInfo, Region};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::{ChannelCounters, ChannelInfo, Region};
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::collections::HashMap;
 use std::io;
@@ -163,7 +163,7 @@ impl Setup {
         let info = self.info();
         assert_eq!((info.capacity, info.tail - info.head), (capacity, 0), "{context}");
         self.mine.recover().unwrap();
-        let busy = |state: &_| !matches!(state, dmxp_mpmc::Core::region::claims::CellState::Idle { .. });
+        let busy = |state: &_| !matches!(state, dmxp::Core::region::claims::CellState::Idle { .. });
         assert_eq!(self.mine.claim_cells().filter(|(_, state)| busy(state)).count(), 0, "{context}");
         assert_eq!(self.waiters(), 0, "{context}");
     }

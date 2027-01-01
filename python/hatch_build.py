@@ -33,7 +33,7 @@ class CustomBuildHook(BuildHookInterface):
             target = env.setdefault("MACOSX_DEPLOYMENT_TARGET", "11.0")
             tag = f"macosx_{target.replace('.', '_')}_{machine}"
             # The default install name is the absolute path of the build directory.
-            link = ["--", "-C", "link-arg=-Wl,-install_name,@rpath/libdmxp_mpmc.dylib"]
+            link = ["--", "-C", "link-arg=-Wl,-install_name,@rpath/libdmxp.dylib"]
         elif sys.platform.startswith("linux"):
             tag = f"linux_{machine}"  # `auditwheel repair` turns this into manylinux
         else:
@@ -47,12 +47,12 @@ class CustomBuildHook(BuildHookInterface):
             name
             for message in map(json.loads, output.splitlines())
             if message.get("reason") == "compiler-artifact"
-            and message["target"]["name"] == "dmxp_mpmc"
+            and message["target"]["name"] == "dmxp"
             for name in message["filenames"]
             if name.endswith((".so", ".dylib"))
         ]
         if not built:
-            raise RuntimeError("cargo did not produce the dmxp_mpmc library")
+            raise RuntimeError("cargo did not produce the dmxp library")
 
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{tag}"

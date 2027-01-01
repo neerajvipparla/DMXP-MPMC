@@ -4,10 +4,10 @@
 mod common;
 
 use common::{TestChild, TestRegion, MB};
-use dmxp_mpmc::Core::region::claims::ClaimKind;
-use dmxp_mpmc::Core::region::{CreateOptions, Liveness, Region};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::region::claims::ClaimKind;
+use dmxp::Core::region::{CreateOptions, Liveness, Region};
+use dmxp::DmxpError;
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};

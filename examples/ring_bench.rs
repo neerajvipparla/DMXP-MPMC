@@ -4,8 +4,8 @@
 //!
 //! Every mode uses a producer and a consumer that each map the region
 //! themselves, as two processes would.
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::ErrorKind;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};

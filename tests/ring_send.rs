@@ -1,9 +1,9 @@
 //! A send that can't succeed must say why, and leave the channel usable.
 mod ring_support;
 
-use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Structs::MessageMeta;
+use dmxp::Core::sfu::BlobStoreBuilder;
+use dmxp::DmxpError;
+use dmxp::MPMC::Structs::MessageMeta;
 use ring_support::{chunk_count, store_name, within, Channel, HeapRing};
 use serial_test::serial;
 use sfb::{Config, PinnedBlobStore};

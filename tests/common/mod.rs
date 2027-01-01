@@ -6,12 +6,12 @@
 //! disturb each other or the default region.
 #![allow(dead_code)]
 
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{claims::ClaimKind, Region, RegionName};
-use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{RecoveryLog, RECOVERY_LOG_OFFSET};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::{claims::ClaimKind, Region, RegionName};
+use dmxp::Core::sfu::BlobStoreBuilder;
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{RecoveryLog, RECOVERY_LOG_OFFSET};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -389,7 +389,7 @@ fn drain(consumer: &Consumer, path: &str) -> ! {
 }
 
 fn hold_message(channel: u32) -> String {
-    use dmxp_mpmc::ffi::{dmxp_consumer_new, dmxp_consumer_receive_ext};
+    use dmxp::ffi::{dmxp_consumer_new, dmxp_consumer_receive_ext};
     let (mut buffer, mut length) = ([0u8; 1], 1);
     // SAFETY: the handle is checked and never freed; the buffer has the length we pass.
     let code = unsafe {

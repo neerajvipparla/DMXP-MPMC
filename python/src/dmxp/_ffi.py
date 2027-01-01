@@ -58,7 +58,7 @@ def _find_library() -> str:
     explicit = os.environ.get("DMXP_LIB")
     if explicit:
         return explicit
-    name = "libdmxp_mpmc.dylib" if sys.platform == "darwin" else "libdmxp_mpmc.so"
+    name = "libdmxp.dylib" if sys.platform == "darwin" else "libdmxp.so"
     here = Path(__file__).resolve()
     bundled = here.with_name(name)
     if bundled.exists():

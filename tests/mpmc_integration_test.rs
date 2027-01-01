@@ -1,8 +1,8 @@
 mod common;
 
 use common::isolated_default_region;
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::Region;
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::Region;
 use std::io;
 use std::process::{Command, Stdio};
 use std::thread;

@@ -3,11 +3,11 @@
 mod common;
 
 use common::{TestChild, TestRegion, MB};
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::Region;
-use dmxp_mpmc::Core::sfu::{open_store, remove_store, StoreMode};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::Region;
+use dmxp::Core::sfu::{open_store, remove_store, StoreMode};
+use dmxp::DmxpError;
+use dmxp::MPMC::ChannelBuilder;
 use serial_test::serial;
 use std::io;
 use std::time::{Duration, Instant};
@@ -208,7 +208,7 @@ fn a_newer_store_is_never_deleted() {
 
     // Nor may it be replaced when the region itself is gone.
     set_store_version(&region, 99);
-    dmxp_mpmc::Core::SharedMemory::unlink_shared_memory(&region.names().shm_name()).unwrap();
+    dmxp::Core::SharedMemory::unlink_shared_memory(&region.names().shm_name()).unwrap();
     assert_eq!(dmxp_error(Region::open(&region.0, MB)), DmxpError::IncompatibleStore);
     assert_eq!(Region::attach(&region.0).err().unwrap().kind(), io::ErrorKind::NotFound);
     assert_eq!(set_store_version(&region, ours), 99);

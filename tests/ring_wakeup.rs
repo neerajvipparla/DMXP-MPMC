@@ -1,7 +1,7 @@
 //! Waiting receivers must wake promptly, across processes, and never miss a message.
 mod ring_support;
 
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer};
+use dmxp::MPMC::{ChannelBuilder, Consumer};
 use ring_support::{within, Channel, REGION_SIZE};
 use serial_test::serial;
 use std::process::{Child, Command, Stdio};

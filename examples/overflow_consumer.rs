@@ -1,7 +1,7 @@
 /// Example consumer that receives large overflow messages
 /// Run overflow_producer first, then run this in another terminal
 
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::MPMC::ChannelBuilder;
 use std::thread;
 use std::time::Duration;
 

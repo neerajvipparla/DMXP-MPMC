@@ -4,11 +4,11 @@
 mod common;
 
 use common::{until, NoSweeps, TestChild, TestRegion, MB, PATIENCE};
-use dmxp_mpmc::Core::region::claims::ClaimKind;
-use dmxp_mpmc::Core::region::{ChannelCounters, Liveness, Region};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::region::claims::ClaimKind;
+use dmxp::Core::region::{ChannelCounters, Liveness, Region};
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::io;
 use std::sync::atomic::Ordering::SeqCst;
@@ -58,7 +58,7 @@ impl Setup {
     }
 
     fn base(&self) -> *const u8 {
-        let allocator = dmxp_mpmc::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&self.mine));
+        let allocator = dmxp::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&self.mine));
         allocator.header_ptr() as *const u8
     }
 
@@ -97,7 +97,7 @@ impl Setup {
         }
         self.mine.recover().unwrap();
         assert_eq!(self.mine.processes().len(), 1, "{context}");
-        let busy = |state: &_| !matches!(state, dmxp_mpmc::Core::region::claims::CellState::Idle { .. });
+        let busy = |state: &_| !matches!(state, dmxp::Core::region::claims::CellState::Idle { .. });
         assert_eq!(self.mine.claim_cells().filter(|(_, state)| busy(state)).count(), 0, "{context}");
         assert_eq!(self.entry().waiters.load(SeqCst), 0, "{context}");
     }
@@ -346,7 +346,7 @@ impl SharedChunk {
         filler.send(&blob).unwrap();
         filler.send(&blob).unwrap();
         assert_eq!(reader.receive().unwrap().unwrap().len(), blob.len());
-        let sweep = dmxp_mpmc::Core::sfu::BlobStoreBuilder::new()
+        let sweep = dmxp::Core::sfu::BlobStoreBuilder::new()
             .with_shared_attach(&setup.region.names().store_namespace(), 32 * MB)
             .with_decay_timeout(0)
             .with_ttl(u64::MAX)
@@ -378,7 +378,7 @@ fn an_old_large_message_in_an_abandoned_slot_is_not_acknowledged_again() {
         // SAFETY: the band lies inside the mapping, and nobody writes to the slot right now.
         let overflow = || unsafe {
             let slot = setup.base().add(setup.entry().band_offset as usize);
-            (*(slot as *const dmxp_mpmc::MPMC::Buffer::Slot)).meta.overflow
+            (*(slot as *const dmxp::MPMC::Buffer::Slot)).meta.overflow
         };
         assert_eq!(overflow(), 1, "the test needs an old handle in the slot");
         let mut child = setup.child("send.claimed");
@@ -767,7 +767,7 @@ fn messages_held_for_a_c_caller_are_lost_with_its_process() {
     let mut child = setup.child("");
     assert_eq!(child.ask("hold 0"), "-2 10");
     let held = |(_, state): &(usize, _)| {
-        matches!(state, dmxp_mpmc::Core::region::claims::CellState::Claimed(claim)
+        matches!(state, dmxp::Core::region::claims::CellState::Claimed(claim)
             if claim.kind == ClaimKind::Holding && claim.count == 1)
     };
     assert_eq!(setup.mine.claim_cells().filter(held).count(), 1);
@@ -786,7 +786,7 @@ fn unreadable_messages_are_counted() {
     setup.send(1, 10);
     // SAFETY: the band lies inside the mapping, and nobody else uses the channel.
     unsafe {
-        let slot = setup.base().add(setup.entry().band_offset as usize) as *mut dmxp_mpmc::MPMC::Buffer::Slot;
+        let slot = setup.base().add(setup.entry().band_offset as usize) as *mut dmxp::MPMC::Buffer::Slot;
         (*slot).meta.payload_len = u32::MAX;
     }
     assert!(setup.consumer.receive().is_err());

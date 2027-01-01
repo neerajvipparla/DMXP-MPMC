@@ -3,14 +3,14 @@
 mod common;
 
 use common::{TestChild, TestRegion, MB};
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{ChannelInfo, Liveness, Region, Role};
-use dmxp_mpmc::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::{ChannelInfo, Liveness, Region, Role};
+use dmxp::Core::SharedMemory::{attach_shared_memory, create_shared_memory};
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{
     ChannelEntry, GlobalHeader, LAYOUT_VERSION, MAGIC_NUMBER, MAX_PROCESSES,
 };
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::MPMC::ChannelBuilder;
 use serial_test::serial;
 use std::collections::HashSet;
 use std::io;
@@ -217,7 +217,7 @@ fn truncated_store_control_is_refused_before_attachment() {
     let region = TestRegion::new("shortctrl");
     let id = Region::open(&region.0, MB).unwrap().id();
     let namespace = region.names().store_namespace();
-    dmxp_mpmc::Core::sfu::remove_store(&namespace).unwrap();
+    dmxp::Core::sfu::remove_store(&namespace).unwrap();
     let control = std::ffi::CString::new(format!("/{namespace}_ctrl")).unwrap();
     create_empty_object(&control, 0o600);
 
@@ -443,7 +443,7 @@ fn a_forced_reset_tells_old_handles() {
 #[test]
 #[serial]
 fn reset_rejects_even_a_pending_ffi_message() {
-    use dmxp_mpmc::ffi::*;
+    use dmxp::ffi::*;
     use std::ptr;
 
     let region = TestRegion::new("pending");
@@ -702,7 +702,7 @@ fn removal_acknowledges_only_unread_overflow_payloads() {
 
 /// Attach to the large-message store of `region`, to free chunks that are done with.
 fn store_of(region: &TestRegion) -> Arc<sfb::PinnedBlobStore> {
-    dmxp_mpmc::Core::sfu::BlobStoreBuilder::new()
+    dmxp::Core::sfu::BlobStoreBuilder::new()
         .with_shared_attach(&region.names().store_namespace(), 32 * MB)
         .with_decay_timeout(0)
         .with_ttl(u64::MAX)
@@ -755,8 +755,8 @@ fn a_removal_killed_halfway_never_acknowledges_twice() {
 #[test]
 #[serial]
 fn removal_ignores_inline_messages_that_look_like_handles() {
-    use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
-    use dmxp_mpmc::MPMC::Buffer::Slot;
+    use dmxp::MPMC::Buffer::layout::ChannelEntry;
+    use dmxp::MPMC::Buffer::Slot;
 
     let region = TestRegion::new("lookalike");
     let allocator = open(&region);
@@ -839,8 +839,8 @@ fn processes_creating_the_same_channel_share_it() {
 #[test]
 #[serial]
 fn geometry_snapshots_wait_for_channel_reuse() {
-    use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
-    use dmxp_mpmc::MPMC::Buffer::Slot;
+    use dmxp::MPMC::Buffer::layout::DATA_OFFSET;
+    use dmxp::MPMC::Buffer::Slot;
 
     let region = TestRegion::new("geometry");
     let allocator = open(&region);

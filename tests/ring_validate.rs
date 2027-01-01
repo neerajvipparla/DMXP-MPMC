@@ -5,8 +5,8 @@ use std::io;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::Slot;
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::Slot;
 use ring_support::{within, Channel};
 use serial_test::serial;
 use sfb::OverflowHandle;

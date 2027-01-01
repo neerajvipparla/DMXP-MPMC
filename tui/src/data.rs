@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::alloc::SharedMemoryAllocator;
 
 /// How many history samples to keep per channel for sparkline graphs.
 pub const HISTORY_LEN: usize = 120;

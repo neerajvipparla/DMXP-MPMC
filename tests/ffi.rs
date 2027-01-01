@@ -2,7 +2,7 @@
 mod common;
 
 use common::{isolated_default_region, TestRegion};
-use dmxp_mpmc::ffi::*;
+use dmxp::ffi::*;
 use serial_test::serial;
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -61,7 +61,7 @@ fn receive(consumer: *mut ConsumerHandle, cap: usize) -> (i32, usize, Vec<u8>, F
 #[test]
 #[serial]
 fn listing_channels_opens_none_and_reports_failure() {
-    use dmxp_mpmc::Core::region::Region;
+    use dmxp::Core::region::Region;
 
     let (test_region, id, producer, consumer) = channel();
     close(producer, consumer);
@@ -602,9 +602,9 @@ fn header_declares_every_exported_function() {
 }
 
 const LIBRARY: &str = if cfg!(target_os = "macos") {
-    "libdmxp_mpmc.dylib"
+    "libdmxp.dylib"
 } else {
-    "libdmxp_mpmc.so"
+    "libdmxp.so"
 };
 
 /// Where the built cdylib is. Cargo versions differ: it may be next to the test binary
@@ -655,7 +655,7 @@ fn c_program_built_against_the_header_runs() {
         .arg(&program)
         .arg("-L")
         .arg(&lib_dir)
-        .arg("-ldmxp_mpmc")
+        .arg("-ldmxp")
         .arg(format!("-Wl,-rpath,{}", lib_dir.display()))
         .status()
         .unwrap();
@@ -719,7 +719,7 @@ fn disconnected_once_the_producers_are_gone_and_the_channel_is_empty() {
 #[test]
 #[serial]
 fn messages_round_trip_between_rust_and_python() {
-    use dmxp_mpmc::MPMC::ChannelBuilder;
+    use dmxp::MPMC::ChannelBuilder;
     let Some(python) = compiler("PYTHON", "python3") else {
         eprintln!("skipped: no Python");
         return;

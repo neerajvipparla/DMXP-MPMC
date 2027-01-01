@@ -6,12 +6,12 @@
 // Run memory-stats test:
 //   cargo test --test allocation_test track_allocations_with_memory_stats -- --nocapture
 
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, Cursor};
-use dmxp_mpmc::MPMC::Buffer::RingBuffer;
-use dmxp_mpmc::MPMC::Structs::Buffer_Structs::MessageMeta;
+use dmxp::MPMC::Buffer::layout::{ChannelEntry, Cursor};
+use dmxp::MPMC::Buffer::RingBuffer;
+use dmxp::MPMC::Structs::Buffer_Structs::MessageMeta;
 use std::alloc::{alloc, Layout};
 use std::sync::Arc;
-use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
+use dmxp::Core::sfu::BlobStoreBuilder;
 use sfb::PinnedBlobStore;
 
 fn make_test_sfu() -> Arc<PinnedBlobStore> {

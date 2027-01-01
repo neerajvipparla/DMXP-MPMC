@@ -1,7 +1,7 @@
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, Cursor};
-use dmxp_mpmc::MPMC::Buffer::RingBuffer;
-use dmxp_mpmc::MPMC::Structs::Buffer_Structs::MessageMeta;
-use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
+use dmxp::MPMC::Buffer::layout::{ChannelEntry, Cursor};
+use dmxp::MPMC::Buffer::RingBuffer;
+use dmxp::MPMC::Structs::Buffer_Structs::MessageMeta;
+use dmxp::Core::sfu::BlobStoreBuilder;
 use sfb::PinnedBlobStore;
 
 use std::alloc::{alloc, Layout};

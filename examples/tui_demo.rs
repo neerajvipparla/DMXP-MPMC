@@ -9,7 +9,7 @@
 ///   1 — medium messages (5 MB), medium rate → triggers SFU overflow
 ///   2 — large messages (20 MB), slower rate → heavy SFU usage
 ///   3 — huge messages (30 MB), low rate → maximum SFU stress
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::MPMC::ChannelBuilder;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;

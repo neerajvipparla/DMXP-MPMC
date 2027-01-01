@@ -9,8 +9,8 @@
 //! rate, because flat out it would only show how full the ring is. Consumers poll.
 
 use criterion::Criterion;
-use dmxp_mpmc::Core::region::{Region, RegionName};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::region::{Region, RegionName};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -5,7 +5,7 @@ package main
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../include
-#cgo LDFLAGS: -L${SRCDIR}/../../target/debug -ldmxp_mpmc -Wl,-rpath,${SRCDIR}/../../target/debug
+#cgo LDFLAGS: -L${SRCDIR}/../../target/debug -ldmxp -Wl,-rpath,${SRCDIR}/../../target/debug
 #include "dmxp.h"
 */
 import "C"

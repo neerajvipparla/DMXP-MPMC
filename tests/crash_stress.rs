@@ -6,9 +6,9 @@
 mod common;
 
 use common::{checked_id, read_log, TestChild, TestRegion};
-use dmxp_mpmc::Core::region::Region;
-use dmxp_mpmc::MPMC::Buffer::layout::GlobalHeader;
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::Core::region::Region;
+use dmxp::MPMC::Buffer::layout::GlobalHeader;
+use dmxp::MPMC::ChannelBuilder;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
@@ -145,7 +145,7 @@ fn random_kills_lose_only_what_is_counted() {
         assert_eq!(mine.processes().len(), 1);
         // SAFETY: the mapping starts with the header and lives as long as `mine`.
         let waiters = unsafe {
-            let allocator = dmxp_mpmc::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&mine));
+            let allocator = dmxp::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&mine));
             (*(allocator.header_ptr() as *const GlobalHeader)).channels[0].waiters.load(SeqCst)
         };
         assert_eq!(waiters, 0);

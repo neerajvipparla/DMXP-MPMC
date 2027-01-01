@@ -1,14 +1,14 @@
 //! Helpers shared by the `ring_*` tests.
 #![allow(dead_code)]
 
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::Region;
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::Region;
 
 #[path = "../common/mod.rs"]
 mod common;
-use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
-use dmxp_mpmc::MPMC::Buffer::{RingBuffer, Slot};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::MPMC::Buffer::layout::ChannelEntry;
+use dmxp::MPMC::Buffer::{RingBuffer, Slot};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use sfb::PinnedBlobStore;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};

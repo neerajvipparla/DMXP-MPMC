@@ -2,7 +2,7 @@
 mod common;
 
 use common::isolated_default_region;
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::thread;
 use std::time::Duration;
 

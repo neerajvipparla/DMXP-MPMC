@@ -1,7 +1,7 @@
 //! Give a channel of the region named by `DMXP_REGION`, or the default one, at least
 //! `CAPACITY` slots, while programs use it: `grow_channel CHANNEL CAPACITY`.
 
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::alloc::SharedMemoryAllocator;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
