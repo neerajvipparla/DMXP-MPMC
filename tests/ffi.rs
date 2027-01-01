@@ -289,7 +289,7 @@ fn a_missing_region_is_named_and_has_its_own_code() {
     for code in [grow(1, 64).0, remove("1")] {
         assert_eq!(code, NOT_FOUND);
         let text = last_error(256).1;
-        assert!(text.contains(&region.0) && text.contains("producer"), "{text}");
+        assert!(text.contains(&region.0) && text.contains("DMXP_REGION"), "{text}");
         assert_eq!(dmxp_last_error_code(), NOT_FOUND);
     }
 }
