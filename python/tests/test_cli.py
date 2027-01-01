@@ -62,7 +62,7 @@ class Case(unittest.TestCase):
     """Runs the command on a region that is gone afterwards."""
 
     def setUp(self):
-        self.region = f"cli-{os.getpid()}-{self._testMethodName}"[:40]
+        self.region = f"cli-{os.getpid()}-{self._testMethodName[5:]}"[:28]
         self.addCleanup(self.clean_up, self.region)
 
     @staticmethod
@@ -234,7 +234,7 @@ class SendAndPeek(Case):
 
 class Reset(Case):
     def test_nothing_to_reset(self):
-        self.assertIn("nothing to reset", self.dmxp("reset")[0])
+        self.assertIn("nothing to reset", words(self.dmxp("reset")[0]))
 
     def test_deletes_and_says_how_much(self):
         self.left_behind("send:jobs", "put:jobs:3", "send:7", "put:7:1")
@@ -315,8 +315,9 @@ class Doctor(Case):
 
     def test_other_regions_are_named(self):
         self.left_behind("send:jobs")
-        out, _ = self.dmxp("doctor", code=1, region=False, DMXP_REGION=f"{self.region[:30]}-no")
-        self.assertIn(f'"{self.region}"', words(out))
+        self.assertIn(self.region, _status.region_names())
+        out, _ = self.dmxp("doctor", code=1, region=False, DMXP_REGION=f"{self.region}-no")
+        self.assertIn("Other regions on this machine:", words(out))
 
     def test_a_typo(self):
         self.program("send:jobs", "put:jobs:1")

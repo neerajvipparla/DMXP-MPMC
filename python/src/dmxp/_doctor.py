@@ -127,7 +127,8 @@ def similar(name: str, others: Iterable[str]) -> List[str]:
 
 def command(words: str, region: Optional[str]) -> str:
     """A `dmxp` command for the user to run, on the region that they asked about."""
-    return f"`dmxp {words}" + (f" --region {shlex.quote(region)}" if region else "") + "`"
+    option = f" --region {printable(shlex.quote(region))}" if region else ""
+    return f"`dmxp {words}{option}`"
 
 
 # ---- Checks -----------------------------------------------------------------
@@ -157,14 +158,14 @@ def check_shared_memory(machine: Machine) -> List[Finding]:
     try:
         stats = machine.statvfs(machine.shm)
     except OSError as err:
-        fix = "Mount a tmpfs there: mount -t tmpfs -o size=2g tmpfs /dev/shm"
+        fix = "Mount a tmpfs there: `mount -t tmpfs -o size=2g tmpfs /dev/shm` (as root)."
         return [Finding(PROBLEM, f"/dev/shm can't be used: {err.strerror}.", fix)]
     total, free = stats.f_blocks * stats.f_frsize, stats.f_bavail * stats.f_frsize
     bigger = (
-        "Start the container with more: docker run --shm-size=2g, or `shm_size: 2gb` in a Compose "
+        "Start the container with more: `docker run --shm-size=2g`, or `shm_size: 2gb` in a Compose "
         "file. On Kubernetes, mount an emptyDir with `medium: Memory` at /dev/shm."
         if container
-        else "Make it bigger: mount -o remount,size=2g /dev/shm (as root)."
+        else "Make it bigger: `mount -o remount,size=2g /dev/shm` (as root)."
     )
     if total and total < 128 * MB:
         text = f"/dev/shm is only {size(total)}. That is enough for a few small channels."
@@ -222,7 +223,7 @@ def check_region_error(
         fix = f"Start your programs, or try it: {command('send test hello', region)}."
         others = [other for other in others if other != name]
         if others:
-            fix = f"{_regions_here(others)} If your programs use another one, set DMXP_REGION. {fix}"
+            fix += f" If they use another region, set DMXP_REGION to it. {_regions_here(others)}"
         return Finding(PROBLEM, f"Region {shown} doesn't exist: no program has used it yet.", fix)
     if err.code == _ffi.ERROR_INVALID_ARG:
         fix = "Set DMXP_REGION, or --region, to a name of 1 to 40 bytes."
@@ -247,7 +248,7 @@ def check_region_error(
         return Finding(
             PROBLEM,
             f"Region {shown} is locked, probably by process {pid}, which seems to be paused.",
-            f"Resume it (kill -CONT {pid}) or stop it.",
+            f"Resume it (`kill -CONT {pid}`) or stop it.",
         )
     return Finding(PROBLEM, f"Region {shown} can't be used: {_sentence(err)}.", reset)
 
@@ -258,16 +259,16 @@ def _sentence(err: DMXPError) -> str:
 
 
 def _regions_here(names: List[str]) -> str:
-    listed = ", ".join(map(quoted, names[:5])) + (", ..." if len(names) > 5 else "")
-    return f"Other regions on this machine: {listed}."
+    more = f" and {len(names) - 5} more" if len(names) > 5 else ""
+    return f"Other regions on this machine: {', '.join(map(quoted, names[:5]))}{more}."
 
 
 def check_region(status: Dict[str, Any], region: Optional[str]) -> List[Finding]:
     """Limits, and the store for large messages."""
     findings = [Finding(
         OK,
-        f"Region {quoted(status['region'])}: layout version {status['layout_version']}, as this "
-        "version of DMXP needs.",
+        f"Region {quoted(status['region'])}: can be used (layout version "
+        f"{status['layout_version']}).",
     )]
     bigger = (
         f"For a bigger region, stop all programs, run {command('reset', region)} and set "
@@ -347,7 +348,7 @@ def check_processes(
         findings.append(Finding(
             PROBLEM,
             f"Process {pid} is paused, by a debugger or a signal. Others may wait for it.",
-            f"Resume it (kill -CONT {pid}) or stop it.",
+            f"Resume it (`kill -CONT {pid}`) or stop it.",
         ))
     if not findings:
         text = f"Programs: {count(len(by_state['alive']), 'process')} using the region."

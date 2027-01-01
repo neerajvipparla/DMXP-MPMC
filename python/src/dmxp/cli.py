@@ -29,10 +29,12 @@ class Failure(Exception):
 
 
 def wrap(text: str, first: str = "", rest: str = "") -> str:
+    """Lines for a terminal. Keeps a `command` on one line, so that it can be copied."""
+    text = re.sub("`[^`]*`", lambda command: command[0].replace(" ", "\xa0"), text)
     return textwrap.fill(
         text, WIDTH, initial_indent=first, subsequent_indent=rest,
         break_long_words=False, break_on_hyphens=False,
-    )
+    ).replace("\xa0", " ")
 
 
 def _find(region: Optional[str]) -> Optional[Dict[str, Any]]:
@@ -120,8 +122,8 @@ def show_status(args: argparse.Namespace) -> int:
         print(wrap(f"Large messages: {status['store_error']}"))
     else:
         most = f" of at most {size(store['max_chunks'] * store['chunk_bytes'])}"
-        print(f"Large messages: {size(store['chunks'] * store['chunk_bytes'])}"
-              f"{most if store['max_chunks'] else ''} taken")
+        print(f"Store for large messages: {size(store['chunks'] * store['chunk_bytes'])}"
+              f"{most if store['max_chunks'] else ''}")
     print()
     if not status["channels"]:
         print(wrap(f"No channels yet. To try one: {command('send test hello', args.region)}"))
