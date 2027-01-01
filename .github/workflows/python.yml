@@ -115,7 +115,7 @@ jobs:
           with dmxp.Producer(1) as producer, dmxp.Consumer(1) as consumer:
               for message in (b"small", b"x" * 1_000_000):
                   producer.send(message)
-                  assert consumer.receive(5)[0] == message
+                  assert consumer.receive(5).data == message
           print("ok")
           EOF
             df -h /dev/shm

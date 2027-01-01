@@ -11,9 +11,8 @@ import textwrap
 import unicodedata
 from typing import Any, Dict, List, NoReturn, Optional, Sequence
 
-from . import Consumer, Producer, _doctor, _ffi, _status
+from . import Consumer, DMXPError, NotFound, Producer, _doctor, _ffi, _status
 from ._doctor import command, count, label, printable, processes, quoted, similar, size
-from ._ffi import DMXPError
 
 WIDTH = 80
 FAILED, WRONG_USAGE = 1, 2
@@ -41,10 +40,8 @@ def _find(region: Optional[str]) -> Optional[Dict[str, Any]]:
     """The region's status, or None if there is no such region."""
     try:
         return _status.read_status(region)
-    except DMXPError as err:
-        if err.code == _ffi.ERROR_NOT_FOUND:
-            return None
-        raise
+    except NotFound:
+        return None
 
 
 def _shown_region(region: Optional[str]) -> str:
@@ -194,7 +191,7 @@ def peek(args: argparse.Namespace) -> int:
     message = None
     if channel["waiting"] != 0:
         with Consumer(args.channel, region=args.region) as consumer:
-            message = consumer.peek(0)
+            message = consumer.peek()
     if message is None:
         raise Failure(f"Channel {label(channel)} is empty.")
     _show(bytes(message))

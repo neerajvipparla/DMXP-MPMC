@@ -10,7 +10,7 @@ import ctypes as c
 import os
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Type
 
 SUCCESS = 0
 ERROR_NULL_POINTER = -1
@@ -29,16 +29,80 @@ ERROR_BUSY = -14
 
 
 class DMXPError(Exception):
-    """A failed call. `code` is one of the ERROR_* values, or None if there is none."""
+    """A failed call. `code` is one of the ERROR_* values, or None if the library wasn't asked.
+
+    The common cases have subclasses, such as ChannelFull.
+    """
+
+    code: Optional[int]
 
     def __init__(self, message: str, code: Optional[int] = None) -> None:
         super().__init__(message if code is None else f"{message} (error {code})")
         self.code = code
 
 
-class Meta(c.Structure):
-    """Metadata of a received message (FFIMessageMeta in dmxp.h)."""
+class ChannelFull(DMXPError):
+    """There was no room in the channel in time. Nothing was sent."""
 
+
+class Disconnected(DMXPError):
+    """The channel is empty and has had no live producer for as long as disconnect_after."""
+
+
+class NotFound(DMXPError):
+    """There is no such region or channel."""
+
+
+class MessageTooLarge(DMXPError):
+    """The message can never be sent, however empty the channel is."""
+
+
+class OutOfMemory(DMXPError):
+    """Shared memory, or one of the region's fixed tables, is full."""
+
+
+class IncompatibleVersion(DMXPError):
+    """The region was made by another version of DMXP. Stop its programs, then reset it."""
+
+
+class Busy(DMXPError):
+    """The channel is in use, or can't grow until older messages have been received."""
+
+
+class Corrupt(DMXPError):
+    """One message was unreadable and is lost. Keep receiving."""
+
+
+_ERRORS: Dict[int, Type[DMXPError]] = {
+    ERROR_CHANNEL_FULL: ChannelFull,
+    ERROR_DISCONNECTED: Disconnected,
+    ERROR_NOT_FOUND: NotFound,
+    ERROR_MESSAGE_TOO_LARGE: MessageTooLarge,
+    ERROR_OUT_OF_MEMORY: OutOfMemory,
+    ERROR_INCOMPATIBLE_VERSION: IncompatibleVersion,
+    ERROR_BUSY: Busy,
+    ERROR_CORRUPT: Corrupt,
+}
+
+
+def error(code: int, text: Optional[str] = None) -> DMXPError:
+    """The exception for a result code. The text is this thread's last failure by default."""
+    return _ERRORS.get(code, DMXPError)(last_error() if text is None else text, code)
+
+
+class Meta(c.Structure):
+    """What is known about a message: `message_id` (counted by each producer), `timestamp_ns`
+    (when it was sent, since the Unix epoch), `channel_id` (the channel's number),
+    `message_type`, `sender_pid`, `sender_runtime`, `flags` and `payload_len`."""
+
+    message_id: int
+    timestamp_ns: int
+    channel_id: int
+    message_type: int
+    sender_pid: int
+    sender_runtime: int
+    flags: int
+    payload_len: int
     _fields_ = [
         ("message_id", c.c_uint64),
         ("timestamp_ns", c.c_uint64),
