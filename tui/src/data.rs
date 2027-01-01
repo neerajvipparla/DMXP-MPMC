@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ pub const HISTORY_LEN: usize = 120;
 #[allow(dead_code)]
 pub struct ChannelSnapshot {
     pub id: u32,
+    pub name: Option<String>,
     /// Total slot capacity of the ring buffer.
     pub capacity: u64,
     /// Number of slots currently occupied (tail - head).
@@ -58,6 +59,7 @@ pub struct AppSnapshot {
 struct ChannelPrev {
     tail: u64,
     instant: Instant,
+    throughput: VecDeque<f64>,
 }
 
 /// Internal SFB state for computing deltas between polls.
@@ -97,14 +99,12 @@ impl Poller {
         let snapshot_clone = snapshot.clone();
 
         thread::spawn(move || {
-            // Per-channel previous values for rate computation.
-            let mut prev_channels: Vec<Option<ChannelPrev>> = Vec::new();
+            // By channel number. Places in the list change, because a new name gets a lower number.
+            let mut prev_channels: HashMap<u32, ChannelPrev> = HashMap::new();
             let mut prev_sfb = SfbPrev {
                 total_appends: allocator.sfu().shared_stats().total_entries,
                 instant: Instant::now(),
             };
-            // Throughput history indexed by channel order.
-            let mut history: Vec<VecDeque<f64>> = Vec::new();
 
             loop {
                 // Don't open the channels: that would keep others from removing them.
@@ -123,46 +123,43 @@ impl Poller {
                 // Read from shared memory, so it covers every process.
                 let store = allocator.sfu().shared_stats();
 
-                // Grow prev/history vecs if new channels appeared.
-                while prev_channels.len() < channels.len() {
-                    prev_channels.push(None);
-                    history.push(VecDeque::with_capacity(HISTORY_LEN));
-                }
+                // A removed channel's number can come back as another channel.
+                prev_channels.retain(|id, _| channels.iter().any(|ch| ch.id == *id));
 
                 let now = Instant::now();
 
                 // Build per-channel snapshots.
                 let channel_snaps: Vec<ChannelSnapshot> = channels
                     .iter()
-                    .enumerate()
-                    .map(|(i, ch)| {
-                        let (head, tail) = (ch.head, ch.tail);
+                    .map(|ch| {
+                        let tail = ch.tail;
                         let capacity = ch.capacity as u64;
-                        let fill = tail.saturating_sub(head).min(capacity);
+                        let fill = ch.waiting().min(capacity);
                         let fill_pct = if capacity > 0 {
                             fill as f64 / capacity as f64 * 100.0
                         } else {
                             0.0
                         };
 
-                        let msgs_per_sec = if let Some(prev) = &prev_channels[i] {
-                            let delta_msgs = tail.saturating_sub(prev.tail) as f64;
-                            let delta_secs = now.duration_since(prev.instant).as_secs_f64();
-                            if delta_secs > 0.0 { delta_msgs / delta_secs } else { 0.0 }
-                        } else {
-                            0.0
-                        };
-
-                        prev_channels[i] = Some(ChannelPrev { tail, instant: now });
+                        let prev = prev_channels.entry(ch.id).or_insert_with(|| ChannelPrev {
+                            tail,
+                            instant: now,
+                            throughput: VecDeque::with_capacity(HISTORY_LEN),
+                        });
+                        let delta_msgs = tail.saturating_sub(prev.tail) as f64;
+                        let delta_secs = now.duration_since(prev.instant).as_secs_f64();
+                        let msgs_per_sec = if delta_secs > 0.0 { delta_msgs / delta_secs } else { 0.0 };
+                        (prev.tail, prev.instant) = (tail, now);
 
                         // Update sparkline history.
-                        history[i].push_back(msgs_per_sec);
-                        if history[i].len() > HISTORY_LEN {
-                            history[i].pop_front();
+                        prev.throughput.push_back(msgs_per_sec);
+                        if prev.throughput.len() > HISTORY_LEN {
+                            prev.throughput.pop_front();
                         }
 
                         ChannelSnapshot {
                             id: ch.id,
+                            name: ch.name.clone(),
                             capacity,
                             fill,
                             fill_pct,
@@ -198,7 +195,7 @@ impl Poller {
                 if let Ok(mut snap) = snapshot_clone.lock() {
                     snap.channels = channel_snaps;
                     snap.sfb = sfb_snap;
-                    snap.throughput_history = history.iter().map(|h| h.clone()).collect();
+                    snap.throughput_history = channels.iter().map(|ch| prev_channels[&ch.id].throughput.clone()).collect();
                     snap.shm_total_bytes = region.size();
                     snap.shm_used_bytes = used;
                     snap.error = None;

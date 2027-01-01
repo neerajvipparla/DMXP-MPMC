@@ -80,7 +80,7 @@ pub fn render(f: &mut Frame, app: &App) {
 // ── channel table ─────────────────────────────────────────────────────────────
 
 fn render_channel_table(f: &mut Frame, app: &App, area: Rect) {
-    let header_cells = ["ID", "Capacity", "Fill", "Fill %", "Msgs/s", "Overflow"]
+    let header_cells = ["ID", "Name", "Capacity", "Fill", "Fill %", "Msgs/s", "Overflow"]
         .iter()
         .map(|h| Cell::from(*h).style(Style::default().add_modifier(Modifier::BOLD)));
     let header = Row::new(header_cells)
@@ -109,7 +109,8 @@ fn render_channel_table(f: &mut Frame, app: &App, area: Rect) {
     let table = Table::new(
         rows,
         [
-            Constraint::Length(6),   // ID
+            Constraint::Length(4),   // ID
+            Constraint::Max(24),     // Name
             Constraint::Length(10),  // Capacity
             Constraint::Fill(1),     // Fill (progress bar)
             Constraint::Length(8),   // Fill %
@@ -152,6 +153,7 @@ fn build_channel_row(ch: &ChannelSnapshot, selected: bool) -> Row<'static> {
 
     Row::new(vec![
         Cell::from(format!("{}", ch.id)).style(base),
+        Cell::from(ch.name.clone().unwrap_or_default()).style(base),
         Cell::from(format!("{}", ch.capacity)).style(base),
         Cell::from(bar).style(Style::default().fg(color)),
         Cell::from(format!("{:.1}%", ch.fill_pct))
@@ -179,7 +181,10 @@ fn render_graph(f: &mut Frame, app: &App, area: Rect) {
 
     let ch = app.snapshot.channels.get(idx);
     let title = ch
-        .map(|c| format!(" Channel {} — throughput (msgs/s) ", c.id))
+        .map(|c| {
+            let name = c.name.as_ref().map(|name| format!(" {name}")).unwrap_or_default();
+            format!(" Channel {}{name} — throughput (msgs/s) ", c.id)
+        })
         .unwrap_or_else(|| " Throughput ".to_string());
 
     let sparkline = Sparkline::default()
