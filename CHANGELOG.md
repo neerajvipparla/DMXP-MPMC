@@ -21,6 +21,13 @@ versions can't use the same region.
 - Everything a program needs is in the root of the crate: `use dmxp::{Consumer, Producer};`.
 - Growing or removing a channel that doesn't exist fails with `DmxpError::ChannelNotFound`.
 - The monitor shows the names of channels.
+- C: `dmxp_producer_open` and `dmxp_consumer_open` replace `dmxp_producer_new` and `dmxp_consumer_new`.
+  They take a name or a number as a string, and a `dmxp_options` with the region, the capacity and
+  `disconnect_after_ms`. Sends wait for room; `dmxp_producer_send_timeout` and
+  `dmxp_producer_send_batch_timeout` take a limit. New: `dmxp_channel_remove`,
+  `dmxp_producer_channel_id`, `dmxp_consumer_channel_id`. `dmxp_channel_grow` takes the region and the
+  channel as strings. `dmxp_channel_count` and `dmxp_list_channels` are gone. A channel that can't be
+  removed because it is in use is `DMXP_ERROR_BUSY`.
 
 ## 0.1.0 (2026-12-30)
 

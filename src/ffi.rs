@@ -4,19 +4,19 @@
 //! be shared between threads, but must not be used during or after `free`.
 
 use crate::error::DmxpError;
-use crate::Core::alloc::{ChannelPartition, SharedMemoryAllocator};
+use crate::ChannelKey;
 use crate::Core::region::claims::HeldMessages;
-use crate::Core::region::{default_region_size, CreateOptions, Region, RegionName, Role};
-use crate::MPMC::Consumer;
-use crate::MPMC::Producer;
+use crate::Core::region::{Region, RegionName};
 use crate::MPMC::Structs::Buffer_Structs::MessageMeta;
+use crate::MPMC::{ChannelBuilder, Consumer, Producer, SEND_LIMIT};
 use parking_lot::Mutex;
 use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::ffi::c_char;
+use std::ffi::{c_char, CStr};
 use std::io;
+use std::mem::{offset_of, size_of, MaybeUninit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -119,12 +119,13 @@ thread_local! {
 }
 
 /// Record why a call failed and return its code.
-fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
+pub(crate) fn fail(code: i32, text: impl Into<Cow<'static, str>>) -> i32 {
     // try_with: may run while the thread is exiting.
     let _ = LAST_ERROR.try_with(|last| *last.borrow_mut() = (code, text.into()));
     code
 }
 
+/// The same for a library error.
 pub(crate) fn fail_io(err: &io::Error) -> i32 {
     fail(error_code(err), err.to_string())
 }
@@ -151,12 +152,11 @@ fn error_code(err: &io::Error) -> i32 {
         Some(E::IncompatibleVersion { .. } | E::IncompatibleStore) => DMXP_ERROR_INCOMPATIBLE_VERSION,
         Some(E::OutOfSharedMemory | E::TableFull(_)) => DMXP_ERROR_OUT_OF_MEMORY,
         Some(E::RegionNotFound(_) | E::ChannelNotFound { .. }) => DMXP_ERROR_NOT_FOUND,
-        Some(E::GrowthPending { .. }) => DMXP_ERROR_BUSY,
+        Some(E::GrowthPending { .. } | E::Busy(_)) => DMXP_ERROR_BUSY,
         Some(E::DeliveryModeMismatch | E::ChannelHasName { .. }) => DMXP_ERROR_INVALID_ARG,
         Some(
             // Not CORRUPT, which means: keep receiving.
             E::ChannelDamaged { .. }
-            | E::Busy(_)
             | E::UsedAfterFork
             | E::RegionReset
             | E::StaleDelivery
@@ -224,90 +224,198 @@ pub extern "C" fn dmxp_last_error_code() -> i32 {
 }
 
 // -----------------------------------------------------------------------------
-// Allocator / Utils
+// Arguments that name something
 // -----------------------------------------------------------------------------
 
-/// Get the number of active channels, or a negative error code.
-#[no_mangle]
-pub extern "C" fn dmxp_channel_count() -> i32 {
-    guard(DMXP_ERROR_INTERNAL, || {
-        match SharedMemoryAllocator::attach(0) {
-            Ok(allocator) => allocator.channel_count() as i32,
-            Err(e) => fail_io(&e),
-        }
-    })
-}
-
-/// Get a list of active channel IDs. Doesn't open them, so they can still be removed.
-///
-/// Writes the number of IDs (at most `max_count`) to `*out_count` and, unless
-/// `out_buf` is null, the IDs to `out_buf`.
+/// Borrow a string argument. `what` names it in the error text.
 ///
 /// # Safety
-/// `out_count` must be null or valid for writes; `out_buf` must be null or
-/// valid for writes of `max_count` values.
-#[no_mangle]
-pub unsafe extern "C" fn dmxp_list_channels(
-    out_buf: *mut u32,
-    max_count: usize,
-    out_count: *mut usize,
-) -> i32 {
-    guard(DMXP_ERROR_INTERNAL, || {
-        if out_count.is_null() {
-            return null_argument();
-        }
-        let allocator = match SharedMemoryAllocator::attach(0) {
-            Ok(allocator) => allocator,
-            Err(e) => return fail_io(&e),
-        };
-        let channels = match allocator.list_channels() {
-            Ok(channels) => channels,
-            Err(e) => return fail_io(&e),
-        };
-        let count = channels.len().min(max_count);
-        // SAFETY: out_count is not null, and count <= max_count.
-        unsafe {
-            *out_count = count;
-            if !out_buf.is_null() {
-                for (i, channel) in channels.iter().take(count).enumerate() {
-                    *out_buf.add(i) = channel.id;
-                }
+/// `text` must be null or a null-terminated string that stays unchanged for `'a`.
+unsafe fn text_arg<'a>(text: *const c_char, what: &str) -> Result<&'a str, i32> {
+    if text.is_null() {
+        return Err(fail(DMXP_ERROR_INVALID_ARG, format!("the {what} is null")));
+    }
+    // SAFETY: not null, and a string per this function's contract.
+    unsafe { CStr::from_ptr(text) }
+        .to_str()
+        .map_err(|_| fail(DMXP_ERROR_INVALID_ARG, format!("the {what} is not valid UTF-8")))
+}
+
+/// The region that the caller means: null is the one named by `DMXP_REGION`, or the default.
+///
+/// # Safety
+/// As `text_arg`.
+pub(crate) unsafe fn region_arg(region: *const c_char) -> Result<RegionName, i32> {
+    let name = if region.is_null() {
+        RegionName::from_env()
+    } else {
+        // SAFETY: the same contract.
+        RegionName::new(unsafe { text_arg(region, "region name") }?)
+    };
+    name.map_err(|e| fail_io(&e))
+}
+
+/// # Safety
+/// As `text_arg`.
+unsafe fn channel_arg(channel: *const c_char) -> Result<ChannelKey, i32> {
+    // SAFETY: the same contract.
+    let key = ChannelKey::from(unsafe { text_arg(channel, "channel name") }?);
+    key.check().map_err(|e| fail_io(&e))?;
+    Ok(key)
+}
+
+/// `dmxp_options` in the header. New fields go at the end, and then a caller that was compiled
+/// before has a smaller `size`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DmxpOptions {
+    pub size: usize,
+    pub region: *const c_char,
+    pub capacity: u32,
+    pub disconnect_after_ms: i32,
+}
+
+impl DmxpOptions {
+    /// Where a field ends: the sizes that `size` can have.
+    const SIZES: [usize; 4] = [
+        offset_of!(Self, region),
+        offset_of!(Self, capacity),
+        offset_of!(Self, disconnect_after_ms),
+        size_of::<Self>(),
+    ];
+
+    /// Copy the caller's options. Fields that it doesn't have are zero, which is their default.
+    ///
+    /// # Safety
+    /// `options` must be null, or point to a `size` and as many bytes as that says.
+    unsafe fn read(options: *const Self) -> Result<Self, i32> {
+        let mut copy = MaybeUninit::<Self>::zeroed();
+        if !options.is_null() {
+            // SAFETY: `size` is the first field, and always there.
+            let size = unsafe { options.cast::<usize>().read() };
+            if !Self::SIZES.contains(&size) {
+                let text = format!(
+                    "dmxp_options.size is {size}; set it to sizeof(dmxp_options), which is {} in \
+                     this version of the library",
+                    size_of::<Self>()
+                );
+                return Err(fail(DMXP_ERROR_INVALID_ARG, text));
+            }
+            // SAFETY: the caller has `size` bytes, and `copy` at least as many.
+            unsafe {
+                ptr::copy_nonoverlapping(options.cast::<u8>(), copy.as_mut_ptr().cast(), size);
             }
         }
-        DMXP_SUCCESS
-    })
+        // SAFETY: only numbers and a pointer, for which zero is valid.
+        Ok(unsafe { copy.assume_init() })
+    }
 }
+
+/// What to open. Creates nothing yet.
+///
+/// # Safety
+/// `channel` must be as for `text_arg`, and `options` as for `DmxpOptions::read`, with a `region`
+/// as for `text_arg`.
+unsafe fn builder(
+    channel: *const c_char,
+    options: *const DmxpOptions,
+) -> Result<ChannelBuilder, i32> {
+    // SAFETY: the same contract.
+    let (channel, options) = unsafe { (channel_arg(channel)?, DmxpOptions::read(options)?) };
+    // SAFETY: the same contract.
+    let region = unsafe { region_arg(options.region) }?;
+    let mut builder = ChannelBuilder::new(channel).region(region.as_str());
+    if options.capacity != 0 {
+        builder = builder.capacity(options.capacity as usize);
+    }
+    match u64::try_from(options.disconnect_after_ms) {
+        Ok(0) => Ok(builder),
+        Ok(ms) => Ok(builder.disconnect_after(Duration::from_millis(ms))),
+        Err(_) => Err(fail(
+            DMXP_ERROR_INVALID_ARG,
+            format!("disconnect_after_ms can't be negative: {}", options.disconnect_after_ms),
+        )),
+    }
+}
+
+/// The code of a result without a value.
+fn result_code(result: io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => DMXP_SUCCESS,
+        Err(e) => fail_io(&e),
+    }
+}
+
+/// A limit in milliseconds, where a negative one means none.
+fn limit(timeout_ms: i32) -> Duration {
+    u64::try_from(timeout_ms).map_or(Duration::MAX, Duration::from_millis)
+}
+
+// -----------------------------------------------------------------------------
+// Looking after channels
+// -----------------------------------------------------------------------------
 
 /// Make sure that a channel has at least `capacity` slots (a power of two, at least 2),
 /// while programs send and receive. Creates no region or channel. The channel is left as it
-/// is if it is large enough already.
+/// is if it is large enough already. A number also means a channel that has a name.
 ///
 /// On success, writes the capacity that the channel has now to `*capacity_out`, unless that
 /// is null. `DMXP_ERROR_BUSY` means that messages from before the last growth are still
 /// unread or being received.
 ///
 /// # Safety
-/// `capacity_out` must be null or valid for writes.
+/// `region` must be null or a string, and `channel` a string. `capacity_out` must be null or
+/// valid for writes.
 #[no_mangle]
 pub unsafe extern "C" fn dmxp_channel_grow(
-    channel_id: u32,
+    region: *const c_char,
+    channel: *const c_char,
     capacity: u32,
     capacity_out: *mut u32,
 ) -> i32 {
     guard(DMXP_ERROR_INTERNAL, || {
-        let grown = SharedMemoryAllocator::attach(0)
-            .and_then(|allocator| allocator.grow_channel(channel_id, capacity as usize));
-        match grown {
-            Ok(now) => {
-                if !capacity_out.is_null() {
-                    // SAFETY: not null, and writable per this function's contract.
-                    unsafe { *capacity_out = now as u32 };
-                }
-                DMXP_SUCCESS
+        // SAFETY: strings, per this function's contract.
+        let (region, channel) = match unsafe { existing_channel_args(region, channel) } {
+            Ok(names) => names,
+            Err(code) => return code,
+        };
+        let grown = Region::open_named(&region, None)
+            .and_then(|region| region.grow_channel(channel, capacity as usize));
+        result_code(grown.map(|now| {
+            if !capacity_out.is_null() {
+                // SAFETY: not null, and writable per this function's contract.
+                unsafe { *capacity_out = now as u32 };
             }
-            Err(e) => fail_io(&e),
+        }))
+    })
+}
+
+/// Remove a channel, its name and the messages in it. A number also means a channel that has a
+/// name. `DMXP_ERROR_BUSY` means that a live process has it open.
+///
+/// # Safety
+/// `region` must be null or a string, and `channel` a string.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_channel_remove(region: *const c_char, channel: *const c_char) -> i32 {
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: strings, per this function's contract.
+        match unsafe { existing_channel_args(region, channel) } {
+            Ok((region, channel)) => result_code(
+                Region::open_named(&region, None).and_then(|region| region.remove_channel(channel)),
+            ),
+            Err(code) => code,
         }
     })
+}
+
+/// # Safety
+/// As `text_arg`, for both.
+unsafe fn existing_channel_args(
+    region: *const c_char,
+    channel: *const c_char,
+) -> Result<(RegionName, ChannelKey), i32> {
+    // SAFETY: the same contract.
+    unsafe { Ok((region_arg(region)?, channel_arg(channel)?)) }
 }
 
 // -----------------------------------------------------------------------------
@@ -337,47 +445,33 @@ unsafe fn message<'a>(data: *const u8, len: usize) -> Result<&'a [u8], i32> {
     Ok(unsafe { std::slice::from_raw_parts(data, len) })
 }
 
-/// How long a blocking receive waits without any live producer.
-const DISCONNECT_AFTER: Duration = Duration::from_secs(5);
-
-/// Open a channel the way these functions promise, which isn't how `ChannelBuilder` does it: a
-/// producer doesn't grow a channel that exists, and a consumer creates nothing.
-fn open_channel(channel_id: u32, create_capacity: Option<usize>, role: Role) -> io::Result<ChannelPartition> {
-    let options = match create_capacity {
-        Some(_) => Some(CreateOptions::new(default_region_size()?)),
-        None => None,
-    };
-    let region = Region::open_with(&RegionName::from_env()?, options)?;
-    let allocator = SharedMemoryAllocator::from_region(region);
-    // Kept until the end, so that nobody can remove the channel in between.
-    let _exists = match create_capacity {
-        Some(capacity) => allocator.create_channel(capacity, Some(channel_id))?,
-        None => allocator
-            .get_channel(channel_id)
-            .ok_or_else(|| allocator.region().channel_not_found(channel_id))?,
-    };
-    allocator.open_channel(channel_id, None, role)
-}
-
-/// Open a producer on `channel_id`, creating the region and the channel if
-/// needed. `capacity` is in messages, a power of two. Returns null on failure.
+/// Open a channel for sending, creating the region and the channel if needed. Returns null on
+/// failure.
+///
+/// # Safety
+/// `channel` must be null or a string. `options` must be null or point to `dmxp_options`, whose
+/// `region` is null or a string.
 #[no_mangle]
-pub extern "C" fn dmxp_producer_new(channel_id: u32, capacity: u32) -> *mut ProducerHandle {
+pub unsafe extern "C" fn dmxp_producer_open(
+    channel: *const c_char,
+    options: *const DmxpOptions,
+) -> *mut ProducerHandle {
     guard(ptr::null_mut(), || {
-        match open_channel(channel_id, Some(capacity as usize), Role::Producer) {
-            Ok(channel) => Box::into_raw(Box::new(ProducerHandle { inner: Producer::new(channel, None) })),
-            Err(e) => {
-                fail(error_code(&e), format!("failed to build producer: {e}"));
-                ptr::null_mut()
-            }
+        // SAFETY: the same contract.
+        let opened = unsafe { builder(channel, options) }
+            .and_then(|builder| builder.producer().map_err(|e| fail_io(&e)));
+        match opened {
+            Ok(inner) => Box::into_raw(Box::new(ProducerHandle { inner })),
+            Err(_) => ptr::null_mut(),
         }
     })
 }
 
-/// Send one message.
+/// Send one message. If the channel is full, wait up to 5 seconds for room, and then return
+/// `DMXP_ERROR_CHANNEL_FULL`.
 ///
 /// # Safety
-/// `handle` must be null or from `dmxp_producer_new`; `data` must be valid for
+/// `handle` must be null or from `dmxp_producer_open`; `data` must be valid for
 /// reads of `len` bytes, or anything if `len` is 0.
 #[no_mangle]
 pub unsafe extern "C" fn dmxp_producer_send(
@@ -385,27 +479,51 @@ pub unsafe extern "C" fn dmxp_producer_send(
     data: *const u8,
     len: usize,
 ) -> i32 {
+    // SAFETY: the same contract.
+    unsafe { send(handle, data, len, SEND_LIMIT) }
+}
+
+/// `dmxp_producer_send` with a limit of its own: 0 never waits, and a negative one waits for ever.
+///
+/// # Safety
+/// As `dmxp_producer_send`.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_producer_send_timeout(
+    handle: *mut ProducerHandle,
+    data: *const u8,
+    len: usize,
+    timeout_ms: i32,
+) -> i32 {
+    // SAFETY: the same contract.
+    unsafe { send(handle, data, len, limit(timeout_ms)) }
+}
+
+/// # Safety
+/// As `dmxp_producer_send`.
+unsafe fn send(
+    handle: *mut ProducerHandle,
+    data: *const u8,
+    len: usize,
+    limit: Duration,
+) -> i32 {
     guard(DMXP_ERROR_INTERNAL, || {
         // SAFETY: null or a live handle, per this function's contract.
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return null_argument();
         };
         // SAFETY: per this function's contract.
-        let data = match unsafe { message(data, len) } {
-            Ok(data) => data,
-            Err(code) => return code,
-        };
-        match handle.inner.try_send(data) {
-            Ok(()) => DMXP_SUCCESS,
-            Err(e) => fail_io(&e),
+        match unsafe { message(data, len) } {
+            Ok(data) => result_code(handle.inner.send_timeout(data, limit)),
+            Err(code) => code,
         }
     })
 }
 
-/// Send `count` messages, all or none.
+/// Send `count` messages, all or none. Waits for room as `dmxp_producer_send` does. More messages
+/// than the channel has slots are refused at once.
 ///
 /// # Safety
-/// `handle` must be null or from `dmxp_producer_new`. Unless `count` is 0,
+/// `handle` must be null or from `dmxp_producer_open`. Unless `count` is 0,
 /// `data_ptrs` and `data_lens` must hold `count` entries, and each pair must be
 /// as in `dmxp_producer_send`.
 #[no_mangle]
@@ -415,18 +533,41 @@ pub unsafe extern "C" fn dmxp_producer_send_batch(
     data_lens: *const usize,
     count: usize,
 ) -> i32 {
+    // SAFETY: the same contract.
+    unsafe { send_batch(handle, data_ptrs, data_lens, count, SEND_LIMIT) }
+}
+
+/// `dmxp_producer_send_batch` with a limit, as `dmxp_producer_send_timeout` has.
+///
+/// # Safety
+/// As `dmxp_producer_send_batch`.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_producer_send_batch_timeout(
+    handle: *mut ProducerHandle,
+    data_ptrs: *const *const u8,
+    data_lens: *const usize,
+    count: usize,
+    timeout_ms: i32,
+) -> i32 {
+    // SAFETY: the same contract.
+    unsafe { send_batch(handle, data_ptrs, data_lens, count, limit(timeout_ms)) }
+}
+
+/// # Safety
+/// As `dmxp_producer_send_batch`.
+unsafe fn send_batch(
+    handle: *mut ProducerHandle,
+    data_ptrs: *const *const u8,
+    data_lens: *const usize,
+    count: usize,
+    limit: Duration,
+) -> i32 {
     guard(DMXP_ERROR_INTERNAL, || {
         // SAFETY: null or a live handle, per this function's contract.
         let Some(handle) = (unsafe { handle.as_ref() }) else {
             return null_argument();
         };
-        if count == 0 {
-            return match handle.inner.try_send_batch(&[]) {
-                Ok(()) => DMXP_SUCCESS,
-                Err(err) => fail_io(&err),
-            };
-        }
-        if data_ptrs.is_null() || data_lens.is_null() {
+        if count > 0 && (data_ptrs.is_null() || data_lens.is_null()) {
             return null_argument();
         }
         let mut messages: Vec<&[u8]> = Vec::new();
@@ -441,17 +582,26 @@ pub unsafe extern "C" fn dmxp_producer_send_batch(
                 Err(code) => return code,
             }
         }
-        match handle.inner.try_send_batch(&messages) {
-            Ok(()) => DMXP_SUCCESS,
-            Err(e) => fail_io(&e),
-        }
+        result_code(handle.inner.send_batch_timeout(&messages, limit))
+    })
+}
+
+/// The channel's number, or a negative error code.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_producer_open`.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_producer_channel_id(handle: *mut ProducerHandle) -> i32 {
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or a live handle, per this function's contract.
+        unsafe { handle.as_ref() }.map_or_else(null_argument, |h| h.inner.channel_id() as i32)
     })
 }
 
 /// Close a producer.
 ///
 /// # Safety
-/// `handle` must be null or from `dmxp_producer_new`, and not used again.
+/// `handle` must be null or from `dmxp_producer_open`, and not used again.
 #[no_mangle]
 pub unsafe extern "C" fn dmxp_producer_free(handle: *mut ProducerHandle) {
     guard((), || {
@@ -544,21 +694,40 @@ impl ConsumerHandle {
     }
 }
 
-/// Open a consumer on an existing channel. Returns null on failure.
+/// Open a channel for receiving, creating the region and the channel if needed. Returns null on
+/// failure.
+///
+/// # Safety
+/// As `dmxp_producer_open`.
 #[no_mangle]
-pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
+pub unsafe extern "C" fn dmxp_consumer_open(
+    channel: *const c_char,
+    options: *const DmxpOptions,
+) -> *mut ConsumerHandle {
     guard(ptr::null_mut(), || {
-        match open_channel(channel_id, None, Role::Consumer) {
-            Ok(channel) => Box::into_raw(Box::new(ConsumerHandle {
-                inner: Consumer::new(channel, None, Some(DISCONNECT_AFTER)),
+        // SAFETY: the same contract.
+        let opened = unsafe { builder(channel, options) }
+            .and_then(|builder| builder.consumer().map_err(|e| fail_io(&e)));
+        match opened {
+            Ok(inner) => Box::into_raw(Box::new(ConsumerHandle {
+                inner,
                 pending: Mutex::default(),
                 pending_len: AtomicUsize::new(0),
             })),
-            Err(e) => {
-                fail(error_code(&e), format!("failed to build consumer: {e}"));
-                ptr::null_mut()
-            }
+            Err(_) => ptr::null_mut(),
         }
+    })
+}
+
+/// The channel's number, or a negative error code.
+///
+/// # Safety
+/// `handle` must be null or from `dmxp_consumer_open`.
+#[no_mangle]
+pub unsafe extern "C" fn dmxp_consumer_channel_id(handle: *mut ConsumerHandle) -> i32 {
+    guard(DMXP_ERROR_INTERNAL, || {
+        // SAFETY: null or a live handle, per this function's contract.
+        unsafe { handle.as_ref() }.map_or_else(null_argument, |h| h.inner.channel_id() as i32)
     })
 }
 
@@ -566,8 +735,8 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
 ///
 /// # Arguments
 /// * `timeout_ms` -
-///     - negative: Blocking. `DMXP_ERROR_DISCONNECTED` if the channel is empty and has had
-///       no live producer for 5 seconds; call again to keep waiting
+///     - negative: Wait for ever. With `disconnect_after_ms`, `DMXP_ERROR_DISCONNECTED` once the
+///       channel is empty and has had no live producer for so long; call again to keep waiting
 ///     -  0: Non-blocking (return immediately)
 ///     - >0: Wait for X milliseconds
 /// * `out_len` - In: the size of `out_buf`. Out: the size of the message.
@@ -578,7 +747,7 @@ pub extern "C" fn dmxp_consumer_new(channel_id: u32) -> *mut ConsumerHandle {
 /// the size in this way (an empty message is simply delivered).
 ///
 /// # Safety
-/// `handle` must be null or from `dmxp_consumer_new`; `out_len` null or valid;
+/// `handle` must be null or from `dmxp_consumer_open`; `out_len` null or valid;
 /// `out_buf` null or writable for `*out_len` bytes; `out_meta` null or writable.
 #[no_mangle]
 pub unsafe extern "C" fn dmxp_consumer_receive_ext(
@@ -645,7 +814,8 @@ pub unsafe extern "C" fn dmxp_consumer_peek(
     unsafe { dmxp_consumer_peek_timeout(handle, 0, out_buf, out_len, out_meta) }
 }
 
-/// Copy the next message without consuming it. A negative `timeout_ms` blocks.
+/// Copy the next message without consuming it. A negative `timeout_ms` waits for ever, also with
+/// `disconnect_after_ms`.
 ///
 /// # Safety
 /// As `dmxp_consumer_receive_ext`.
@@ -667,17 +837,14 @@ pub unsafe extern "C" fn dmxp_consumer_peek_timeout(
         if let Some(code) = handle.take_pending(&out, true) {
             return code;
         }
-        let consumer = &handle.inner;
-        let peeked = match u64::try_from(timeout_ms) {
-            // negative: no deadline
-            Err(_) => consumer.peek_blocking().map(Some),
-            Ok(0) => consumer.peek(),
-            Ok(ms) => consumer.peek_timeout(Duration::from_millis(ms)),
+        let peeked = match timeout_ms {
+            0 => handle.inner.peek(),
+            _ => handle.inner.peek_timeout(limit(timeout_ms)),
         };
         match peeked {
             Ok(Some(message)) => out.write(&message),
-            Ok(None) if timeout_ms > 0 => DMXP_ERROR_TIMEOUT,
-            Ok(None) => DMXP_ERROR_EMPTY,
+            Ok(None) if timeout_ms == 0 => DMXP_ERROR_EMPTY,
+            Ok(None) => DMXP_ERROR_TIMEOUT,
             Err(e) => fail_io(&e),
         }
     })
@@ -687,7 +854,7 @@ pub unsafe extern "C" fn dmxp_consumer_peek_timeout(
 /// Returns 1 or 0, or a negative error code.
 ///
 /// # Safety
-/// `handle` must be null or from `dmxp_consumer_new`.
+/// `handle` must be null or from `dmxp_consumer_open`.
 #[no_mangle]
 pub unsafe extern "C" fn dmxp_consumer_disconnected(handle: *mut ConsumerHandle) -> i32 {
     guard(DMXP_ERROR_INTERNAL, || {
@@ -707,7 +874,7 @@ pub unsafe extern "C" fn dmxp_consumer_disconnected(handle: *mut ConsumerHandle)
 /// is discarded, and reported through `dmxp_last_error`.
 ///
 /// # Safety
-/// `handle` must be null or from `dmxp_consumer_new`, and not used again.
+/// `handle` must be null or from `dmxp_consumer_open`, and not used again.
 #[no_mangle]
 pub unsafe extern "C" fn dmxp_consumer_free(handle: *mut ConsumerHandle) {
     guard((), || {
@@ -739,8 +906,8 @@ mod tests {
         let header = include_str!("../include/dmxp.h");
         let source = include_str!("ffi.rs");
         let mut checked = 0;
-        for line in source.lines().filter(|l| l.starts_with("const DMXP_")) {
-            let (name, value) = line["const ".len()..].split_once(": i32 = ").unwrap();
+        for line in source.lines().filter(|l| l.starts_with("pub(crate) const DMXP_")) {
+            let (name, value) = line["pub(crate) const ".len()..].split_once(": i32 = ").unwrap();
             let value: i32 = value.trim_end_matches(';').parse().unwrap();
             let defined = header.lines().find_map(|l| {
                 let mut words = l.strip_prefix("#define ")?.split_whitespace();
@@ -779,7 +946,7 @@ mod tests {
             (E::TableFull("threads"), -12),
             (E::GrowthPending { channel: 1 }, -14),
             (E::DeliveryModeMismatch, -2),
-            (E::Busy("x"), -6),
+            (E::Busy("x"), -14),
             (E::UsedAfterFork, -6),
             (E::RegionReset, -6),
             (E::StaleDelivery, -6),

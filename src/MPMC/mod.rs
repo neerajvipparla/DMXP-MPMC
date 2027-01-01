@@ -5,6 +5,7 @@ mod producer;
 pub use builder::ChannelBuilder;
 pub use consumer::Consumer;
 pub use producer::Producer;
+pub(crate) use producer::SEND_LIMIT;
 
 pub mod Buffer {
     pub mod Buffer;

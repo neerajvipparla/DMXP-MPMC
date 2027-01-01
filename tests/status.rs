@@ -18,6 +18,7 @@ use std::io;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
+const BUSY: i32 = -14;
 const NOT_FOUND: i32 = -13;
 const INCOMPATIBLE_VERSION: i32 = -11;
 const INVALID_ARG: i32 = -2;
@@ -391,7 +392,7 @@ fn another_layout_version_is_refused_and_can_be_reset() {
 fn reset_refuses_while_a_program_uses_the_region() {
     let region = TestRegion::new("reset");
     let child = TestChild::with_region(&region, MB);
-    assert!(reset(&region, false) < 0);
+    assert_eq!(reset(&region, false), BUSY);
     assert_eq!(read(&region).unwrap().processes[0].pid, child.pid());
     assert_eq!(reset(&region, true), 0);
     assert_eq!(json(&region, 100).0, NOT_FOUND);

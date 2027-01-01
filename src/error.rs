@@ -25,9 +25,9 @@ pub enum DmxpError {
     ChannelDamaged { channel: u32 },
     /// The channel is empty and has had no live producer for the grace period.
     Disconnected,
-    /// No region has this name. A producer creates it.
+    /// No region has this name. Opening a channel in it creates it.
     RegionNotFound(String),
-    /// The region exists, but has no such channel. A producer creates it.
+    /// The region exists, but has no such channel. Opening the channel creates it.
     ChannelNotFound { channel: ChannelKey, region: String },
     /// A program tried to send or receive on a channel by its number, but it has a name. Use that.
     ChannelHasName { channel: u32, name: String },
@@ -101,12 +101,13 @@ impl fmt::Display for DmxpError {
             Self::Disconnected => write!(f, "channel is empty and has no live producer"),
             Self::RegionNotFound(region) => write!(
                 f,
-                "region {region:?} doesn't exist yet; start a producer first, or check DMXP_REGION"
+                "region {region:?} doesn't exist; check its name, or DMXP_REGION. \
+                 The first program that opens a channel creates it"
             ),
             Self::ChannelNotFound { channel, region } => write!(
                 f,
-                "region {region:?} has no channel {channel} yet; start its producer first, \
-                 or check its name or number"
+                "region {region:?} has no channel {channel}; check its name or number. \
+                 The first program that opens it creates it"
             ),
             Self::ChannelHasName { channel, name } => {
                 write!(f, "channel {channel} has the name {name:?}; open it by that name")

@@ -404,11 +404,13 @@ fn drain(consumer: &Consumer, path: &str) -> ! {
 }
 
 fn hold_message(channel: u32) -> String {
-    use dmxp::ffi::{dmxp_consumer_new, dmxp_consumer_receive_ext};
+    use dmxp::ffi::{dmxp_consumer_open, dmxp_consumer_receive_ext};
+    let channel = std::ffi::CString::new(channel.to_string()).unwrap();
     let (mut buffer, mut length) = ([0u8; 1], 1);
-    // SAFETY: the handle is checked and never freed; the buffer has the length we pass.
+    // SAFETY: the channel is a valid string, the handle is checked and never freed, and the
+    // buffer has the length we pass.
     let code = unsafe {
-        let handle = dmxp_consumer_new(channel);
+        let handle = dmxp_consumer_open(channel.as_ptr(), std::ptr::null());
         assert!(!handle.is_null());
         dmxp_consumer_receive_ext(handle, 0, buffer.as_mut_ptr(), &mut length, std::ptr::null_mut())
     };
