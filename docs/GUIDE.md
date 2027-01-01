@@ -49,7 +49,7 @@ use dmxp::Producer;
 
 fn main() -> std::io::Result<()> {
     let orders = Producer::open("orders")?;
-    println!("{} is channel {}", "orders", orders.channel_id());
+    println!("orders is channel {}", orders.channel_id());
     Ok(())
 }
 ```
