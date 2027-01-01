@@ -1,9 +1,9 @@
 // Package dmxp sends messages between processes on one machine through shared memory.
 //
-//	jobs, err := dmxp.NewProducer("7")
+//	jobs, err := dmxp.NewProducer("jobs")
 //	err = jobs.Send([]byte("hello"))
 //
-//	jobs, err := dmxp.NewConsumer("7")
+//	jobs, err := dmxp.NewConsumer("jobs")
 //	message, err := jobs.Receive()
 //
 // Programs in other languages can use the same channel. They can start in any order. Each
@@ -54,6 +54,9 @@ type options struct {
 // DMXP_REGION, or else the default region.
 func WithRegion(name string) Option {
 	return func(o *options) error {
+		if name == "" {
+			return &Error{capi.InvalidArg, "the region name is empty"}
+		}
 		o.Region = name
 		return nil
 	}
