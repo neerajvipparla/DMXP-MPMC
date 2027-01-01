@@ -1,6 +1,6 @@
 # Releasing
 
-Two crates and a Python package. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp-mpmc`, which depends on it.
+Two crates, a Python package and C archives. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp-mpmc`, which depends on it.
 A published version can be yanked but never replaced or removed, so do the checks first.
 
 Run these from the folder that holds both repositories side by side.
@@ -75,14 +75,36 @@ https://pypi.org/project/dmxp/ says "not found", or is yours. Take the run ID fr
 
 ```sh
 gh run download RUN_ID -R neerajvipparla/DMXP-MPMC -D wheels
-ls wheels/*/*.whl   # Linux x86_64, Linux arm64, macOS arm64
+ls wheels/*/*.whl   # six: glibc and musl (Alpine) Linux on x86_64 and arm64, macOS arm64 and Intel
 python3 -m venv release-venv
 release-venv/bin/pip install twine
 release-venv/bin/twine check wheels/*/*.whl
 release-venv/bin/twine upload wheels/*/*.whl
 ```
 
-## 7. Check the result
+## 7. Attach the C archives to a GitHub release
+
+The C package workflow builds them for Linux x86_64 and arm64 (glibc 2.28 or later) and macOS arm64 and
+Intel (11.0 or later), and compiles and runs the C example against each. It publishes nothing itself.
+Take the run ID of that workflow for the tagged commit.
+
+```sh
+gh run download RUN_ID -R neerajvipparla/DMXP-MPMC -p 'c-package-*' -D c-packages
+ls c-packages/*/*.tar.gz   # four
+(cd c-packages && shasum -a 256 */*.tar.gz | sed 's|  .*/|  |' >SHA256SUMS)
+gh release create v0.1.0 -R neerajvipparla/DMXP-MPMC --verify-tag --title v0.1.0 --notes 'See CHANGELOG.md.' \
+    c-packages/*/*.tar.gz c-packages/SHA256SUMS
+```
+
+To build and test one for the machine you are on (don't release it):
+
+```sh
+cd DMXP-MPMC
+scripts/package-c.sh dist
+scripts/test-c-package.sh dist/*.tar.gz   # uses shared memory, in the region c-package-test
+```
+
+## 8. Check the result
 
 In an empty folder outside both repositories:
 
