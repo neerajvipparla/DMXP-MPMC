@@ -225,9 +225,9 @@ class SendAndPeek(Case):
         self.addCleanup(os.close, ours)
         command = [sys.executable, "-m", "dmxp", "peek", "jobs", "--region", self.region]
         done = subprocess.run(command, stdout=theirs, env=environment(), timeout=LIMIT)
-        os.close(theirs)
         self.assertEqual(done.returncode, 0)
         shown = os.read(ours, 1000)
+        os.close(theirs)
         self.assertNotIn(b"\x1b", shown)
         self.assertIn(rb"a\x1b[31m", shown)
 
