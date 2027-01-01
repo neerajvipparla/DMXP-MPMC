@@ -8,7 +8,7 @@ Works in a region of its own, unless DMXP_REGION is set. **It deletes that regio
 import os, subprocess as sp, sys, time, random
 os.environ.setdefault("DMXP_REGION", "featuretest")
 import _path  # noqa: F401
-from dmxp import Producer, Consumer, DMXPError
+from dmxp import ChannelFull, Consumer, DMXPError, Producer
 ROOT=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ME=[sys.executable, "-B", os.path.abspath(__file__)]
 CTL=os.environ.get("CTL") or os.path.join(ROOT, "target/release/examples/reset_region")
@@ -26,12 +26,11 @@ def child(cmd,*a):
     elif cmd=="flood":
         p=Producer(int(a[0])); print("ready",flush=True); m=b"f"*int(a[1])
         while True:
-            try: p.send(m)
-            except DMXPError as e:
-                if e.code!=-4: raise
+            try: p.try_send(m)
+            except ChannelFull: pass
 def drain(c,quiet=0.3):
     out=[]
-    while (m:=c.receive(quiet)) is not None: out.append(m[0])
+    while (m:=c.receive(quiet)) is not None: out.append(m.data)
     return out
 def report(name,ok,detail):
     if not ok: FAILED.append(name)
@@ -65,15 +64,16 @@ def main():
             while time.time()<end: c.receive(0)
             f.kill(); f.wait(); drain(c,0.05)
             with Producer(ch) as p: p.send("marker")
-            m=c.receive(0.5); stuck+=(m is None or m[0]!=b"marker"); c.close()
+            m=c.receive(0.5); stuck+=(m is None or m.data!=b"marker"); c.close()
         report(f"channel still works after kill -9 while sending {size} B",stuck==0,f"{stuck}/{n} channels stuck")
 
     ctl("force"); p=Producer(1); p.send("a"); r,w=os.pipe()
     if (pid:=os.fork())==0:
-        try: p.send("from child"); os.write(w,b"send succeeded")
+        try: p.send("from child"); p.close(); os.write(w,b"send succeeded")
         except BaseException as e: os.write(w,str(e).encode())
         os._exit(0)
-    os.waitpid(pid,0); m=os.read(r,300).decode(); report("forked child is told its handle is unusable",m!="send succeeded",m)
+    os.waitpid(pid,0); m=os.read(r,300).decode(); p.send("b"); got=drain(Consumer(1))
+    report("forked child and parent both send with one handle",m=="send succeeded" and got==[b"a",b"from child",b"b"],f"{m}; received {got}")
     rc,txt=ctl("force"); c=None
     try: p.send("lost?"); s="send succeeded"
     except DMXPError as e: s=str(e)

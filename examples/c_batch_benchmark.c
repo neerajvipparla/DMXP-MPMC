@@ -9,8 +9,7 @@
 // --- Benchmark ---
 
 int main() {
-    uint32_t channel_id = 202; // Use a new channel
-    uint32_t capacity = 1024 * 64; 
+    dmxp_options options = {.size = sizeof options, .capacity = 1024 * 64};
     int TOTAL_MESSAGES = 1000000;
     int BATCH_SIZE = 32;
     int ITERATIONS = TOTAL_MESSAGES / BATCH_SIZE;
@@ -18,11 +17,11 @@ int main() {
     printf("Starting C Batch Benchmark (Batch Size: %d)...\n", BATCH_SIZE);
     
     // 1. Setup Producer
-    ProducerHandle* producer = dmxp_producer_new(channel_id, capacity);
+    ProducerHandle* producer = dmxp_producer_open("c-benchmark", &options);
     if (!producer) { fprintf(stderr, "Failed to create producer\n"); return 1; }
 
     // 2. Setup Consumer
-    ConsumerHandle* consumer = dmxp_consumer_new(channel_id);
+    ConsumerHandle* consumer = dmxp_consumer_open("c-benchmark", NULL);
     if (!consumer) { fprintf(stderr, "Failed to create consumer\n"); return 1; }
 
     // Prepare Batch

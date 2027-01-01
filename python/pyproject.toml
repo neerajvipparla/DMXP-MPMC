@@ -17,6 +17,9 @@ classifiers = [
     "Typing :: Typed",
 ]
 
+[project.scripts]
+dmxp = "dmxp.cli:main"
+
 [project.urls]
 Repository = "https://github.com/neerajvipparla/DMXP-MPMC"
 

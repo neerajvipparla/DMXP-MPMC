@@ -1,5 +1,9 @@
 # Troubleshooting
 
+Start with `dmxp doctor`, which comes with the [Python package](../python/README.md). It checks the
+machine and the region, and says what to do. `dmxp status` shows the channels, what waits in them,
+and which processes send and receive. Both use `DMXP_REGION`, or take `--region NAME`.
+
 What each error message means is in [Errors](OPERATIONS.md#errors). This page starts from what
 you see. Two commands help first: `dmxp status` shows the channels and who uses them, and
 `dmxp doctor` looks for common problems. They come with the Python package.
@@ -61,5 +65,4 @@ you see. Two commands help first: `dmxp status` shows the channels and who uses 
 | The reset did nothing to your queue | It reset another region. | Run it with the same `DMXP_REGION`. |
 | Shared memory stays used after all programs exit | The region and its messages stay until a reset or reboot. | Reset the region. Don't delete the files by hand while a program runs. |
 
-To see the channels of a region and what waits in them, use the
-[terminal monitor](TUI_DEMO_GUIDE.md).
+To watch the channels of a region, use the [terminal monitor](TUI_DEMO_GUIDE.md).

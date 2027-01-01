@@ -6,6 +6,7 @@ package main
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../include
 #cgo LDFLAGS: -L${SRCDIR}/../../target/debug -ldmxp -Wl,-rpath,${SRCDIR}/../../target/debug
+#include <stdlib.h>
 #include "dmxp.h"
 */
 import "C"
@@ -27,12 +28,13 @@ func main() {
 	// dmxp_last_error is per OS thread.
 	runtime.LockOSThread()
 
-	channelID := C.uint32_t(100)
-	fmt.Printf("Go consumer connecting to channel %d...\n", channelID)
+	channel := C.CString("100")
+	defer C.free(unsafe.Pointer(channel))
+	fmt.Println("Go consumer connecting to channel 100...")
 
-	handle := C.dmxp_consumer_new(channelID)
+	handle := C.dmxp_consumer_open(channel, nil)
 	if handle == nil {
-		fmt.Println(lastError(), "(run py_producer.py first)")
+		fmt.Println(lastError())
 		os.Exit(1)
 	}
 	defer C.dmxp_consumer_free(handle)

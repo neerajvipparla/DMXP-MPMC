@@ -14,7 +14,7 @@ import (
 )
 
 func main() {
-	jobs, err := dmxp.NewProducer("7")
+	jobs, err := dmxp.NewProducer("jobs")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -23,7 +23,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	inbox, err := dmxp.NewConsumer("7") // usually in another program
+	inbox, err := dmxp.NewConsumer("jobs") // usually in another program
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -72,9 +72,10 @@ library again, build your program with `go build -a`: Go doesn't notice the chan
 |---|---|
 | `WithCapacity(4096)` | Room for at least this many messages, a power of two. New channels have 1,024. |
 | `WithDisconnectAfter(5*time.Second)` | `Receive` fails with `ErrDisconnected` when the channel is empty and has had no live producer for this long. Not if the context has a deadline. |
-| `WithRegion("myapp")` | Not supported yet: set the environment variable `DMXP_REGION` |
+| `WithRegion("myapp")` | A group of programs with channels of their own. The default is the environment variable `DMXP_REGION`. |
 
-- Channels are `"0"` to `"255"`. Names such as `"jobs"` are not supported yet.
+- A channel is a name of 1 to 64 bytes, or a number from `"0"` to `"255"`. A channel that has a
+  name can't be opened by its number.
 - Sender and receiver can start in any order.
 - Compare errors with `errors.Is(err, dmxp.ErrChannelFull)`. `ErrCorrupt` means that one message
   was lost; keep receiving.
@@ -92,7 +93,7 @@ go vet ./... && go test -race ./...
 go test -run '^$' -bench .
 ```
 
-The tests use the region `dmxp-go-tests`, unless `DMXP_REGION` is set.
+The tests use the region `dmxp-go-tests-4`, unless `DMXP_REGION` is set.
 
 ## How releases will work
 

@@ -4,8 +4,10 @@ mod common;
 use common::{isolated_default_region, TestRegion};
 use dmxp::ffi::*;
 use serial_test::serial;
+use std::ffi::{c_char, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 const OK: i32 = 0;
 const INVALID_ARG: i32 = -2;
@@ -15,15 +17,40 @@ const NOT_FOUND: i32 = -13;
 const FULL: i32 = -4;
 const OUT_OF_MEMORY: i32 = -12;
 const BUSY: i32 = -14;
+const DISCONNECTED: i32 = -10;
+
+/// All settings at their defaults.
+fn options() -> DmxpOptions {
+    DmxpOptions {
+        size: size_of::<DmxpOptions>(),
+        region: ptr::null(),
+        capacity: 0,
+        disconnect_after_ms: 0,
+    }
+}
+
+fn cstr(text: &str) -> CString {
+    CString::new(text).unwrap()
+}
+
+fn open_producer(channel: &str, options: &DmxpOptions) -> *mut ProducerHandle {
+    // SAFETY: both point to valid values.
+    unsafe { dmxp_producer_open(cstr(channel).as_ptr(), options) }
+}
+
+fn open_consumer(channel: &str, options: &DmxpOptions) -> *mut ConsumerHandle {
+    // SAFETY: both point to valid values.
+    unsafe { dmxp_consumer_open(cstr(channel).as_ptr(), options) }
+}
 
 /// A producer and consumer on a channel no other test uses.
 fn channel() -> (TestRegion, u32, *mut ProducerHandle, *mut ConsumerHandle) {
     static NEXT: AtomicU32 = AtomicU32::new(1);
     let region = isolated_default_region();
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let producer = dmxp_producer_new(id, 64);
+    let producer = open_producer(&id.to_string(), &DmxpOptions { capacity: 64, ..options() });
     assert!(!producer.is_null(), "producer");
-    let consumer = dmxp_consumer_new(id);
+    let consumer = open_consumer(&id.to_string(), &options());
     assert!(!consumer.is_null(), "consumer");
     (region, id, producer, consumer)
 }
@@ -38,8 +65,13 @@ fn close(producer: *mut ProducerHandle, consumer: *mut ConsumerHandle) {
 // The helpers below take handles from `channel`, which stay live until `close`,
 // and pass pointers to local buffers of the stated size.
 
+/// Never waits.
 fn send(producer: *mut ProducerHandle, data: &[u8]) -> i32 {
-    unsafe { dmxp_producer_send(producer, data.as_ptr(), data.len()) }
+    send_timeout(producer, data, 0)
+}
+
+fn send_timeout(producer: *mut ProducerHandle, data: &[u8], timeout_ms: i32) -> i32 {
+    unsafe { dmxp_producer_send_timeout(producer, data.as_ptr(), data.len(), timeout_ms) }
 }
 
 fn meta() -> FFIMessageMeta {
@@ -60,28 +92,16 @@ fn receive(consumer: *mut ConsumerHandle, cap: usize) -> (i32, usize, Vec<u8>, F
 
 #[test]
 #[serial]
-fn listing_channels_opens_none_and_reports_failure() {
-    use dmxp::Core::region::Region;
-
+fn a_channel_table_that_cannot_be_read_safely_is_an_error() {
     let (test_region, id, producer, consumer) = channel();
-    close(producer, consumer);
-    let region = Region::attach(&test_region.0).unwrap();
-    let list = || {
-        let (mut ids, mut count) = ([u32::MAX; 256], usize::MAX);
-        // SAFETY: `ids` has room for 256 values.
-        let code = unsafe { dmxp_list_channels(ids.as_mut_ptr(), ids.len(), &mut count) };
-        (code, count, ids[0])
-    };
-    assert_eq!(list(), (OK, 1, id));
-
-    // Without its lock file, the channel table can't be read safely.
+    // Without its lock file, nobody can know who else is changing the table.
     let admin = test_region.names().lock_dir().unwrap().join("admin.lock");
     let hidden = admin.with_extension("hidden");
     std::fs::rename(&admin, &hidden).unwrap();
-    let (code, count, _) = list();
+    let results = (grow(id, 128), remove(&id.to_string()));
     std::fs::rename(&hidden, &admin).unwrap();
-    assert_eq!((code, count), (INTERNAL, usize::MAX));
-    drop(region);
+    assert_eq!(results, ((INTERNAL, u32::MAX), INTERNAL));
+    close(producer, consumer);
 }
 
 // ---------------------------------------------------------------------------
@@ -246,17 +266,13 @@ fn last_error(cap: usize) -> (usize, String) {
 
 #[test]
 #[serial]
-fn failed_constructors_set_the_last_error() {
+fn failed_opens_set_the_last_error() {
     let (_region, _, p, c) = channel();
 
-    assert!(dmxp_consumer_new(250).is_null());
+    assert!(open_producer("251", &DmxpOptions { capacity: 3, ..options() }).is_null());
     let (need, text) = last_error(256);
-    assert!(text.contains("no channel 250"), "{text}");
+    assert!(text.contains("power of two"), "{text}");
     assert_eq!(need, text.len());
-    assert_eq!(dmxp_last_error_code(), NOT_FOUND);
-
-    assert!(dmxp_producer_new(251, 3).is_null());
-    assert!(last_error(256).1.contains("power of two"));
     assert_eq!(dmxp_last_error_code(), INVALID_ARG);
 
     // Per thread, and unchanged by success.
@@ -270,26 +286,19 @@ fn failed_constructors_set_the_last_error() {
 #[serial]
 fn a_missing_region_is_named_and_has_its_own_code() {
     let region = isolated_default_region(); // only a name so far
-    let check = || {
+    for code in [grow(1, 64).0, remove("1")] {
+        assert_eq!(code, NOT_FOUND);
         let text = last_error(256).1;
-        assert!(text.contains(&region.0) && text.contains("producer"), "{text}");
+        assert!(text.contains(&region.0) && text.contains("DMXP_REGION"), "{text}");
         assert_eq!(dmxp_last_error_code(), NOT_FOUND);
-    };
-    assert!(dmxp_consumer_new(1).is_null());
-    check();
-    assert_eq!(dmxp_channel_count(), NOT_FOUND);
-    check();
-    let mut count = 0;
-    // SAFETY: a null buffer is allowed.
-    assert_eq!(unsafe { dmxp_list_channels(ptr::null_mut(), 0, &mut count) }, NOT_FOUND);
-    check();
+    }
 }
 
 #[test]
 #[serial]
 fn last_error_is_truncated_safely_and_is_per_thread() {
     let (_region, _, p, c) = channel();
-    assert!(dmxp_consumer_new(250).is_null());
+    assert!(open_consumer("256", &options()).is_null());
     let (need, full) = last_error(256);
 
     assert_eq!(last_error(6), (need, full[..5].to_owned()));
@@ -445,10 +454,8 @@ fn bad_arguments_are_errors() {
             INVALID_ARG
         );
 
-        assert_eq!(
-            dmxp_list_channels(ptr::null_mut(), 0, ptr::null_mut()),
-            NULL_POINTER
-        );
+        assert_eq!(dmxp_producer_channel_id(ptr::null_mut()), NULL_POINTER);
+        assert_eq!(dmxp_consumer_channel_id(ptr::null_mut()), NULL_POINTER);
         let mut len = 0;
         assert_eq!(
             dmxp_consumer_receive_ext(
@@ -489,16 +496,23 @@ fn a_message_too_large_for_the_store_is_refused() {
 fn grow(channel: u32, capacity: u32) -> (i32, u32) {
     let mut now = u32::MAX;
     // SAFETY: `now` is writable.
-    let code = unsafe { dmxp_channel_grow(channel, capacity, &mut now) };
+    let code = unsafe {
+        dmxp_channel_grow(ptr::null(), cstr(&channel.to_string()).as_ptr(), capacity, &mut now)
+    };
     (code, now)
+}
+
+fn remove(channel: &str) -> i32 {
+    // SAFETY: a null region is allowed.
+    unsafe { dmxp_channel_remove(ptr::null(), cstr(channel).as_ptr()) }
 }
 
 /// A producer and consumer on a channel of 4 slots.
 fn small_channel(id: u32) -> (TestRegion, *mut ProducerHandle, *mut ConsumerHandle) {
     let region = isolated_default_region();
-    let producer = dmxp_producer_new(id, 4);
+    let producer = open_producer(&id.to_string(), &DmxpOptions { capacity: 4, ..options() });
     assert!(!producer.is_null(), "producer");
-    let consumer = dmxp_consumer_new(id);
+    let consumer = open_consumer(&id.to_string(), &options());
     assert!(!consumer.is_null(), "consumer");
     (region, producer, consumer)
 }
@@ -533,10 +547,13 @@ fn growing_to_no_more_than_the_capacity_changes_nothing() {
         assert_eq!(send(p, &[i]), OK);
     }
     assert_eq!(send(p, &[4]), FULL);
-    // SAFETY: a null `capacity_out` is allowed.
-    assert_eq!(unsafe { dmxp_channel_grow(211, 4, ptr::null_mut()) }, OK);
-    // SAFETY: as above.
-    assert_eq!(unsafe { dmxp_channel_grow(211, 8, ptr::null_mut()) }, OK);
+    for capacity in [4, 8] {
+        // SAFETY: a null `capacity_out` is allowed.
+        let code = unsafe {
+            dmxp_channel_grow(ptr::null(), cstr("211").as_ptr(), capacity, ptr::null_mut())
+        };
+        assert_eq!(code, OK);
+    }
     assert_eq!(send(p, &[4]), OK);
     close(p, c);
 }
@@ -546,14 +563,14 @@ fn growing_to_no_more_than_the_capacity_changes_nothing() {
 fn a_growth_that_is_refused_says_why_and_writes_nothing() {
     let region = isolated_default_region();
     assert_eq!(grow(212, 8), (NOT_FOUND, u32::MAX), "no region");
-    assert_eq!(dmxp_channel_count(), NOT_FOUND, "no region may have been created");
+    assert_eq!(remove("212"), NOT_FOUND, "no region may have been created");
 
     let (_region, p, c) = small_channel(212);
     for bad in [0, 1, 3] {
         assert_eq!(grow(212, bad), (INVALID_ARG, u32::MAX), "capacity {bad}");
     }
     assert_eq!(grow(213, 8), (NOT_FOUND, u32::MAX));
-    assert!(dmxp_consumer_new(213).is_null(), "no channel may have been created");
+    assert_eq!(remove("213"), NOT_FOUND, "no channel may have been created");
     assert_eq!(grow(212, 1 << 30), (OUT_OF_MEMORY, u32::MAX));
     assert_eq!(dmxp_last_error_code(), OUT_OF_MEMORY);
     close(p, c);
@@ -581,6 +598,276 @@ fn the_next_growth_waits_for_the_messages_from_before_the_last_one() {
 }
 
 // ---------------------------------------------------------------------------
+// Opening
+// ---------------------------------------------------------------------------
+
+fn channel_id(producer: *mut ProducerHandle) -> i32 {
+    // SAFETY: null or a live handle.
+    unsafe { dmxp_producer_channel_id(producer) }
+}
+
+#[test]
+#[serial]
+fn a_name_is_the_same_channel_for_everyone_and_the_consumer_may_start() {
+    let _region = isolated_default_region();
+    // SAFETY: null options are allowed.
+    let consumer = unsafe { dmxp_consumer_open(cstr("jobs").as_ptr(), ptr::null()) };
+    assert!(!consumer.is_null(), "{}", last_error(256).1);
+    // SAFETY: as above.
+    let producer = unsafe { dmxp_producer_open(cstr("jobs").as_ptr(), ptr::null()) };
+    assert_eq!(channel_id(producer), 255, "the highest free number");
+    // SAFETY: the handle is live.
+    assert_eq!(unsafe { dmxp_consumer_channel_id(consumer) }, 255);
+    assert_eq!(send(producer, b"hello"), OK);
+    let (code, _, data, meta) = receive(consumer, 16);
+    assert_eq!((code, data, meta.channel_id), (OK, b"hello".to_vec(), 255));
+
+    // By its number, the channel can only be looked after.
+    assert!(open_producer("255", &options()).is_null());
+    assert_eq!(dmxp_last_error_code(), INVALID_ARG);
+    let text = last_error(256).1;
+    assert!(text.contains("\"jobs\""), "{text}");
+    assert!(open_consumer("255", &options()).is_null());
+    assert_eq!(dmxp_last_error_code(), INVALID_ARG);
+    assert_eq!(grow(255, 2048), (OK, 2048));
+
+    assert_eq!(remove("jobs"), BUSY, "it is open");
+    assert!(last_error(256).1.contains("in use"));
+    close(producer, consumer);
+    assert_eq!(remove("255"), OK);
+    assert_eq!(remove("jobs"), NOT_FOUND);
+}
+
+#[test]
+#[serial]
+fn the_region_and_the_capacity_can_be_given() {
+    let _default = isolated_default_region();
+    let other = TestRegion::new("ffi_other");
+    let name = cstr(&other.0);
+    let in_other = DmxpOptions { region: name.as_ptr(), capacity: 2, ..options() };
+    let (here, there) = (open_producer("1", &options()), open_producer("1", &in_other));
+    assert!(!here.is_null() && !there.is_null());
+    assert_eq!(send(there, b"1"), OK);
+    assert_eq!(send(there, b"2"), OK);
+    assert_eq!(send(there, b"3"), FULL);
+
+    let consumer = open_consumer("1", &options());
+    assert_eq!(receive(consumer, 8).0, EMPTY, "regions are separate");
+    let larger = DmxpOptions { capacity: 4, ..in_other };
+    let other_consumer = open_consumer("1", &larger);
+    assert!(!other_consumer.is_null());
+    assert_eq!(send(there, b"3"), OK, "opening with a capacity grows the channel");
+    for expected in [b"1", b"2", b"3"] {
+        assert_eq!(receive(other_consumer, 8).2, expected);
+    }
+
+    let mut now = 0;
+    // SAFETY: the strings and `now` are valid.
+    unsafe {
+        assert_eq!(dmxp_channel_grow(name.as_ptr(), cstr("1").as_ptr(), 8, &mut now), OK);
+        assert_eq!(now, 8);
+        assert_eq!(dmxp_channel_remove(name.as_ptr(), cstr("1").as_ptr()), BUSY);
+    }
+    close(there, other_consumer);
+    // SAFETY: as above.
+    assert_eq!(unsafe { dmxp_channel_remove(name.as_ptr(), cstr("1").as_ptr()) }, OK);
+    close(here, consumer);
+}
+
+#[test]
+#[serial]
+fn bad_names_are_refused_with_a_reason_and_create_nothing() {
+    let region = isolated_default_region();
+    let too_long = cstr(&"x".repeat(65));
+    let latin1 = CString::new(b"caf\xe9".to_vec()).unwrap();
+    let (empty, space, newline, number) = (cstr(""), cstr(" a"), cstr("a\nb"), cstr("256"));
+    let bad = [
+        (ptr::null(), "null"),
+        (empty.as_ptr(), "1 to 64 bytes"),
+        (too_long.as_ptr(), "1 to 64 bytes"),
+        (space.as_ptr(), "white space"),
+        (newline.as_ptr(), "control"),
+        (number.as_ptr(), "0 to 255"),
+        (latin1.as_ptr(), "UTF-8"),
+    ];
+    let refused = |code: i32, reason: &str| {
+        assert_eq!((code, dmxp_last_error_code()), (INVALID_ARG, INVALID_ARG), "{reason}");
+        let text = last_error(256).1;
+        assert!(text.contains(reason) && text.contains("channel"), "{text}");
+    };
+    for (name, reason) in bad {
+        // SAFETY: null or a valid string, and null options and results are allowed.
+        unsafe {
+            assert!(dmxp_producer_open(name, ptr::null()).is_null());
+            refused(dmxp_last_error_code(), reason);
+            assert!(dmxp_consumer_open(name, ptr::null()).is_null());
+            refused(dmxp_last_error_code(), reason);
+            refused(dmxp_channel_grow(ptr::null(), name, 4, ptr::null_mut()), reason);
+            refused(dmxp_channel_remove(ptr::null(), name), reason);
+        }
+    }
+    let too_long = cstr(&"r".repeat(41));
+    let bad: [(*const c_char, &str); 3] =
+        [(empty.as_ptr(), "1 to 40 bytes"), (too_long.as_ptr(), "1 to 40 bytes"), (latin1.as_ptr(), "UTF-8")];
+    for (name, reason) in bad {
+        assert!(open_producer("1", &DmxpOptions { region: name, ..options() }).is_null());
+        assert_eq!(dmxp_last_error_code(), INVALID_ARG);
+        assert!(last_error(256).1.contains(reason));
+        // SAFETY: valid strings.
+        assert_eq!(unsafe { dmxp_channel_remove(name, cstr("1").as_ptr()) }, INVALID_ARG);
+        assert!(last_error(256).1.contains("region"));
+    }
+    assert_eq!(remove("1"), NOT_FOUND);
+    assert!(last_error(256).1.contains(&region.0), "no region may have been created");
+}
+
+#[test]
+#[serial]
+fn options_may_be_shorter_but_not_unknown() {
+    use std::mem::offset_of;
+    let _region = isolated_default_region();
+    let bytes = size_of::<DmxpOptions>();
+    for size in [0, 1, size_of::<usize>() - 1, bytes - 1, bytes + 1, bytes + 8, usize::MAX] {
+        assert!(open_producer("1", &DmxpOptions { size, ..options() }).is_null(), "{size}");
+        assert_eq!(dmxp_last_error_code(), INVALID_ARG);
+        let text = last_error(256).1;
+        assert!(text.contains("size") && text.contains(&size.to_string()), "{text}");
+    }
+    // What lies after `size` must not be read: here it would be refused.
+    let garbage = DmxpOptions {
+        region: ptr::dangling(),
+        capacity: 3,
+        disconnect_after_ms: -1,
+        ..options()
+    };
+    let short = DmxpOptions { size: offset_of!(DmxpOptions, region), ..garbage };
+    let producer = open_producer("1", &short);
+    assert!(!producer.is_null(), "{}", last_error(256).1);
+    let short = DmxpOptions {
+        size: offset_of!(DmxpOptions, capacity),
+        region: ptr::null(),
+        ..garbage
+    };
+    let consumer = open_consumer("1", &short);
+    assert!(!consumer.is_null(), "{}", last_error(256).1);
+    close(producer, consumer);
+
+    let negative = DmxpOptions { disconnect_after_ms: -1, ..options() };
+    assert!(open_consumer("1", &negative).is_null());
+    assert_eq!(dmxp_last_error_code(), INVALID_ARG);
+    assert!(last_error(256).1.contains("disconnect_after_ms"));
+}
+
+// ---------------------------------------------------------------------------
+// Waiting
+// ---------------------------------------------------------------------------
+
+fn send_batch(producer: *mut ProducerHandle, count: usize, timeout_ms: Option<i32>) -> i32 {
+    let (data, lengths) = (vec![b"x".as_ptr(); count], vec![1; count]);
+    // SAFETY: both arrays have `count` valid entries.
+    unsafe {
+        match timeout_ms {
+            Some(ms) => {
+                dmxp_producer_send_batch_timeout(producer, data.as_ptr(), lengths.as_ptr(), count, ms)
+            }
+            None => dmxp_producer_send_batch(producer, data.as_ptr(), lengths.as_ptr(), count),
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn sends_wait_for_room_as_long_as_they_are_told() {
+    let (_region, p, c) = small_channel(215);
+    assert_eq!(send_batch(p, 4, None), OK);
+    let start = Instant::now();
+    assert_eq!(send(p, b"y"), FULL);
+    assert_eq!(send_batch(p, 2, Some(0)), FULL);
+    assert!(start.elapsed() < Duration::from_millis(50));
+    let start = Instant::now();
+    assert_eq!(send_timeout(p, b"y", 100), FULL);
+    assert_eq!(send_batch(p, 2, Some(100)), FULL);
+    assert!(start.elapsed() >= Duration::from_millis(200));
+    assert_eq!(dmxp_last_error_code(), FULL);
+
+    // A batch that can never fit doesn't wait.
+    let start = Instant::now();
+    assert_eq!(send_batch(p, 5, Some(-1)), INVALID_ARG);
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    type Send = fn(*mut ProducerHandle) -> i32;
+    let waiting: [(Send, usize); 4] = [
+        // SAFETY: the handle is live and the data valid.
+        (|p| unsafe { dmxp_producer_send(p, b"z".as_ptr(), 1) }, 1),
+        (|p| send_timeout(p, b"z", -1), 1),
+        (|p| send_batch(p, 2, None), 2),
+        (|p| send_batch(p, 2, Some(-1)), 2),
+    ];
+    for (send, count) in waiting {
+        let shared = p as usize;
+        let sender = std::thread::spawn(move || send(shared as *mut ProducerHandle));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!sender.is_finished());
+        for _ in 0..count {
+            assert_eq!(receive(c, 1).0, OK);
+        }
+        assert_eq!(sender.join().unwrap(), OK);
+    }
+
+    let start = Instant::now();
+    // SAFETY: as above.
+    assert_eq!(unsafe { dmxp_producer_send(p, b"y".as_ptr(), 1) }, FULL);
+    let took = start.elapsed();
+    assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(8), "{took:?}");
+    close(p, c);
+}
+
+fn receive_waiting(consumer: *mut ConsumerHandle, timeout_ms: i32) -> i32 {
+    let (mut buf, mut len) = ([0u8; 16], 16);
+    // SAFETY: the handle is live and the buffer has 16 bytes.
+    unsafe {
+        dmxp_consumer_receive_ext(consumer, timeout_ms, buf.as_mut_ptr(), &mut len, ptr::null_mut())
+    }
+}
+
+#[test]
+#[serial]
+fn a_receive_gives_up_without_producers_only_if_asked_to() {
+    let (_region, id, p, patient) = channel();
+    let patience = DmxpOptions { disconnect_after_ms: 300, ..options() };
+    let consumer = open_consumer(&id.to_string(), &patience);
+    assert!(!consumer.is_null());
+    assert_eq!(send(p, b"last"), OK);
+    // SAFETY: not used again.
+    unsafe { dmxp_producer_free(p) };
+    assert_eq!(receive_waiting(consumer, -1), OK);
+
+    let start = Instant::now();
+    assert_eq!(receive_waiting(consumer, -1), DISCONNECTED);
+    let took = start.elapsed();
+    assert!(took >= Duration::from_millis(300) && took < Duration::from_secs(3), "{took:?}");
+    assert_eq!(receive_waiting(consumer, 500), -7, "a limit is a limit");
+
+    // Without the option it waits on, and so does peek with it.
+    let (shared, peeker) = (patient as usize, consumer as usize);
+    let receiver = std::thread::spawn(move || receive_waiting(shared as *mut ConsumerHandle, -1));
+    let peeker = std::thread::spawn(move || peek_within(peeker as *mut ConsumerHandle, -1));
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(!receiver.is_finished() && !peeker.is_finished());
+    let p = open_producer(&id.to_string(), &options());
+    while !(receiver.is_finished() && peeker.is_finished()) {
+        assert_eq!(send(p, b"back"), OK);
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+    assert_eq!(receiver.join().unwrap(), OK);
+    assert_eq!(peeker.join().unwrap().0, OK);
+    // SAFETY: not used again.
+    unsafe { dmxp_consumer_free(patient) };
+    close(p, consumer);
+}
+
+// ---------------------------------------------------------------------------
 // include/dmxp.h
 // ---------------------------------------------------------------------------
 
@@ -592,7 +879,7 @@ fn header_declares_every_exported_function() {
         .skip(1)
         .map(|rest| rest.split('(').next().unwrap())
         .collect();
-    assert!(exported.len() >= 13, "{exported:?}");
+    assert!(exported.len() >= 18, "{exported:?}");
     for name in exported {
         assert!(
             header.contains(&format!("{name}(")),
@@ -705,7 +992,7 @@ fn disconnected_once_the_producers_are_gone_and_the_channel_is_empty() {
         assert_eq!(dmxp_consumer_disconnected(consumer), 0, "a message is held");
         assert_eq!(receive(consumer, 4).0, OK);
         assert_eq!(dmxp_consumer_disconnected(consumer), 1);
-        let producer = dmxp_producer_new(id, 16);
+        let producer = open_producer(&id.to_string(), &options());
         assert_eq!(dmxp_consumer_disconnected(consumer), 0, "a producer is back");
         close(producer, consumer);
     }
