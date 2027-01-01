@@ -376,26 +376,6 @@ impl RegionCore {
         Ok(geometry.ok_or_else(|| self.channel_not_found(channel))?.view)
     }
 
-    /// Every channel, in order of ID, without opening any. Leaves out channels whose
-    /// metadata is corrupt.
-    pub fn list_channels(&self) -> io::Result<Vec<ChannelStatus>> {
-        let guard = self.lock_admin()?;
-        let channels = (0..MAX_CHANNELS).filter_map(|channel| {
-            let Geometry { entry, view, .. } = self.map.geometry(&guard, channel).ok()??;
-            // SAFETY: geometry checked the entry, and the table stays mapped.
-            let entry = unsafe { &*entry };
-            // Head first: it never passes the tail, so head <= tail in what we return.
-            let head = entry.head.load(Ordering::Acquire);
-            let tail = tail_position(entry.tail.load(Ordering::Acquire));
-            // `geometry` checked that the current ring starts at or before `tail`.
-            let in_old_ring = view.start.saturating_sub(head);
-            let capacity = view.current.capacity;
-            let name = self.map.channel_name(&guard, channel);
-            Some(ChannelStatus { id: channel as u32, name, capacity, head, tail, in_old_ring })
-        });
-        Ok(channels.collect())
-    }
-
     /// See [`Region::remove_channel`].
     pub fn remove_channel_locked(&self, guard: &mut AdminGuard, channel: u32) -> io::Result<()> {
         self.check_guard(guard)?;
@@ -455,6 +435,26 @@ impl RegionCore {
 }
 
 impl Region {
+    /// Every channel, in order of number, without opening any. Leaves out channels whose
+    /// metadata is corrupt.
+    pub fn list_channels(&self) -> io::Result<Vec<ChannelStatus>> {
+        let guard = self.lock_admin()?;
+        let channels = (0..MAX_CHANNELS).filter_map(|channel| {
+            let Geometry { entry, view, .. } = self.map.geometry(&guard, channel).ok()??;
+            // SAFETY: geometry checked the entry, and the table stays mapped.
+            let entry = unsafe { &*entry };
+            // Head first: it never passes the tail, so head <= tail in what we return.
+            let head = entry.head.load(Ordering::Acquire);
+            let tail = tail_position(entry.tail.load(Ordering::Acquire));
+            // `geometry` checked that the current ring starts at or before `tail`.
+            let in_old_ring = view.start.saturating_sub(head);
+            let capacity = view.current.capacity;
+            let name = self.map.channel_name(&guard, channel);
+            Some(ChannelStatus { id: channel as u32, name, capacity, head, tail, in_old_ring })
+        });
+        Ok(channels.collect())
+    }
+
     /// Make sure that a channel has at least `capacity` slots (a power of two), while programs use
     /// it. Returns the capacity that it has now. No message is lost, moved or reordered.
     ///
@@ -498,6 +498,7 @@ impl Region {
     }
 
     /// Open a ring, keeping its channel registered as a consumer until the last clone drops.
+    #[doc(hidden)]
     pub fn view_channel(self: &Arc<Self>, channel: u32) -> io::Result<Option<RingBuffer>> {
         let mut guard = self.lock_admin()?;
         self.ring(&mut guard, channel, Role::Consumer)
@@ -524,6 +525,7 @@ impl Region {
     }
 
     /// Mark an existing channel as open by this process.
+    #[doc(hidden)]
     pub fn open_channel(
         self: &Arc<Self>,
         guard: &mut AdminGuard,

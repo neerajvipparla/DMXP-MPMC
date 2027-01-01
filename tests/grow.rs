@@ -623,7 +623,7 @@ fn handles_of_another_process_follow_without_being_reopened() {
     for byte in 5..=12 {
         assert_eq!(child.ok(&format!("send {byte} 10")), "ok", "message {byte}");
     }
-    assert!(child.ask("send 13 10").starts_with("error WouldBlock"));
+    assert_eq!(child.ask("send 13 10"), "error ChannelFull");
     for byte in 1..=12 {
         assert_eq!(child.ask("receive"), format!("{byte} 10"));
     }

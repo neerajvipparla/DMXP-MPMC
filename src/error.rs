@@ -101,11 +101,11 @@ impl fmt::Display for DmxpError {
             Self::Disconnected => write!(f, "channel is empty and has no live producer"),
             Self::RegionNotFound(region) => write!(
                 f,
-                "region {region:?} doesn't exist yet; open a channel in it first, or check DMXP_REGION"
+                "region {region:?} doesn't exist yet; start a producer first, or check DMXP_REGION"
             ),
             Self::ChannelNotFound { channel, region } => write!(
                 f,
-                "region {region:?} has no channel {channel} yet; open it first, \
+                "region {region:?} has no channel {channel} yet; start its producer first, \
                  or check its name or number"
             ),
             Self::ChannelHasName { channel, name } => {

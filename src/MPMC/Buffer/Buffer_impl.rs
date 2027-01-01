@@ -370,9 +370,10 @@ impl RingBuffer {
         }
         // Everything before `tail` is claimed, so the slot's previous message is either being
         // written or published. Anything later than that is free or already in use again.
-        let previous = position.wrapping_sub(capacity);
-        view.sequence_distance(position, 0) < 0
-            && !(0..=1).contains(&view.sequence_distance(position, previous.wrapping_sub(position)))
+        // One load: a second one can be from after the slot became free.
+        let distance = view.sequence_distance(position, 0);
+        let previous = -(capacity as i64);
+        distance < 0 && distance != previous && distance != previous + 1
     }
 
     /// Nothing was ready at `head`. If that is because a dead producer never published the
