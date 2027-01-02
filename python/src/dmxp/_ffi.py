@@ -90,6 +90,10 @@ def error(code: int, text: Optional[str] = None) -> DMXPError:
     return _ERRORS.get(code, DMXPError)(last_error() if text is None else text, code)
 
 
+def disconnected() -> DMXPError:
+    return error(ERROR_DISCONNECTED, "the channel is empty and has no live producer")
+
+
 class Meta(c.Structure):
     """What is known about a message: `message_id` (counted by each producer), `timestamp_ns`
     (when it was sent, since the Unix epoch), `channel_id` (the channel's number),

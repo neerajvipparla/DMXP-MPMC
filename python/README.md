@@ -60,6 +60,8 @@ Start them in any order. Messages stay in the channel after the producer exits.
 | `consumer.try_receive()` | The same, without waiting. |
 | `consumer.peek(timeout=0)` | Like `receive`, but leaves the message in the channel. |
 | `for message in consumer` | Receives until the consumer is closed. |
+| `await consumer.receive_async(timeout=None)`, `async for message in consumer` | For [asyncio](#asyncio), like the normal calls. |
+| `await producer.send_async(data, timeout=5.0)`, `send_json_async`, `send_batch_async` | The same. |
 | `close()`, `closed`, `with` | Closes the handle. Calls that are waiting end within about 0.1 seconds. |
 | `grow_channel(channel, capacity, *, region=None)` | Makes room for at least `capacity` messages while the channel is in use, and returns the capacity it has now. |
 | `remove_channel(channel, *, region=None)` | Removes a channel, its name and its messages. Raises `Busy` if it is open. |
@@ -82,6 +84,43 @@ Start them in any order. Messages stay in the channel after the producer exits.
   themselves.
 - **Ctrl-C** ends a waiting send or receive within about 0.1 seconds. A message that arrives at the
   same time stays in the channel.
+
+## asyncio
+
+```python
+import asyncio
+
+from dmxp import Consumer, Producer
+
+
+async def work(jobs):
+    async for message in jobs:                # other tasks run while this one waits
+        print(message.text())
+
+
+async def main():
+    with Producer("jobs") as producer, Consumer("jobs") as consumer:
+        worker = asyncio.create_task(work(consumer))
+        await producer.send_async("hello")
+        await asyncio.sleep(0.1)
+        worker.cancel()
+
+
+asyncio.run(main())
+```
+
+The calls mean the same as the normal ones, with the same errors, and never block the event loop.
+You can mix both on one producer or consumer, and share it between tasks, event loops and threads.
+
+- **Cancelling loses nothing.** A `receive_async` that is cancelled, also by `asyncio.wait_for` or a
+  `TaskGroup`, has taken no message. A `send_async` that is cancelled has sent nothing.
+- **A message that was returned is yours.** If you start `receive_async()` as a task of its own, and
+  nobody reads the result of that task, the message is lost. So receive and handle a message in the
+  same task, as above.
+- **Waiting is cheap.** For all tasks that wait on one consumer, one thread of the package waits. It
+  doesn't keep the program from ending. To wait for messages takes about 0.2% of a processor core for
+  each consumer, and to wait for room in a full channel about 5% for each producer.
+- After `close()`, that thread can keep the channel open for up to 0.1 seconds.
 
 ## The `dmxp` command
 

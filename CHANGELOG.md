@@ -35,6 +35,9 @@ versions can't use the same region.
   `try_send`, `send_json`, `try_receive`, `for message in consumer`, `remove_channel`, and an exception
   class for each common error. Handles work in a forked child. Ctrl-C no longer loses a message that
   arrives at the same time. `channel_count` and `list_channels` are gone.
+- Python: asyncio. `await consumer.receive_async()`, `async for message in consumer`,
+  `await producer.send_async()`, `send_json_async` and `send_batch_async`. They never block the event
+  loop. A cancelled receive has taken no message, and a cancelled send has sent nothing.
 - New command `dmxp`, in the Python package: `status`, `doctor`, `send`, `peek` and `reset`.
 - The C archives and the wheels contain the licences of the software that is compiled into the
   library, in `THIRD-PARTY-LICENSES`.

@@ -149,6 +149,9 @@ Module `dmxp`. A channel is a `str` or an `int`.
 | `consumer.try_receive()` | A `Message` or `None`, without waiting |
 | `consumer.peek(timeout=0)` | The same. The message stays in the channel. |
 | `for message in consumer` | Receives until the consumer is closed. With `disconnect_after` it also ends when the senders are gone. |
+| `await consumer.receive_async(timeout=None)` | `receive` for asyncio. If it is cancelled, it has taken no message. |
+| `async for message in consumer` | The loop for asyncio |
+| `await producer.send_async(data, timeout=5.0)`, `send_json_async`, `send_batch_async` | The sends for asyncio. If one is cancelled, it has sent nothing. |
 | `close()`, `closed`, `with` | Close a producer or consumer. Safe to call twice. |
 | `grow_channel(channel, capacity, *, region=None)` | The capacity the channel has now, at least `capacity`. See [Grow a channel](GUIDE.md#grow-a-channel). |
 | `remove_channel(channel, *, region=None)` | Removes a channel, its name and its messages. Raises `Busy` if it is open. |
