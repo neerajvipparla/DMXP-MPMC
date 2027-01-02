@@ -39,17 +39,15 @@ case $target in
         # of its linker would keep it.
         "$tools/rust-objcopy" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
             "$work/large.a"
+        # -S leaves out debug information. Don't use the strip of Xcode: version 26.6 also removes
+        # rust_eh_personality, although the unwinding tables refer to it.
         # shellcheck disable=SC2046
-        xcrun ld -r -arch "$arch" \
+        xcrun ld -r -S -arch "$arch" \
             -platform_version macos "$MACOSX_DEPLOYMENT_TARGET" "$MACOSX_DEPLOYMENT_TARGET" \
             $(sed 's/^/-u /' "$work/symbols") "$work/large.a" -o "$object"
         cp "$object" "$work/linked.o"
         # Hide the rest.
         xcrun nmedit -s "$work/symbols" "$object"
-        cp "$object" "$work/hidden.o"
-        # Only debug information: with -x, the strip of Xcode 26.6 also removes
-        # rust_eh_personality, although the unwinding tables refer to it.
-        xcrun strip -S "$object"
         # Everything needed is in libSystem, which every program is linked with.
         ldflags= ;;
     *)
@@ -81,7 +79,7 @@ fi
 # What is missing would show up only when a program is linked.
 if nm -u "$object" | grep -iE "rust|dmxp"; then
     echo "the library lacks the functions above" >&2
-    for step in large.a linked.o hidden.o; do
+    for step in large.a linked.o; do
         [ -f "$work/$step" ] || continue
         echo "$step:" >&2
         nm "$work/$step" 2>/dev/null | grep " _*rust_eh_personality$" | sort | uniq -c >&2 || true
