@@ -101,11 +101,13 @@ The package uses cgo and a static library for each platform. Compiled libraries 
 this repository. CI puts them into a separate one: a Go module with a folder for each of macOS
 and Linux, x86_64 and arm64, and Alpine (musl). Each folder holds `libdmxp.a` and a Go file with
 its linker flags. `internal/capi/link.go` is then replaced by one file for each platform that
-imports its folder, and `go get` fetches everything: about 3 MB for all six.
+imports its folder (`scripts/use-go-libraries.sh`), and `go get` fetches everything: about 3.5 MB
+for all six.
 
-To make a library small, CI links it into one object file that exports only the functions of
-`dmxp.h`, and removes debug information and LLVM bitcode. This also avoids clashes with other
-Rust libraries in the same program. The Alpine library includes Rust's `libunwind.a`.
+To make a library small, CI (`scripts/package-go.sh`) links it into one object file that exports
+only the functions of `dmxp.h`, and removes debug information and LLVM bitcode. This also avoids
+clashes with other Rust libraries in the same program. The Alpine library includes Rust's
+`libunwind.a`.
 
 - A Go module in a folder is released with a tag such as `go/v0.1.0`.
 - Alpine users build with `-tags musl`, because Go can't tell the two kinds of Linux apart.
