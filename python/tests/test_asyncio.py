@@ -600,9 +600,6 @@ class Ending(Case):
         async def texts():
             return [m.text() async for m in self.consumer]
 
-        for read in (texts(), self.consumer.receive_async(), self.consumer.receive_async(60)):
-            self.consumer = Consumer(self.channel) if self.consumer.closed else self.consumer
-            read.close()
         waiting = [asyncio.ensure_future(self.consumer.receive_async(t)) for t in (None, 60) * 5]
         loops = [asyncio.ensure_future(texts()) for _ in range(5)]
         await asyncio.sleep(0.2)

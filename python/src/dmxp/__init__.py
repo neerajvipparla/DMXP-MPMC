@@ -20,8 +20,23 @@ import math
 import os
 import threading
 import time
+import types
 from collections import deque
-from typing import Any, Callable, Deque, Iterable, Iterator, Optional, TypeVar, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    AsyncIterator,
+    Callable,
+    Deque,
+    Dict,
+    Generator,
+    Iterable,
+    Iterator,
+    Optional,
+    Tuple,
+    TypeVar,
+    Union,
+)
 
 from ._ffi import (
     ERROR_BUSY,
@@ -49,9 +64,13 @@ from ._ffi import (
     NotFound,
     Options,
     OutOfMemory,
+    disconnected,
     error,
     library,
 )
+
+if TYPE_CHECKING:
+    from ._async import Line
 
 __version__ = "0.1.0"
 
@@ -71,6 +90,19 @@ Data = Union[str, bytes, bytearray, memoryview]
 # and close() are noticed.
 _SLICE_MS = 100
 _BUFFER_SIZE = 4096
+
+# An asyncio task that never has to wait would keep the others of its event loop from running. So
+# after so many seconds it lets them, before its next message.
+_TURN = 0.001
+
+
+class _Turn(threading.local):
+    """When the turn of a task ends, for each thread, and so for each event loop."""
+
+    end = 0.0
+
+
+_turn = _Turn()
 
 # Changes in a forked child, which must not use (or lock) what it inherited from its parent.
 _fork_generation = 0
@@ -158,6 +190,13 @@ def _next_slice(deadline: float) -> int:
     return math.ceil(min(max(0.0, deadline - time.monotonic()) * 1000, _SLICE_MS))
 
 
+@types.coroutine
+def _next_turn() -> Generator[None, None, None]:
+    """Let the other tasks run, like asyncio.sleep(0)."""
+    yield
+    _turn.end = time.monotonic() + _TURN
+
+
 def _as_bytes(data: Data) -> bytes:
     if type(data) is bytes:
         return data
@@ -165,6 +204,15 @@ def _as_bytes(data: Data) -> bytes:
         return data.encode("utf-8")
     # Unlike bytes(), this refuses an int instead of sending that many zeros.
     return memoryview(data).tobytes()
+
+
+def _batch(messages: Iterable[Data]) -> Tuple[Any, Any, int]:
+    """The pointers, the lengths and the number of them."""
+    if isinstance(messages, str):
+        raise TypeError("a batch is several messages, not a str")
+    items = [_as_bytes(m) for m in messages]
+    count = len(items)
+    return (c.c_char_p * count)(*items), (c.c_size_t * count)(*map(len, items)), count
 
 
 class Message:
@@ -233,6 +281,7 @@ class _Handle:
         self._ptr = ptr
         self._lock = threading.RLock()
         self._active = 0  # calls now using the handle
+        self._lines: Dict[Any, Line[Any]] = {}  # asyncio tasks that wait, see _async.py
         # Last, because other threads of a forked child may be looking.
         self._generation = _fork_generation
 
@@ -356,14 +405,7 @@ class Producer(_Handle):
         Waits for room for all of them, like send. More messages than the channel has room for
         raise DMXPError at once.
         """
-        if isinstance(messages, str):
-            raise TypeError("send_batch takes several messages, not a str")
-        items = [_as_bytes(m) for m in messages]
-        count = len(items)
-        pointers = (c.c_char_p * count)(*items)
-        lengths = (c.c_size_t * count)(*map(len, items))
-        self._send(
-            self._lib.dmxp_producer_send_batch_timeout, timeout, pointers, lengths, count)
+        self._send(self._lib.dmxp_producer_send_batch_timeout, timeout, *_batch(messages))
 
     def _send(self, call: Callable[..., int], timeout: Optional[float], *what: Any) -> None:
         millis = _first_slice(timeout)
@@ -383,6 +425,81 @@ class Producer(_Handle):
             _check(code)
         finally:
             self._release()
+
+    async def send_async(self, data: Data, timeout: Optional[float] = 5.0) -> None:
+        """Like send, for asyncio: other tasks run while it waits for room.
+
+        If it is cancelled, the message was not sent.
+
+        >>> import asyncio
+        >>> async def main():
+        ...     with Producer("greetings") as producer, Consumer("greetings") as consumer:
+        ...         await producer.send_async("hello")
+        ...         print((await consumer.receive_async()).text())
+        >>> asyncio.run(main())
+        hello
+        """
+        if type(data) is not bytes:
+            data = _as_bytes(data)
+        await self._send_async(
+            1, self._lib.dmxp_producer_send_timeout, timeout, data, len(data))
+
+    async def send_json_async(self, value: Any, timeout: Optional[float] = 5.0) -> None:
+        """Send a value as JSON. Otherwise like send_async.
+
+        >>> import asyncio
+        >>> async def main():
+        ...     with Producer("greetings") as producer, Consumer("greetings") as consumer:
+        ...         await producer.send_json_async({"id": 7})
+        ...         print((await consumer.receive_async()).json())
+        >>> asyncio.run(main())
+        {'id': 7}
+        """
+        await self.send_async(
+            json.dumps(value, allow_nan=False, separators=(",", ":")), timeout)
+
+    async def send_batch_async(
+        self, messages: Iterable[Data], timeout: Optional[float] = 5.0
+    ) -> None:
+        """Like send_batch, for asyncio. If it is cancelled, none of the messages was sent.
+
+        >>> import asyncio
+        >>> async def main():
+        ...     with Producer("greetings") as producer, Consumer("greetings") as consumer:
+        ...         await producer.send_batch_async(["one", "two"])
+        ...         print([(await consumer.receive_async()).text() for _ in range(2)])
+        >>> asyncio.run(main())
+        ['one', 'two']
+        """
+        batch = _batch(messages)
+        await self._send_async(
+            batch[-1], self._lib.dmxp_producer_send_batch_timeout, timeout, *batch)
+
+    async def _send_async(
+        self, count: int, call: Callable[..., int], timeout: Optional[float], *what: Any
+    ) -> None:
+        def attempt() -> Optional[bool]:
+            handle = self._acquire()
+            try:
+                code = call(handle, *what, 0)
+            finally:
+                self._release()
+            if code == ERROR_CHANNEL_FULL:
+                return None
+            _check(code)
+            return True
+
+        millis = _first_slice(timeout)
+        if time.monotonic() >= _turn.end:
+            await _next_turn()
+        sent = attempt()
+        if not sent and millis:
+            from . import _async
+
+            sent = await _async.room_line(self, count).wait(attempt, timeout)
+            _turn.end = time.monotonic() + _TURN
+        if not sent:
+            raise error(ERROR_CHANNEL_FULL)
 
 
 class _Target:
@@ -496,6 +613,62 @@ class Consumer(_Handle):
             if message is not None:
                 yield message
 
+    async def receive_async(self, timeout: Optional[float] = None) -> Optional[Message]:
+        """Like receive, for asyncio: other tasks run while it waits.
+
+        Tasks, also of several event loops, and threads may share a consumer. If it is
+        cancelled, also by asyncio.wait_for, it has taken no message.
+
+        >>> import asyncio
+        >>> async def main():
+        ...     with Producer("greetings") as producer, Consumer("greetings") as consumer:
+        ...         waiting = asyncio.ensure_future(consumer.receive_async())
+        ...         await producer.send_async("hello")
+        ...         print((await waiting).text())
+        ...         print(await consumer.receive_async(timeout=0.01))
+        >>> asyncio.run(main())
+        hello
+        None
+        """
+        millis = _first_slice(timeout)
+        if time.monotonic() >= _turn.end:
+            await _next_turn()
+        # No await between taking a message and returning it: that could be cancelled.
+        message = self._read(True, 0)
+        if message is None and millis:
+            from . import _async
+
+            grace = self._disconnect_after if timeout is None else None
+            message = await _async.message_line(self, grace).wait(self.try_receive, timeout)
+            _turn.end = time.monotonic() + _TURN
+        return message
+
+    async def __aiter__(self) -> AsyncIterator[Message]:
+        """Like the normal loop, for asyncio.
+
+        >>> import asyncio
+        >>> async def main():
+        ...     with Consumer("jobs", disconnect_after=0) as jobs:
+        ...         with Producer("jobs") as producer:
+        ...             await producer.send_batch_async(["one", "two"])
+        ...         async for message in jobs:
+        ...             print(message.text())
+        >>> asyncio.run(main())
+        one
+        two
+        """
+        while not self._closed:
+            try:
+                message = await self.receive_async()
+            except Disconnected:
+                return
+            except DMXPError as e:
+                if e.code is None and self._closed:
+                    return
+                raise
+            if message is not None:
+                yield message
+
     def _read(self, take: bool, timeout: Optional[float]) -> Optional[Message]:
         millis = _first_slice(timeout)
         message: Optional[Message] = None
@@ -582,8 +755,7 @@ class Consumer(_Handle):
                 now = time.monotonic()
                 alone_since = (now if alone_since is None else alone_since) if alone else None
                 if alone_since is not None and now - alone_since >= grace:
-                    raise error(
-                        ERROR_DISCONNECTED, "the channel is empty and has no live producer")
+                    raise disconnected()
             millis = _next_slice(deadline)
             if not millis:
                 return None
