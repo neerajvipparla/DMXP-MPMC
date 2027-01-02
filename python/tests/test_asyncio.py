@@ -298,29 +298,22 @@ class Cancelling(Case):
 
     @in_loop
     async def test_cancel_when_the_message_comes(self):
-        """The wake and the cancellation in the same round of the loop."""
-        both = 0
-        for n in range(1500):
-            tasks = [asyncio.ensure_future(self.consumer.receive_async()) for _ in range(3)]
-            await asyncio.sleep(0)
-            line, = self.consumer._lines.values()
-            self.producer.send(str(n))
-            while len(line.waiting) == 3:  # until the first is woken, but hasn't run yet
+        """The first in line is woken and, before it runs, cancelled. The next must get it."""
+        for n in range(1000):
+            first, second = [asyncio.ensure_future(self.consumer.receive_async())
+                             for _ in range(2)]
+            while not self.consumer._lines or len(line.waiting) < 2:
                 await asyncio.sleep(0)
-            woken = [t for t in tasks if t._fut_waiter is None or t._fut_waiter.done()]
-            both += len(woken)
-            for task in woken:
-                task.cancel()
-            await asyncio.wait(tasks, timeout=5, return_when=asyncio.FIRST_COMPLETED)
-            rest = [t for t in tasks if t not in woken]
-            if rest:
-                done, _ = await asyncio.wait(rest, timeout=5,
-                                             return_when=asyncio.FIRST_COMPLETED)
-                self.assertEqual([t.result().data for t in done], [str(n).encode()],
-                                 "the wake was lost")
-            await stop(*tasks)
-            drain(self.consumer) if not rest else None
-        self.assertGreater(both, 500)
+                line, = self.consumer._lines.values() or [None]
+            self.producer.send(str(n))
+            while len(line.waiting) == 2:
+                await asyncio.sleep(0)
+            # Woken a moment ago, in this round of the loop, so the task hasn't run yet.
+            self.assertFalse(first.done())
+            first.cancel()
+            message = await asyncio.wait_for(second, 5)
+            self.assertEqual(message.text(), str(n))
+            self.assertTrue(first.cancelled())
 
     @in_loop
     async def test_with_normal_calls_at_the_same_time(self):
@@ -354,6 +347,7 @@ class Cancelling(Case):
 
     @in_loop
     async def test_cancelling_leaves_few_threads(self):
+        await eventually(lambda: not lookers())
         most = 0
         for _ in range(1500):
             try:
@@ -361,19 +355,30 @@ class Cancelling(Case):
             except asyncio.TimeoutError:
                 pass
             most = max(most, len(lookers()))
-        self.assertLessEqual(most, 2)
+        self.assertEqual(most, 1)
 
     @unittest.skipUnless(hasattr(asyncio, "TaskGroup"), "needs Python 3.11")
     @in_loop
     async def test_task_group(self):
-        self.producer.send("kept")
-        with self.assertRaises(BaseExceptionGroup):  # noqa: F821
-            async with asyncio.TaskGroup() as group:
-                async def fail():
-                    raise KeyError
-                group.create_task(fail())
-                group.create_task(self.consumer.receive_async())
-        self.assertEqual(self.payload(1), b"kept")
+        for n in range(300):
+            got = []
+
+            async def receive():
+                got.append((await self.consumer.receive_async()).data)
+
+            async def fail():
+                self.producer.send(str(n))
+                await asyncio.sleep(random.random() * 0.0005)
+                raise KeyError
+
+            with self.assertRaises(BaseExceptionGroup):  # noqa: F821
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(receive())
+                    group.create_task(receive())
+                    await asyncio.sleep(0)
+                    group.create_task(fail())
+            left = self.consumer.try_receive()
+            self.assertEqual(got + ([left.data] if left else []), [str(n).encode()])
 
     def test_an_interrupted_receive_keeps_what_it_has_taken(self):
         """KeyboardInterrupt comes just after the message was taken by a woken task."""
@@ -756,15 +761,14 @@ how, channel = sys.argv[1:]
 
 async def main():
     consumer = dmxp.Consumer(channel)
+    if how == "loop":
+        print("ready", flush=True)
+        async for message in consumer:
+            print(message.text(), flush=True)
     tasks = [asyncio.ensure_future(consumer.receive_async()) for _ in range(5)]
     await asyncio.sleep(0.05)
-    if how == "return":
-        return
     if how == "error":
         raise SystemExit(3)
-    print("ready", flush=True)
-    async for message in consumer:
-        pass
 
 try:
     asyncio.run(main())
@@ -788,25 +792,29 @@ class ProcessesAsync(Case):
     def test_waiting_does_not_keep_the_interpreter(self):
         for how, code in (("return", 0), ("error", 3)) * 5:
             start = time.monotonic()
-            out, err = self.leave(how).communicate(timeout=10)
-            self.assertEqual(err, "")
+            child = self.leave(how)
+            out, err = child.communicate(timeout=10)
+            self.assertEqual(child.returncode, code)
+            self.assertEqual((out, err), ("", ""))
             self.assertLess(time.monotonic() - start, 3)
 
     def test_ctrl_c(self):
-        for together in (False, True) * 4:
-            child = self.leave("ctrl-c")
+        for together in (False, True) * 8:
+            child = self.leave("loop")
             self.assertEqual(child.stdout.readline(), "ready\n")
             time.sleep(0.1)
             start = time.monotonic()
             if together:
                 child.send_signal(signal.SIGSTOP)
-                self.producer.send("kept")
+                self.producer.send("one")
             child.send_signal(signal.SIGINT)
             child.send_signal(signal.SIGCONT)
-            self.assertEqual(child.communicate(timeout=5), ("stopped\n", ""))
+            out, err = child.communicate(timeout=5)
+            self.assertEqual((out.replace("one\n", ""), err), ("stopped\n", ""))
             self.assertLess(time.monotonic() - start, 1)
-            if together:
-                self.assertEqual(self.payload(1), b"kept")
+            # The program had it, or it is still there.
+            left = self.consumer.try_receive()
+            self.assertEqual(out.count("one") + (left is not None), together)
 
     @in_loop
     async def test_fork_while_tasks_wait(self):
