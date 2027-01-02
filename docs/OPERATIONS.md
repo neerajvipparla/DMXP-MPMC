@@ -10,20 +10,6 @@
 
 Processes talk only if they use the same region, as the same user.
 
-## The `dmxp` command
-
-The Python package installs a `dmxp` command.
-
-| Command | Does |
-|---|---|
-| `dmxp status` | Shows the channels, the waiting messages, and who sends and receives |
-| `dmxp send jobs "hi"` | Sends a message to channel `jobs` |
-| `dmxp peek jobs` | Shows the next message of a channel, and removes nothing |
-| `dmxp reset` | Deletes the region. Refuses while programs are running. |
-| `dmxp doctor` | Checks shared-memory size, user ID, library version and channels with receivers but no sender, and says how to fix each |
-
-Set `DMXP_REGION` to use it on another region than the default.
-
 ## Where things are
 
 `<region>` is `dmxp_alloc_v2` for the default region. For another name it is `dmxp_r_` plus
@@ -68,11 +54,9 @@ docker run --shm-size=2g your-image
 
 Count 128 MB for each region plus up to 1 GB for its large messages.
 
-`dmxp doctor` checks the size of shared memory and the user ID.
-
-Containers that should talk to each other must share one `/dev/shm` (for example
-`--ipc=shareable` on one and `--ipc=container:<name>` on the others, or a shared volume
-mounted at `/dev/shm`) and run as the same user ID.
+Containers that should talk to each other must share one `/dev/shm`, which holds the regions, the
+large messages and the lock files, and run as the same user ID. [Containers](CONTAINERS.md) has a
+Docker Compose file for that, and shows how to find out what is wrong with `dmxp doctor`.
 
 ## The `dmxp` command
 

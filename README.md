@@ -201,6 +201,7 @@ To measure your machine: `cargo bench --bench queue`. It deletes the region it u
 - [API reference](docs/API.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Operations](docs/OPERATIONS.md): settings, files, upgrading, errors, containers
+- [Containers](docs/CONTAINERS.md) that pass messages to each other
 - [Using DMXP from C and other languages](docs/BUILDING_CONSUMERS.md)
 - [Architecture](docs/ARCHITECTURE.md) and [memory layout](docs/MEMORY_LAYOUT.md)
 - [Terminal monitor](docs/TUI_DEMO_GUIDE.md), and [DMXP-WebUI](https://github.com/neerajvipparla/DMXP-WebUI), a web page that shows a region

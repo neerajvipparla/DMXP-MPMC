@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Do what the documentation tells a new user to do, and check that it works.
 
-    scripts/follow-docs.py rust|python|go|c
-    scripts/follow-docs.py --print rust|python|go|c
+    scripts/follow-docs.py rust|python|go|c|containers
+    scripts/follow-docs.py --print rust|python|go|c|containers
 
-Takes the commands, the programs and what they should print out of README.md,
-docs/GETTING_STARTED.md and docs/BUILDING_CONSUMERS.md, makes a bash script of them, and runs it
-in a temporary folder, or prints it. So a mistake in the documentation is an error here. So is a
+Takes the commands, the programs and what they should print out of README.md and the guides in
+docs/, makes a bash script of them, and runs it in a temporary folder, or prints it. So a mistake in the documentation is an error here. So is a
 block in the sections that are followed but that no step uses, and a sentence that a step needs
 and can't find.
 
@@ -52,6 +51,24 @@ prints() { # EXPECTED COMMAND
     output=$(bash -c "$2")
     echo "$output"
     compare "$1" "$output"
+}
+
+# Runs a command again until its output has the words; line breaks may differ. Its exit code
+# doesn't matter: that of `dmxp doctor` says whether it found a problem.
+shows() { # WORDS COMMAND
+    echo "\$ $2"
+    local output
+    for _ in $(seq 30); do
+        output=$(bash -c "$2" 2>&1) || true
+        if [[ "$(echo "$output" | tr -s ' \n' ' ')" = *"$1"* ]]; then
+            echo "$output"
+            return
+        fi
+        sleep 1
+    done
+    echo "$output"
+    echo "This does not have the words that the documentation has: $1" >&2
+    exit 1
 }
 
 # Runs a program that waits for ever, and stops it like Ctrl-C after it printed the lines.
@@ -153,11 +170,15 @@ class Script:
     def prints_and_waits(self, expected, command):
         self.parts.append(f"prints_and_waits {shlex.quote(expected)} {shlex.quote(command)}")
 
+    def shows(self, words, command):
+        self.parts.append(f"shows {shlex.quote(words)} {shlex.quote(command)}")
+
     def text(self):
         return "\n".join(self.parts) + '\n\necho; echo "The documentation is right."\n'
 
 
 README, START, OTHERS = "README.md", "docs/GETTING_STARTED.md", "docs/BUILDING_CONSUMERS.md"
+CONTAINERS = "docs/CONTAINERS.md"
 
 
 def clone(script, file, heading):
@@ -257,8 +278,45 @@ def c(script):
     reset_from_source(script)
 
 
+def containers(script):
+    """Needs Docker, and builds an image called myapp."""
+    clone(script, START, "Get the source")
+    script.parts.append("trap 'docker compose down -v; rm -rf \"$top\"' EXIT")
+    section = Section(CONTAINERS, "Two containers that share a region")
+    for language in ("dockerfile", "gitignore", "python", "python", "yaml"):
+        script.save(*section.file(language))
+    script.run(section.block("sh"))
+    script.shows(section.says(r"receiver` shows `(...)`"), section.says(r"`(docker compose logs receiver)`"))
+    section.end()
+
+    section = Section(CONTAINERS, "When a container dies")
+    kill, doctor = section.block("sh").splitlines()
+    doctor = doctor.replace(" exec ", " exec -T ")  # no terminal here
+    alone = section.says(r"It says `(...)`")
+    script.shows("1 channel without problems", doctor)  # so each sees the other
+    script.run(kill)
+    script.shows(alone, doctor)
+    script.run(section.block("sh"))
+    # The new sender counts from 1 again.
+    script.shows("2", "docker compose logs --no-log-prefix receiver | grep -cx 'got: job 1'")
+    script.shows("1 channel without problems", doctor)
+    section.end()
+
+    # The mistakes, and what the table says that `dmxp doctor` says.
+    section = Section(CONTAINERS, "When no messages arrive")
+    script.shows(
+        section.says(r"\| `(belongs to user)` \|"),
+        "docker compose run --rm --no-deps -T --user 1001:1001 receiver dmxp doctor")
+    script.run("docker run --rm -d --name alone --user 1000:1000 myapp python receiver.py")
+    script.shows(section.says(r"\| `(...)` \| The containers don't share"), "docker exec alone dmxp doctor")
+    script.shows(section.says(r"\| `(...)` \| The volume is not mounted"), "docker exec alone dmxp doctor")
+    script.run("docker kill alone")
+    script.run(section.block("sh"))
+    section.end()
+
+
 def main():
-    guides = {guide.__name__: guide for guide in (rust, python, go, c)}
+    guides = {guide.__name__: guide for guide in (rust, python, go, c, containers)}
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("guide", choices=guides)
     parser.add_argument("--print", action="store_true", help="print the script, don't run it")
