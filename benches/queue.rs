@@ -9,8 +9,8 @@
 //! rate, because flat out it would only show how full the ring is. Consumers poll.
 
 use criterion::Criterion;
-use dmxp_mpmc::Core::region::{Region, RegionName};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::region::{Region, RegionName};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,10 +80,9 @@ fn now_ns() -> u64 {
 }
 
 fn builder(channel: u32) -> ChannelBuilder {
-    ChannelBuilder::new()
-        .with_buffer_size(REGION_BYTES)
-        .with_channel_id(channel)
-        .with_capacity(CAPACITY)
+    ChannelBuilder::new(channel)
+        .region_size(REGION_BYTES)
+        .capacity(CAPACITY)
 }
 
 fn produce(producer: &Producer, load: Load, count: usize, interval_ns: Option<u64>) {
@@ -96,7 +95,7 @@ fn produce(producer: &Producer, load: Load, count: usize, interval_ns: Option<u6
             }
         }
         message[..8].copy_from_slice(&now_ns().to_le_bytes());
-        while let Err(e) = producer.send(&message) {
+        while let Err(e) = producer.try_send(&message) {
             assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock, "send: {e}");
             assert!(now_ns() - start < DEADLINE_NS, "producer timed out");
             std::hint::spin_loop();
@@ -118,7 +117,7 @@ fn consume(consumer: &Consumer, load: Load, received: &AtomicUsize) -> Received 
         ..Received::default()
     };
     loop {
-        match consumer.receive().expect("receive") {
+        match consumer.try_receive().expect("receive") {
             Some(message) => {
                 let now = now_ns();
                 assert_eq!(message.len(), load.size, "wrong message length");
@@ -165,10 +164,10 @@ fn summarise(parts: Vec<Received>) -> Stats {
 fn run_threads(channel: u32, producers: usize, consumers: usize, load: Load) -> Stats {
     // The first producer creates the region and channel before any consumer attaches.
     let producers: Vec<Producer> = (0..producers)
-        .map(|_| builder(channel).build_producer().expect("producer"))
+        .map(|_| builder(channel).producer().expect("producer"))
         .collect();
     let consumers: Vec<Consumer> = (0..consumers)
-        .map(|_| builder(channel).build_consumer().expect("consumer"))
+        .map(|_| builder(channel).consumer().expect("consumer"))
         .collect();
     let per_producer = load.count / producers.len();
     let interval = load.interval_ns.map(|i| i * producers.len() as u64);
@@ -200,7 +199,7 @@ fn run_threads(channel: u32, producers: usize, consumers: usize, load: Load) -> 
 
 /// One producer here, one consumer in a re-executed copy of this program.
 fn run_processes(channel: u32, load: Load) -> Stats {
-    let producer = builder(channel).build_producer().expect("producer");
+    let producer = builder(channel).producer().expect("producer");
     let mut child = Command::new(std::env::current_exe().expect("current_exe"))
         .arg("--bench")
         .env(CHILD_ENV, format!("{channel}:{}:{}", load.size, load.count))
@@ -228,7 +227,7 @@ fn child_main(spec: &str) {
     let mut fields = spec.split(':').map(|f| f.parse::<usize>().expect("spec"));
     let mut field = || fields.next().expect("spec field");
     let (channel, size, count) = (field() as u32, field(), field());
-    let consumer = builder(channel).build_consumer().expect("consumer");
+    let consumer = builder(channel).consumer().expect("consumer");
     println!("ready");
     std::io::stdout().flush().expect("flush");
 
@@ -277,8 +276,8 @@ fn main() {
     }
 
     // Uncontended cost of one send plus one receive on a single thread.
-    let producer = builder(100).build_producer().expect("producer");
-    let consumer = builder(100).build_consumer().expect("consumer");
+    let producer = builder(100).producer().expect("producer");
+    let consumer = builder(100).consumer().expect("consumer");
     let message = [7u8; 64];
     let mut criterion = Criterion::default()
         .warm_up_time(Duration::from_millis(300))
@@ -288,7 +287,7 @@ fn main() {
     criterion.bench_function("send_receive_64B", |b| {
         b.iter(|| {
             producer.send(message).expect("send");
-            consumer.receive().expect("receive").expect("message")
+            consumer.try_receive().expect("receive").expect("message")
         })
     });
     criterion.final_summary();

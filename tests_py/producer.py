@@ -8,7 +8,7 @@ import sys
 import time
 
 import _path  # noqa: F401
-from dmxp import DMXPError, ERROR_CHANNEL_FULL, Producer
+from dmxp import ChannelFull, Producer
 
 
 def main():
@@ -23,10 +23,8 @@ def main():
         with Producer(channel_id) as producer:
             for i in range(per_channel):
                 try:
-                    producer.send(f"Python message {i} from channel {channel_id}")
-                except DMXPError as e:
-                    if e.code != ERROR_CHANNEL_FULL:
-                        raise
+                    producer.try_send(f"Python message {i} from channel {channel_id}")
+                except ChannelFull:
                     print(f"  Channel {channel_id} full after {sent} messages")
                     break
                 sent += 1

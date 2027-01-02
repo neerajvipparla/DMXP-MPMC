@@ -6,12 +6,12 @@
 //! disturb each other or the default region.
 #![allow(dead_code)]
 
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{claims::ClaimKind, Region, RegionName};
-use dmxp_mpmc::Core::sfu::BlobStoreBuilder;
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{RecoveryLog, RECOVERY_LOG_OFFSET};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::{claims::ClaimKind, Region, RegionName};
+use dmxp::Core::sfu::BlobStoreBuilder;
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{RecoveryLog, RECOVERY_LOG_OFFSET};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -216,9 +216,13 @@ pub fn run_child() {
     for line in std::io::stdin().lock().lines().map_while(Result::ok) {
         let words: Vec<&str> = line.split_whitespace().collect();
         let number = |i: usize| words[i].parse::<usize>().unwrap();
-        let builder = |channel: usize| {
-            let name = region.as_ref().unwrap().name().to_string();
-            ChannelBuilder::new().with_region(name).with_channel_id(channel as u32)
+        // The channel is a name or a number, and the capacity can be missing.
+        let builder = || {
+            let builder = ChannelBuilder::new(words[1]).region(region.as_ref().unwrap().name());
+            match words.get(2) {
+                Some(capacity) => builder.capacity(capacity.parse().unwrap()),
+                None => builder,
+            }
         };
         let answer = match words[0] {
             // open <region> <size>: answers with the region ID and whether we created it
@@ -227,37 +231,40 @@ pub fn run_child() {
                 region = Some(opened);
                 answer
             }),
-            // producer <channel> <capacity>
-            "producer" => builder(number(1)).with_capacity(number(2)).build_producer().map(|p| {
+            // producer <channel> [capacity]
+            "producer" => builder().producer().map(|p| {
                 producer = Some(p);
                 "ok".into()
             }),
-            // consumer <channel>
-            "consumer" => builder(number(1)).build_consumer().map(|c| {
+            // consumer <channel> [capacity]
+            "consumer" => builder().consumer().map(|c| {
                 consumer = Some(c);
                 "ok".into()
             }),
             // remove <channel>
-            "remove" => region.as_ref().unwrap().lock_admin().and_then(|mut guard| {
-                region.as_ref().unwrap().remove_channel(&mut guard, number(1) as u32)?;
-                Ok("ok".into())
-            }),
+            "remove" => region.as_ref().unwrap().remove_channel(words[1]).map(|()| "ok".into()),
             // send <byte> <length>
             "send" => producer
                 .as_ref()
                 .unwrap()
-                .send(vec![number(1) as u8; number(2)])
+                .try_send(vec![number(1) as u8; number(2)])
+                .map(|()| "ok".into()),
+            // send_blocking <byte> <length>: wait for room, for ever
+            "send_blocking" => producer
+                .as_ref()
+                .unwrap()
+                .send_timeout(vec![number(1) as u8; number(2)], Duration::MAX)
                 .map(|()| "ok".into()),
             // batch <byte> <length> <count>
             "batch" => {
                 let message = vec![number(1) as u8; number(2)];
                 let batch = vec![&message[..]; number(3)];
-                producer.as_ref().unwrap().send_batch(&batch).map(|()| "ok".into())
+                producer.as_ref().unwrap().try_send_batch(&batch).map(|()| "ok".into())
             }
             "receive_blocking" => consumer
                 .as_ref()
                 .unwrap()
-                .receive_blocking()
+                .receive()
                 .map(|data| format!("{} {}", data[0], data.len())),
             // hold <channel>: receive a message through the C interface into a buffer that is
             // too small, so that the handle keeps it
@@ -272,11 +279,11 @@ pub fn run_child() {
             // grow <channel> <capacity>: answers with the capacity that the channel has now
             "grow" => {
                 let allocator = SharedMemoryAllocator::from_region(Arc::clone(region.as_ref().unwrap()));
-                allocator.grow_channel(number(1) as u32, number(2)).map(|capacity| capacity.to_string())
+                allocator.grow_channel(words[1], number(2)).map(|capacity| capacity.to_string())
             }
             // drain <file>: receive until killed
             "drain" => drain(consumer.as_ref().unwrap(), words[1]),
-            "receive" => consumer.as_ref().unwrap().receive().map(|message| match message {
+            "receive" => consumer.as_ref().unwrap().try_receive().map(|message| match message {
                 Some(data) => format!("{} {}", data[0], data.len()),
                 None => "empty".into(),
             }),
@@ -316,6 +323,12 @@ pub fn run_child() {
                 producer.as_ref().unwrap(),
                 consumer.as_ref().unwrap(),
             )),
+            // close-channel: keep the region open
+            "close-channel" => {
+                producer = None;
+                consumer = None;
+                Ok("ok".into())
+            }
             "close" | "exit" => {
                 producer = None;
                 consumer = None;
@@ -355,7 +368,9 @@ fn flood(producer: &Producer, number: u64, path: &str, end: Option<Instant>) {
     let over = || end.is_some_and(|end| Instant::now() >= end);
     for id in (number << 32).. {
         let message = stress_message(id);
-        while let Err(err) = producer.send(&message) {
+        // Some wait for room, and some look again at once.
+        let limit = Duration::from_millis(id % 4);
+        while let Err(err) = producer.send_timeout(&message, limit) {
             assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
             if over() {
                 return;
@@ -389,11 +404,13 @@ fn drain(consumer: &Consumer, path: &str) -> ! {
 }
 
 fn hold_message(channel: u32) -> String {
-    use dmxp_mpmc::ffi::{dmxp_consumer_new, dmxp_consumer_receive_ext};
+    use dmxp::ffi::{dmxp_consumer_open, dmxp_consumer_receive_ext};
+    let channel = std::ffi::CString::new(channel.to_string()).unwrap();
     let (mut buffer, mut length) = ([0u8; 1], 1);
-    // SAFETY: the handle is checked and never freed; the buffer has the length we pass.
+    // SAFETY: the channel is a valid string, the handle is checked and never freed, and the
+    // buffer has the length we pass.
     let code = unsafe {
-        let handle = dmxp_consumer_new(channel);
+        let handle = dmxp_consumer_open(channel.as_ptr(), std::ptr::null());
         assert!(!handle.is_null());
         dmxp_consumer_receive_ext(handle, 0, buffer.as_mut_ptr(), &mut length, std::ptr::null_mut())
     };
@@ -421,7 +438,7 @@ fn fork_and_report(region: &Arc<Region>, producer: &Producer, consumer: &Consume
             check(producer.send(b"inherited")),
             check(producer.send_batch(&[b"inherited"])),
             check(producer.send_batch(&[])),
-            check(consumer.receive_with_meta().map(drop)),
+            check(consumer.try_receive_with_meta().map(drop)),
             check(consumer.peek().map(drop)),
         ];
         let own = match Region::attach(region.name()) {

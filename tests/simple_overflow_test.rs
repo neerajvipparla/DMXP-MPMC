@@ -2,7 +2,7 @@
 mod common;
 
 use common::isolated_default_region;
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::thread;
 use std::time::Duration;
 
@@ -15,26 +15,24 @@ fn test_overflow_with_shared_backend() {
     let _region = isolated_default_region();
 
     // Create producer first - this will create the shared memory
-    let producer: Producer = ChannelBuilder::new()
-        .with_channel_id(55)
-        .with_capacity(16)
-        .with_buffer_size(1024 * 1024)  // 1MB - much smaller
-        .build_producer()
+    let producer: Producer = ChannelBuilder::new(55)
+        .capacity(16)
+        .region_size(1024 * 1024)  // 1MB - much smaller
+        .producer()
         .expect("Failed to build producer");
 
     // Create consumer - will attach to the same channel
-    let consumer: Consumer = ChannelBuilder::new()
-        .with_channel_id(55)
-        .with_capacity(16)
-        .with_buffer_size(1024 * 1024)  // 1MB
-        .build_consumer()
+    let consumer: Consumer = ChannelBuilder::new(55)
+        .capacity(16)
+        .region_size(1024 * 1024)  // 1MB
+        .consumer()
         .expect("Failed to build consumer");
 
     // Test 1: Send small message (no overflow)
     let small_data = vec![0x11u8; 100];
     producer.send(&small_data).expect("Failed to send small message");
 
-    let received = consumer.receive()
+    let received = consumer.try_receive()
         .expect("Failed to receive")
         .expect("No message available");
     assert_eq!(received, small_data);
@@ -44,7 +42,7 @@ fn test_overflow_with_shared_backend() {
     let large_data = vec![0x22u8; OVERFLOW_SIZE];
     producer.send(&large_data).expect("Failed to send large message");
 
-    let received = consumer.receive()
+    let received = consumer.try_receive()
         .expect("Failed to receive")
         .expect("No message available");
     assert_eq!(received.len(), OVERFLOW_SIZE);
@@ -60,7 +58,7 @@ fn test_overflow_with_shared_backend() {
     }
 
     for i in 0..3 {
-        let received = consumer.receive()
+        let received = consumer.try_receive()
             .expect("Failed to receive")
             .expect("No message available");
         assert_eq!(received.len(), OVERFLOW_SIZE);
@@ -78,11 +76,10 @@ fn test_overflow_in_separate_threads() {
     let _region = isolated_default_region();
 
     let producer_thread = thread::spawn(|| {
-        let producer: Producer = ChannelBuilder::new()
-            .with_channel_id(56)
-            .with_capacity(8)
-            .with_buffer_size(8 * 1024 * 1024)  // 8MB
-            .build_producer()
+        let producer: Producer = ChannelBuilder::new(56)
+            .capacity(8)
+            .region_size(8 * 1024 * 1024)  // 8MB
+            .producer()
             .expect("Failed to build producer");
 
         for i in 0..5 {
@@ -99,17 +96,16 @@ fn test_overflow_in_separate_threads() {
         // Give producer time to create the channel
         thread::sleep(Duration::from_millis(100));
 
-        let consumer: Consumer = ChannelBuilder::new()
-            .with_channel_id(56)
-            .with_capacity(8)
-            .with_buffer_size(8 * 1024 * 1024)  // 8MB
-            .build_consumer()
+        let consumer: Consumer = ChannelBuilder::new(56)
+            .capacity(8)
+            .region_size(8 * 1024 * 1024)  // 8MB
+            .consumer()
             .expect("Failed to build consumer");
 
         for i in 0..5 {
             let mut attempts = 0;
             loop {
-                match consumer.receive() {
+                match consumer.try_receive() {
                     Ok(Some(data)) => {
                         assert_eq!(data.len(), OVERFLOW_SIZE);
                         assert_eq!(data[0], i);

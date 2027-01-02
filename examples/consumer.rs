@@ -1,5 +1,5 @@
 // In examples/consumer.rs
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use std::env;
 
 fn main() -> std::io::Result<()> {
@@ -19,7 +19,7 @@ fn main() -> std::io::Result<()> {
     println!("Consumer: Waiting for {} channels...", num_channels);
 
     // First, try to attach to shared memory and see what channels exist
-    match dmxp_mpmc::Core::alloc::SharedMemoryAllocator::attach(128 * 1024 * 1024) {
+    match dmxp::Core::alloc::SharedMemoryAllocator::attach(128 * 1024 * 1024) {
         Ok(allocator) => {
             println!("Consumer: Successfully attached to shared memory");
             println!(
@@ -44,9 +44,8 @@ fn main() -> std::io::Result<()> {
     // Create consumers for all channels
     let mut consumers = Vec::new();
     for channel_id in 0..num_channels {
-        match ChannelBuilder::new()
-            .with_channel_id(channel_id as u32)
-            .build_consumer()
+        match ChannelBuilder::new(channel_id as u32)
+            .consumer()
         {
             Ok(consumer) => {
                 consumers.push(consumer);
@@ -76,7 +75,7 @@ fn main() -> std::io::Result<()> {
 
         // Try to receive from each channel
         for (channel_id, consumer) in consumers.iter().enumerate() {
-            match consumer.receive() {
+            match consumer.try_receive() {
                 Ok(Some(_data)) => {
                     total_received += 1;
                     channel_received[channel_id] += 1;

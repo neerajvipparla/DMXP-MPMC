@@ -3,10 +3,10 @@
 mod common;
 
 use common::{TestRegion, MB};
-use dmxp_mpmc::Core::region::claims::{CellState, Claim, ClaimKind};
-use dmxp_mpmc::Core::region::Region;
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::MAX_CLAIM_CELLS;
+use dmxp::Core::region::claims::{CellState, Claim, ClaimKind};
+use dmxp::Core::region::Region;
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::MAX_CLAIM_CELLS;
 use serial_test::serial;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};

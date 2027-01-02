@@ -1,7 +1,7 @@
 /// Example producer that sends large overflow messages
 /// Run this in one terminal, then run overflow_consumer in another
 
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use std::thread;
 use std::time::Duration;
 
@@ -14,11 +14,10 @@ fn main() {
     // via the cleanup in process_sfu_create()
 
     println!("Creating producer...");
-    let producer = ChannelBuilder::new()
-        .with_channel_id(99)
-        .with_capacity(16)
-        .with_buffer_size(2 * 1024 * 1024) // 2MB
-        .build_producer()
+    let producer = ChannelBuilder::new(99)
+        .capacity(16)
+        .region_size(2 * 1024 * 1024) // 2MB
+        .producer()
         .expect("Failed to build producer");
 
     println!("Producer ready. Starting to send messages...");

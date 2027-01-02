@@ -4,10 +4,10 @@
 mod common;
 
 use common::{TestChild, TestRegion, MB};
-use dmxp_mpmc::Core::region::claims::ClaimKind;
-use dmxp_mpmc::Core::region::{CreateOptions, Liveness, Region};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::region::claims::ClaimKind;
+use dmxp::Core::region::{CreateOptions, Liveness, Region};
+use dmxp::DmxpError;
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
@@ -39,9 +39,9 @@ impl Setup {
         let region = TestRegion::new(tag);
         let options = CreateOptions { max_store_chunks, ..CreateOptions::new(MB) };
         let mine = Region::open_with(&region.names(), Some(options)).unwrap();
-        let builder = || ChannelBuilder::new().with_region(&region.0).with_buffer_size(MB);
-        let producer = builder().with_capacity(CAPACITY).build_producer().unwrap();
-        let consumer = builder().build_consumer().unwrap();
+        let builder = || ChannelBuilder::new(0).region(&region.0).region_size(MB);
+        let producer = builder().capacity(CAPACITY).producer().unwrap();
+        let consumer = builder().consumer().unwrap();
         Self { producer, consumer, mine, region }
     }
 
@@ -91,7 +91,7 @@ impl Setup {
 
     /// Large messages still get through.
     fn check_healthy(&self) {
-        assert_eq!(self.consumer.receive().unwrap(), None, "an extra message");
+        assert_eq!(self.consumer.try_receive().unwrap(), None, "an extra message");
         for byte in 0..4 {
             self.producer.send(vec![byte; BIG]).unwrap();
             assert_eq!(self.receive(), (byte, BIG));
@@ -254,15 +254,15 @@ fn an_old_unread_message_survives() {
 fn unread_messages_in_any_channel_survive() {
     let setup = Setup::new("channels", 8);
     let other = |channel| {
-        ChannelBuilder::new().with_region(&setup.region.0).with_channel_id(channel).with_capacity(2)
+        ChannelBuilder::new(channel).region(&setup.region.0).capacity(2)
     };
-    let producers: Vec<_> = (1..4).map(|channel| other(channel).build_producer().unwrap()).collect();
+    let producers: Vec<_> = (1..4).map(|channel| other(channel).producer().unwrap()).collect();
     for (byte, producer) in producers.iter().enumerate() {
         producer.send(vec![byte as u8; BIG]).unwrap();
     }
     assert_eq!(setup.free(), 0);
     for (byte, channel) in (1..4).enumerate() {
-        let message = other(channel).build_consumer().unwrap().receive().unwrap().unwrap();
+        let message = other(channel).consumer().unwrap().try_receive().unwrap().unwrap();
         assert!(message == vec![byte as u8; BIG]);
     }
 }
@@ -481,7 +481,7 @@ fn a_busy_cleaner_never_frees_a_message_in_transit() {
                     if stop.load(SeqCst) {
                         return;
                     }
-                    if let Err(err) = setup.producer.send(message) {
+                    if let Err(err) = setup.producer.try_send(message) {
                         assert!(is_full(&err), "{err}");
                     }
                 }
@@ -502,14 +502,14 @@ fn a_busy_cleaner_never_frees_a_message_in_transit() {
         });
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
-            if let Some(message) = setup.consumer.receive().unwrap() {
+            if let Some(message) = setup.consumer.try_receive().unwrap() {
                 // Checking every byte would take most of the time.
                 assert_eq!((message[0], message.last()), (message[message.len() / 2], message.first()));
                 received.fetch_add(1, SeqCst);
             }
         }
     });
-    while setup.consumer.receive().unwrap().is_some() {}
+    while setup.consumer.try_receive().unwrap().is_some() {}
     println!("{received:?} received here, {searches:?} searches");
     assert_eq!(setup.freed_chunks(), 0, "nothing was left over");
     assert_eq!(setup.mine.store().shared_stats().unacked_entries, 0);

@@ -14,10 +14,9 @@ def main():
             received = consumer.receive(timeout=10)
             if received is None:
                 sys.exit("echo: timed out")
-            payload, meta = received
-            if meta.channel_id != source or meta.payload_len != len(payload):
-                sys.exit(f"echo: bad metadata for {len(payload)} bytes")
-            producer.send(payload)
+            if received.meta.channel_id != source or received.meta.payload_len != len(received):
+                sys.exit(f"echo: bad metadata for {len(received)} bytes")
+            producer.send(received.data)
 
 
 if __name__ == "__main__":

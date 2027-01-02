@@ -1,0 +1,122 @@
+name: Go libraries
+
+# Builds the compiled libraries for the Go package and keeps them as workflow artifacts.
+# Publishes nothing.
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-libraries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  library:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each is built and tested on its own kind of processor.
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-26-intel, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      - name: Build the library
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "$CARGO_BUILD_TARGET"
+          scripts/package-go.sh "$GITHUB_WORKSPACE/go-libraries"
+
+      # The oldest Go that go.mod allows.
+      - uses: actions/setup-go@v6
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        with:
+          go-version-file: DMXP-MPMC/go/go.mod
+          cache: false
+
+      # Takes both Go modules from a local module proxy, as a user will after a release.
+      - name: Test the library
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        run: scripts/test-go-package.sh "$GITHUB_WORKSPACE/go-libraries"
+
+      - name: Test the library (Alpine)
+        if: ${{ endsWith(matrix.target, '-musl') }}
+        run: |
+          docker run --rm --shm-size=1g -v "$GITHUB_WORKSPACE:/work:ro" golang:1.24-alpine sh -euc '
+            apk add --no-cache bash gcc musl-dev python3
+            /work/DMXP-MPMC/scripts/test-go-package.sh /work/go-libraries
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-library-${{ matrix.target }}
+          path: go-libraries
+          if-no-files-found: error
+
+  # The six folders together are the module that a release puts into its own repository.
+  module:
+    needs: library
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: go-library-*
+          path: go-libraries
+          merge-multiple: true
+
+      - name: Check that it is complete
+        run: |
+          ls -l go-libraries go-libraries/*/
+          [ "$(ls go-libraries/*/libdmxp.a | wc -l)" = 6 ]
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: go-libraries
+          path: go-libraries
+          if-no-files-found: error

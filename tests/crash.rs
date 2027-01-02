@@ -4,11 +4,11 @@
 mod common;
 
 use common::{until, NoSweeps, TestChild, TestRegion, MB, PATIENCE};
-use dmxp_mpmc::Core::region::claims::ClaimKind;
-use dmxp_mpmc::Core::region::{ChannelCounters, Liveness, Region};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::region::claims::ClaimKind;
+use dmxp::Core::region::{ChannelCounters, Liveness, Region};
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::io;
 use std::sync::atomic::Ordering::SeqCst;
@@ -39,8 +39,8 @@ impl Setup {
 
     fn over(region: TestRegion) -> Self {
         let mine = Region::open(&region.0, MB).unwrap();
-        let producer = builder(&region).with_capacity(CAPACITY).build_producer().unwrap();
-        let consumer = builder(&region).build_consumer().unwrap();
+        let producer = builder(&region).capacity(CAPACITY).producer().unwrap();
+        let consumer = builder(&region).consumer().unwrap();
         Self { producer, consumer, mine, region }
     }
 
@@ -58,7 +58,7 @@ impl Setup {
     }
 
     fn base(&self) -> *const u8 {
-        let allocator = dmxp_mpmc::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&self.mine));
+        let allocator = dmxp::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&self.mine));
         allocator.header_ptr() as *const u8
     }
 
@@ -68,7 +68,7 @@ impl Setup {
 
     /// Send, retrying while the channel is full.
     fn send(&self, byte: u8, length: usize) {
-        until("room for a message", || match self.producer.send(vec![byte; length]) {
+        until("room for a message", || match self.producer.try_send(vec![byte; length]) {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
             result => Some(result.unwrap()),
         });
@@ -83,7 +83,7 @@ impl Setup {
 
     /// Everything works, for several laps, and nobody but us is left in the tables.
     fn check_healthy(&self, context: &str) {
-        assert_eq!(self.consumer.receive().unwrap(), None, "{context}: an extra message");
+        assert_eq!(self.consumer.try_receive().unwrap(), None, "{context}: an extra message");
         for i in 0..3 * CAPACITY {
             let length = if i % 3 == 0 { LARGE } else { 10 };
             self.send(i as u8, length);
@@ -97,14 +97,18 @@ impl Setup {
         }
         self.mine.recover().unwrap();
         assert_eq!(self.mine.processes().len(), 1, "{context}");
-        let busy = |state: &_| !matches!(state, dmxp_mpmc::Core::region::claims::CellState::Idle { .. });
+        let busy = |state: &_| !matches!(state, dmxp::Core::region::claims::CellState::Idle { .. });
         assert_eq!(self.mine.claim_cells().filter(|(_, state)| busy(state)).count(), 0, "{context}");
         assert_eq!(self.entry().waiters.load(SeqCst), 0, "{context}");
     }
 }
 
 fn builder(region: &TestRegion) -> ChannelBuilder {
-    ChannelBuilder::new().with_region(&region.0).with_buffer_size(MB)
+    channel(region, 0)
+}
+
+fn channel(region: &TestRegion, id: u32) -> ChannelBuilder {
+    ChannelBuilder::new(id).region(&region.0).region_size(MB)
 }
 
 type Received = (io::Result<Vec<u8>>, Instant);
@@ -113,7 +117,7 @@ type Received = (io::Result<Vec<u8>>, Instant);
 fn receive_blocking(consumer: &Consumer) -> mpsc::Receiver<Received> {
     let (consumer, (tx, rx)) = (consumer.clone(), mpsc::channel());
     std::thread::spawn(move || {
-        let result = consumer.receive_blocking();
+        let result = consumer.receive();
         drop(consumer); // So that the region is closed when the test goes on.
         let _ = tx.send((result, Instant::now()));
     });
@@ -280,9 +284,9 @@ fn a_sender_gets_past_a_dead_receivers_slot() {
     let _no_sweeps = NoSweeps::new(&setup.mine);
     // One small message, a large one and a batch: each has its own check for room.
     let sends: [&dyn Fn() -> io::Result<()>; 3] = [
-        &|| setup.producer.send([9]),
-        &|| setup.producer.send([9; LARGE]),
-        &|| setup.producer.send_batch(&[&[9], &[9]]),
+        &|| setup.producer.try_send([9]),
+        &|| setup.producer.try_send([9; LARGE]),
+        &|| setup.producer.try_send_batch(&[&[9], &[9]]),
     ];
     for send in sends {
         let mut child = setup.child("receive.claimed");
@@ -297,7 +301,7 @@ fn a_sender_gets_past_a_dead_receivers_slot() {
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => None,
             result => Some(result.unwrap()),
         });
-        while setup.consumer.receive().unwrap().is_some() {}
+        while setup.consumer.try_receive().unwrap().is_some() {}
     }
     assert_eq!(setup.counters().lost_messages, 3);
 }
@@ -336,8 +340,8 @@ impl SharedChunk {
     /// Call after sending what channel 0 needs: this moves the writer on to the next chunk.
     fn new(setup: &Setup) -> Self {
         let open = |id| {
-            let builder = || builder(&setup.region).with_channel_id(id).with_capacity(CAPACITY);
-            (builder().build_producer().unwrap(), builder().build_consumer().unwrap())
+            let builder = || channel(&setup.region, id).capacity(CAPACITY);
+            (builder().producer().unwrap(), builder().consumer().unwrap())
         };
         let (keeper, kept) = open(1);
         keeper.send([42; LARGE]).unwrap();
@@ -345,8 +349,8 @@ impl SharedChunk {
         let blob = vec![3; 17 * MB];
         filler.send(&blob).unwrap();
         filler.send(&blob).unwrap();
-        assert_eq!(reader.receive().unwrap().unwrap().len(), blob.len());
-        let sweep = dmxp_mpmc::Core::sfu::BlobStoreBuilder::new()
+        assert_eq!(reader.try_receive().unwrap().unwrap().len(), blob.len());
+        let sweep = dmxp::Core::sfu::BlobStoreBuilder::new()
             .with_shared_attach(&setup.region.names().store_namespace(), 32 * MB)
             .with_decay_timeout(0)
             .with_ttl(u64::MAX)
@@ -358,7 +362,7 @@ impl SharedChunk {
 
     fn check_not_acknowledged_twice(&self) {
         assert_eq!(self.sweep.cleanup_shared(), 0, "freed a chunk with an unread message");
-        assert_eq!(self.kept.receive().unwrap(), Some(vec![42; LARGE]));
+        assert_eq!(self.kept.try_receive().unwrap(), Some(vec![42; LARGE]));
         assert_eq!(self.sweep.cleanup_shared(), 1, "everything in it has been read now");
     }
 }
@@ -378,7 +382,7 @@ fn an_old_large_message_in_an_abandoned_slot_is_not_acknowledged_again() {
         // SAFETY: the band lies inside the mapping, and nobody writes to the slot right now.
         let overflow = || unsafe {
             let slot = setup.base().add(setup.entry().band_offset as usize);
-            (*(slot as *const dmxp_mpmc::MPMC::Buffer::Slot)).meta.overflow
+            (*(slot as *const dmxp::MPMC::Buffer::Slot)).meta.overflow
         };
         assert_eq!(overflow(), 1, "the test needs an old handle in the slot");
         let mut child = setup.child("send.claimed");
@@ -476,7 +480,7 @@ fn a_recovery_killed_at_any_step_is_completed_by_the_next() {
         assert_eq!(setup.counters(), expected, "{step}");
         assert_eq!(setup.mine.processes().len(), 1, "{step}");
         assert_eq!(setup.receive(), (3, 10), "{step}");
-        assert_eq!(setup.consumer.receive().unwrap(), None, "{step}");
+        assert_eq!(setup.consumer.try_receive().unwrap(), None, "{step}");
         for i in 0..20 {
             setup.send(i, 10);
             assert_eq!(setup.receive(), (i, 10), "{step}");
@@ -492,7 +496,7 @@ fn provoke_recovery(setup: &Setup) {
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(1200) {
         assert_eq!(setup.mine.recover().unwrap(), 0);
-        assert_eq!(setup.consumer.receive().unwrap(), None);
+        assert_eq!(setup.consumer.try_receive().unwrap(), None);
         assert_eq!(setup.consumer.receive_timeout(Duration::from_millis(30)).unwrap(), None);
     }
 }
@@ -544,7 +548,7 @@ fn a_paused_receiver_keeps_its_slot() {
         // Its slot is the next one to be reused.
         let start = Instant::now();
         while start.elapsed() < Duration::from_millis(1200) {
-            let err = setup.producer.send(b"too early").unwrap_err();
+            let err = setup.producer.try_send(b"too early").unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
             assert_eq!(setup.mine.recover().unwrap(), 0);
             std::thread::sleep(Duration::from_millis(5));
@@ -624,7 +628,7 @@ fn provoke_after_death(setup: &Setup) {
     setup.mine.recover().unwrap();
     let start = Instant::now();
     while start.elapsed() < Duration::from_millis(300) {
-        assert_eq!(setup.consumer.receive().unwrap(), None);
+        assert_eq!(setup.consumer.try_receive().unwrap(), None);
         setup.mine.recover().unwrap();
     }
 }
@@ -705,8 +709,8 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
         child.ok("producer 0 8");
     }
     killed.ok("send 1 10");
-    let consumer = builder(&region).with_disconnect_after(Some(grace)).build_consumer().unwrap();
-    let patient = builder(&region).with_disconnect_after(None).build_consumer().unwrap();
+    let consumer = builder(&region).disconnect_after(grace).consumer().unwrap();
+    let patient = builder(&region).consumer().unwrap();
     paused.signal(libc::SIGSTOP);
     killed.kill();
     closed.ok("close");
@@ -723,19 +727,20 @@ fn a_blocked_receiver_is_told_when_every_producer_is_gone() {
     assert!(is_disconnected(result));
     assert!(ended - killed >= grace, "not before the grace period is over");
     assert!(!mine.has_producer(0));
-    assert!(is_disconnected(consumer.peek_blocking()));
 
-    // Only blocking calls fail.
-    assert_eq!(consumer.receive().unwrap(), None);
+    // Only `receive` fails.
+    assert!(consumer.peek_timeout(grace * 2).unwrap().is_none());
+    assert_eq!(consumer.try_receive().unwrap(), None);
     assert_eq!(consumer.receive_timeout(grace * 2).unwrap(), None);
 
-    // The handle works again as soon as there is a producer. `None` waits for it for ever.
+    // The handle works again as soon as there is a producer. Without a grace period
+    // it waits for ever.
     let blocked = receive_blocking(&patient);
     std::thread::sleep(grace * 2);
     assert!(is_blocked(&blocked));
-    builder(&region).build_producer().unwrap().send([5]).unwrap();
+    builder(&region).producer().unwrap().send([5]).unwrap();
     assert_eq!(finish(blocked).0.unwrap(), vec![5]);
-    builder(&region).build_producer().unwrap().send([6]).unwrap();
+    builder(&region).producer().unwrap().send([6]).unwrap();
     assert_eq!(finish(receive_blocking(&consumer)).0.unwrap(), vec![6]);
 }
 
@@ -750,7 +755,7 @@ fn a_dead_producer_counts_as_gone_before_it_is_recovered() {
     let Setup { producer, mine, region, .. } = setup;
     drop(producer);
     let grace = Duration::from_millis(200);
-    let consumer = builder(&region).with_disconnect_after(Some(grace)).build_consumer().unwrap();
+    let consumer = builder(&region).disconnect_after(grace).consumer().unwrap();
     child.kill();
     assert!(is_disconnected(finish(receive_blocking(&consumer)).0));
     assert_eq!(mine.processes().len(), 2, "the test needs it to be still listed");
@@ -767,7 +772,7 @@ fn messages_held_for_a_c_caller_are_lost_with_its_process() {
     let mut child = setup.child("");
     assert_eq!(child.ask("hold 0"), "-2 10");
     let held = |(_, state): &(usize, _)| {
-        matches!(state, dmxp_mpmc::Core::region::claims::CellState::Claimed(claim)
+        matches!(state, dmxp::Core::region::claims::CellState::Claimed(claim)
             if claim.kind == ClaimKind::Holding && claim.count == 1)
     };
     assert_eq!(setup.mine.claim_cells().filter(held).count(), 1);
@@ -786,10 +791,10 @@ fn unreadable_messages_are_counted() {
     setup.send(1, 10);
     // SAFETY: the band lies inside the mapping, and nobody else uses the channel.
     unsafe {
-        let slot = setup.base().add(setup.entry().band_offset as usize) as *mut dmxp_mpmc::MPMC::Buffer::Slot;
+        let slot = setup.base().add(setup.entry().band_offset as usize) as *mut dmxp::MPMC::Buffer::Slot;
         (*slot).meta.payload_len = u32::MAX;
     }
-    assert!(setup.consumer.receive().is_err());
+    assert!(setup.consumer.try_receive().is_err());
     assert_eq!(setup.counters(), ChannelCounters { corrupt_messages: 1, ..Default::default() });
     setup.check_healthy("corrupt");
 }

@@ -31,9 +31,11 @@ impl Maintenance {
     pub(super) fn start(core: Weak<RegionCore>) -> io::Result<Self> {
         let shared = Arc::new(Shared::default());
         let for_thread = Arc::clone(&shared);
-        let thread = thread::Builder::new()
-            .name("dmxp-maintenance".into())
-            .spawn(move || run(&for_thread, &core))?;
+        let thread = without_signals(|| {
+            thread::Builder::new()
+                .name("dmxp-maintenance".into())
+                .spawn(move || run(&for_thread, &core))
+        })?;
         Ok(Self {
             shared,
             thread: Some(thread),
@@ -59,6 +61,39 @@ impl Maintenance {
     /// After a fork the thread exists only in the parent, so there is nothing to wait for.
     pub(super) fn abandon(&mut self) {
         std::mem::forget(self.thread.take());
+    }
+}
+
+/// Start a thread that leaves signals to the program's own threads. Otherwise Linux may give it a
+/// Ctrl-C that comes while the main thread waits for a message, and the main thread goes on.
+///
+/// A new thread inherits the signals that its creator blocks, so no moment is left without them.
+fn without_signals<T>(start: impl FnOnce() -> T) -> T {
+    // What a thread causes itself. Blocked, it would end the program without the handler.
+    const OWN: [libc::c_int; 7] = [
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGFPE,
+        libc::SIGILL,
+        libc::SIGTRAP,
+        libc::SIGABRT,
+        libc::SIGSYS,
+    ];
+    // SAFETY: a zeroed `sigset_t` is valid memory for these calls, and both sets outlive them.
+    unsafe {
+        let mut blocked: libc::sigset_t = std::mem::zeroed();
+        let mut before: libc::sigset_t = std::mem::zeroed();
+        libc::sigfillset(&mut blocked);
+        for signal in OWN {
+            libc::sigdelset(&mut blocked, signal);
+        }
+        // Fails only for a bad first argument.
+        let changed = libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut before) == 0;
+        let result = start();
+        if changed {
+            libc::pthread_sigmask(libc::SIG_SETMASK, &before, std::ptr::null_mut());
+        }
+        result
     }
 }
 

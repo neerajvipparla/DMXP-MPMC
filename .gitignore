@@ -1,4 +1,5 @@
 /target
+/dist
 docs/benchmark/links.txt
 .DS_Store
 __pycache__/

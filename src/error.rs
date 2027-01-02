@@ -6,12 +6,16 @@
 use std::fmt;
 use std::io;
 
+use crate::ChannelKey;
+
 /// The specific reason an operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DmxpError {
     /// The message can never fit, however empty the store is.
     MessageTooLarge { size: usize, max: usize },
+    /// The channel has no free slot, and none became free while the call waited. Nothing was sent.
+    ChannelFull,
     /// A slot held impossible metadata. The slot was released; keep receiving.
     CorruptMessage(&'static str),
     /// A large message's data is gone. The slot was released; keep receiving.
@@ -21,10 +25,12 @@ pub enum DmxpError {
     ChannelDamaged { channel: u32 },
     /// The channel is empty and has had no live producer for the grace period.
     Disconnected,
-    /// No region has this name. A producer creates it.
+    /// No region has this name. Opening a channel in it creates it.
     RegionNotFound(String),
-    /// The region exists, but has no such channel. A producer creates it.
-    ChannelNotFound { channel: u32, region: String },
+    /// The region exists, but has no such channel. Opening the channel creates it.
+    ChannelNotFound { channel: ChannelKey, region: String },
+    /// A program tried to send or receive on a channel by its number, but it has a name. Use that.
+    ChannelHasName { channel: u32, name: String },
     /// The shared memory was written by an incompatible version.
     IncompatibleVersion { found: u32, expected: u32 },
     /// The region's large-message store has another layout version.
@@ -55,7 +61,10 @@ impl DmxpError {
     pub fn kind(&self) -> io::ErrorKind {
         use io::ErrorKind as K;
         match self {
-            Self::MessageTooLarge { .. } | Self::DeliveryModeMismatch => K::InvalidInput,
+            Self::MessageTooLarge { .. }
+            | Self::DeliveryModeMismatch
+            | Self::ChannelHasName { .. } => K::InvalidInput,
+            Self::ChannelFull => K::WouldBlock,
             Self::CorruptMessage(_)
             | Self::PayloadMissing
             | Self::ChannelDamaged { .. }
@@ -81,6 +90,7 @@ impl fmt::Display for DmxpError {
             Self::MessageTooLarge { size, max } => {
                 write!(f, "message is {size} bytes; the maximum is {max}")
             }
+            Self::ChannelFull => write!(f, "the channel is full"),
             Self::CorruptMessage(why) => write!(f, "corrupt message skipped: {why}"),
             Self::PayloadMissing => write!(f, "large message data is missing; message skipped"),
             Self::ChannelDamaged { channel } => write!(
@@ -91,13 +101,17 @@ impl fmt::Display for DmxpError {
             Self::Disconnected => write!(f, "channel is empty and has no live producer"),
             Self::RegionNotFound(region) => write!(
                 f,
-                "region {region:?} doesn't exist yet; start a producer first, or check DMXP_REGION"
+                "region {region:?} doesn't exist; check its name, or DMXP_REGION. \
+                 The first program that opens a channel creates it"
             ),
             Self::ChannelNotFound { channel, region } => write!(
                 f,
-                "region {region:?} has no channel {channel} yet; start its producer first, \
-                 or check the channel number"
+                "region {region:?} has no channel {channel}; check its name or number. \
+                 The first program that opens it creates it"
             ),
+            Self::ChannelHasName { channel, name } => {
+                write!(f, "channel {channel} has the name {name:?}; open it by that name")
+            }
             Self::IncompatibleVersion { found, expected } => write!(
                 f,
                 "shared memory has layout version {found}, this build needs {expected}; \

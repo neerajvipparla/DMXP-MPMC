@@ -1,6 +1,6 @@
 // In examples/producer.rs
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::ChannelBuilder;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::sync::atomic::Ordering;
@@ -84,10 +84,9 @@ fn main() -> std::io::Result<()> {
 
         if existing_channels.contains(&channel_id_u32) {
             // Channel exists, connect to it
-            match ChannelBuilder::new()
-                .with_channel_id(channel_id_u32)
-                .with_capacity(capacity)
-                .build_producer()
+            match ChannelBuilder::new(channel_id_u32)
+                .capacity(capacity)
+                .producer()
             {
                 Ok(producer) => {
                     println!("Producer: Connected to existing channel {}", channel_id);
@@ -103,10 +102,9 @@ fn main() -> std::io::Result<()> {
             }
         } else {
             // Channel doesn't exist, create it
-            match ChannelBuilder::new()
-                .with_channel_id(channel_id_u32)
-                .with_capacity(capacity)
-                .build_producer()
+            match ChannelBuilder::new(channel_id_u32)
+                .capacity(capacity)
+                .producer()
             {
                 Ok(producer) => {
                     println!("Producer: Created new channel {}", channel_id);
@@ -155,7 +153,7 @@ fn main() -> std::io::Result<()> {
             let max_retries = 10;
 
             loop {
-                match producer.send(&message) {
+                match producer.try_send(&message) {
                     Ok(()) => {
                         total_sent += 1;
                         channel_sent[channel_id] += 1;

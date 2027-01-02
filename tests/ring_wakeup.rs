@@ -1,7 +1,7 @@
 //! Waiting receivers must wake promptly, across processes, and never miss a message.
 mod ring_support;
 
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer};
+use dmxp::MPMC::{ChannelBuilder, Consumer};
 use ring_support::{within, Channel, REGION_SIZE};
 use serial_test::serial;
 use std::process::{Child, Command, Stdio};
@@ -42,12 +42,12 @@ const PINGS: usize = 40;
 #[test]
 fn child_receiver() {
     let Ok(mode) = std::env::var(CHILD) else { return };
-    let channel = |id| ChannelBuilder::new().with_buffer_size(REGION_SIZE).with_channel_id(id);
-    let c: Consumer = channel(0).build_consumer().unwrap();
-    let p = channel(1).build_producer().unwrap();
+    let channel = |id| ChannelBuilder::new(id).region_size(REGION_SIZE);
+    let c: Consumer = channel(0).consumer().unwrap();
+    let p = channel(1).producer().unwrap();
     for _ in 0..PINGS {
         let msg = match mode.as_str() {
-            "blocking" => c.receive_blocking().unwrap(),
+            "blocking" => c.receive().unwrap(),
             _ => c.receive_timeout(Duration::from_secs(20)).unwrap().expect("a message"),
         };
         let sent = u64::from_le_bytes(msg.try_into().unwrap());
@@ -68,11 +68,10 @@ fn check_other_process(mode: &'static str) {
         let ch = Channel::new(8);
         ch.region.create_channel(8, Some(1)).unwrap();
         let p = ch.producer();
-        let answers = ChannelBuilder::new()
-            .with_region(ch.region.region().name())
-            .with_buffer_size(REGION_SIZE)
-            .with_channel_id(1)
-            .build_consumer()
+        let answers = ChannelBuilder::new(1)
+            .region(ch.region.region().name())
+            .region_size(REGION_SIZE)
+            .consumer()
             .unwrap();
         let mut child = KillOnDrop(
             Command::new(std::env::current_exe().unwrap())
@@ -120,7 +119,7 @@ fn wake_round(ch: &Channel, sleepers: usize, send: impl FnOnce()) -> Vec<Duratio
         let handles: Vec<_> = (0..sleepers)
             .map(|_| {
                 s.spawn(|| {
-                    ch.consumer().receive_blocking().unwrap();
+                    ch.consumer().receive().unwrap();
                     Instant::now()
                 })
             })
@@ -198,7 +197,7 @@ fn a_peeker_does_not_use_up_a_receivers_wake() {
                     // The receiver may win the race; then the peeker needs its own message.
                     p.send(b"y").unwrap();
                     peeker.join().unwrap().unwrap().expect("a message to peek at");
-                    while ch.consumer().receive().unwrap().is_some() {}
+                    while ch.consumer().try_receive().unwrap().is_some() {}
                     took
                 })
             })
@@ -211,7 +210,7 @@ fn a_peeker_does_not_use_up_a_receivers_wake() {
 fn wake_round_with_peeker(ch: &Channel, send: impl FnOnce()) -> Duration {
     std::thread::scope(|s| {
         let receiver = s.spawn(|| {
-            ch.consumer().receive_blocking().unwrap();
+            ch.consumer().receive().unwrap();
             Instant::now()
         });
         wait_for_waiters(ch, 2);
@@ -266,7 +265,7 @@ fn no_wakeup_is_missed_under_stress() {
                 s.spawn(|| {
                     let c = ch.consumer();
                     loop {
-                        let msg = c.receive_blocking().unwrap();
+                        let msg = c.receive().unwrap();
                         let value = u64::from_le_bytes(msg[..8].try_into().unwrap());
                         if value == 0 {
                             break;
@@ -392,7 +391,7 @@ fn a_send_without_waiters_leaves_the_signal_alone() {
         ch.entry().waiters.store(1000, Ordering::SeqCst);
         ch.producer().send_batch(&[b"y", b"z"]).unwrap();
         for expected in [b"x", b"y", b"z"] {
-            assert_eq!(ch.consumer().receive_blocking().unwrap(), expected);
+            assert_eq!(ch.consumer().receive().unwrap(), expected);
         }
     });
 }

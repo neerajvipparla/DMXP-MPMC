@@ -10,6 +10,7 @@
 //! - `channels`: creating, opening and removing channels
 //! - `claims`: what each thread is claiming
 //! - `maintenance`: the background thread
+//! - `snapshot`: looking at a region without opening it
 //!
 //! Lock order: registry slot, then `admin.lock`, then the handle counts.
 
@@ -27,6 +28,7 @@ mod process;
 mod recovery;
 mod registry;
 mod size;
+pub(crate) mod snapshot;
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -45,7 +47,7 @@ use crate::Core::SharedMemory::{
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::{region_state, GlobalHeader, DATA_OFFSET, MAX_CHANNELS};
 
-pub use channels::{ChannelHandle, ChannelInfo};
+pub use channels::{ChannelHandle, ChannelStatus};
 pub use fork::ForkGeneration;
 pub use leftovers::StoreCounters;
 pub use locks::{AdminGuard, Liveness, ADMIN_LOCK_TIMEOUT};
@@ -124,11 +126,13 @@ impl Region {
     }
 
     /// `open` if `create_size` is given, else `attach`.
+    #[doc(hidden)]
     pub fn open_named(name: &RegionName, create_size: Option<usize>) -> io::Result<Arc<Self>> {
         Self::open_with(name, create_size.map(CreateOptions::new))
     }
 
     /// Open region `name`, creating it if it doesn't exist and `create` is given.
+    #[doc(hidden)]
     pub fn open_with(name: &RegionName, create_options: Option<CreateOptions>) -> io::Result<Arc<Self>> {
         // Before touching the registry, which the fork handler resets.
         fork::install_handlers()?;
@@ -210,6 +214,7 @@ impl Region {
         Self::reset_named(&RegionName::new(name)?, force)
     }
 
+    #[doc(hidden)]
     pub fn reset_named(name: &RegionName, force: bool) -> io::Result<()> {
         fork::install_handlers()?;
         let slot = registry::slot(name.as_str());
@@ -244,6 +249,7 @@ impl Region {
 
     /// Run `task` about every 500 ms until the region is closed. See [`MaintenanceTask`].
     /// Don't call this from a task.
+    #[doc(hidden)]
     pub fn add_maintenance_task(&self, task: impl FnMut(&RegionCore) + Send + 'static) {
         let task: MaintenanceTask = Box::new(task);
         self.maintenance.add(task);

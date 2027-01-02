@@ -15,7 +15,7 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 
 use app::App;
 use data::Poller;
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::alloc::SharedMemoryAllocator;
 
 /// Must match the size used by the DMXP-MPMC process exactly.
 const SHM_SIZE: usize = 64 * 1024 * 1024;

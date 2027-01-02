@@ -13,10 +13,14 @@ use super::process::Role;
 use super::recovery;
 use super::registry::lock;
 use super::{Region, RegionCore};
+use crate::channel_key::{ChannelKey, ValidKey};
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::*;
 use crate::MPMC::Buffer::view::{Band, View};
 use crate::MPMC::Buffer::{RingBuffer, Slot};
+
+/// Slots of a new channel when the code doesn't say.
+const DEFAULT_CAPACITY: usize = 1024;
 
 /// How many handles this process has open, per channel and role. The shared bitmap has one
 /// bit per process, so this decides when to set and clear it.
@@ -29,9 +33,11 @@ impl Default for HandleCounts {
 }
 
 /// What a channel looked like at one moment. Having one doesn't keep the channel open.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ChannelInfo {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChannelStatus {
     pub id: u32,
+    /// `None` if the channel has only a number.
+    pub name: Option<String>,
     /// In slots. After a growth, there can be more unread messages than this for a while: those
     /// from before it are still in the old, smaller ring.
     pub capacity: usize,
@@ -42,6 +48,13 @@ pub struct ChannelInfo {
     /// How many of the messages from `head` to `tail` are still in the old ring. The others are in
     /// the current one, and never more than `capacity`.
     pub in_old_ring: u64,
+}
+
+impl ChannelStatus {
+    /// Messages that were sent, or are being sent, and that nobody has received yet.
+    pub fn waiting(&self) -> u64 {
+        self.tail.saturating_sub(self.head)
+    }
 }
 
 /// Marks a channel as open for as long as it exists, so nobody can remove the channel.
@@ -89,6 +102,13 @@ impl Drop for ChannelHandle {
 
 fn invalid(what: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.into())
+}
+
+pub(super) fn check_capacity(capacity: usize) -> io::Result<()> {
+    if capacity_is_valid(capacity) {
+        return Ok(());
+    }
+    Err(invalid(format!("channel capacity must be a power of two and at least 2, not {capacity}")))
 }
 
 /// Make every slot of a ring free, for positions from `start` on.
@@ -182,12 +202,21 @@ impl Mapping {
         }
     }
 
-    fn create_channel(&self, guard: &AdminGuard, channel: usize, capacity: usize) -> io::Result<()> {
-        if !capacity_is_valid(capacity) {
-            return Err(invalid(format!(
-                "channel capacity must be a power of two and at least 2, not {capacity}"
-            )));
-        }
+    /// The channel with this name. If damage has given it to several, always the same one.
+    fn named_channel(&self, guard: &AdminGuard, name: &str) -> Option<usize> {
+        (0..MAX_CHANNELS).rev().find(|&id| self.channel_name(guard, id).as_deref() == Some(name))
+    }
+
+    /// A process can die at any point of this. Until the channel is `ACTIVE`, which is the last
+    /// step, neither the channel nor its name exists, and whoever creates it next starts over.
+    fn create_channel(
+        &self,
+        guard: &AdminGuard,
+        channel: usize,
+        capacity: usize,
+        name: Option<&str>,
+    ) -> io::Result<()> {
+        check_capacity(capacity)?;
         let (offset, band) = self.free_band(guard, capacity)?;
 
         let entry = self.channel_ptr(channel);
@@ -232,6 +261,7 @@ impl Mapping {
         ] {
             field.store(0, Ordering::Relaxed);
         }
+        self.store_channel_info(guard, channel, name);
         ext.generation.fetch_add(1, Ordering::Relaxed);
         failpoint!("channel.filled");
 
@@ -259,7 +289,7 @@ impl RegionCore {
     /// Make sure that a channel exists, and return its ID.
     ///
     /// With `requested` set to a channel that exists, returns that one, whatever its capacity.
-    /// Without it, always creates a new channel.
+    /// Without it, always creates a new channel. The new channel has no name.
     pub fn create_channel(
         &self,
         guard: &mut AdminGuard,
@@ -268,26 +298,75 @@ impl RegionCore {
     ) -> io::Result<u32> {
         self.check_guard(guard)?;
         let channel = match requested {
-            Some(id) if id as usize >= MAX_CHANNELS => {
-                return Err(invalid(format!(
-                    "channel ID {id} is too high; the maximum is {}",
-                    MAX_CHANNELS - 1
-                )));
+            Some(id) => {
+                ChannelKey::from(id).check()?;
+                if self.map.is_active(id as usize) {
+                    return Ok(id);
+                }
+                id as usize
             }
-            Some(id) if self.map.is_active(id as usize) => return Ok(id),
-            Some(id) => id as usize,
             None => self
                 .map
                 .next_free_channel()
                 .ok_or(DmxpError::TableFull("channels"))?,
         };
-        self.map.create_channel(guard, channel, capacity)?;
+        self.map.create_channel(guard, channel, capacity, None)?;
         Ok(channel as u32)
     }
 
-    pub(crate) fn channel_not_found(&self, channel: u32) -> io::Error {
+    /// The channel that `key` means, if it exists.
+    fn find_channel(&self, guard: &AdminGuard, key: ValidKey) -> Option<usize> {
+        match key {
+            ValidKey::Number(number) => Some(number as usize).filter(|&id| self.map.is_active(id)),
+            ValidKey::Name(name) => self.map.named_channel(guard, name),
+        }
+    }
+
+    /// The channel that `key` means, for looking after it: a number also finds a channel that has
+    /// a name. Fails with `ChannelNotFound` if there is none, which is always so for a bad key.
+    fn existing_channel(&self, guard: &AdminGuard, key: ChannelKey) -> io::Result<u32> {
+        let found = key.check().ok().and_then(|key| self.find_channel(guard, key));
+        found.map(|channel| channel as u32).ok_or_else(|| self.channel_not_found(key))
+    }
+
+    /// The channel that `key` means, for sending or receiving, with at least `capacity` slots.
+    /// Creates it if it's missing.
+    fn ensure_channel(
+        &self,
+        guard: &mut AdminGuard,
+        key: &ChannelKey,
+        capacity: Option<usize>,
+    ) -> io::Result<u32> {
+        if let Some(capacity) = capacity {
+            check_capacity(capacity)?;
+        }
+        let key = key.check()?;
+        if let Some(index) = self.find_channel(guard, key) {
+            let channel = index as u32;
+            if let (ValidKey::Number(_), Some(name)) = (key, self.map.channel_name(guard, index)) {
+                // Two programs that mean different channels would otherwise share this one.
+                return Err(DmxpError::ChannelHasName { channel, name }.into());
+            }
+            if let Some(capacity) = capacity {
+                self.grow_channel_locked(guard, channel, capacity)?;
+            }
+            return Ok(channel);
+        }
+        let (channel, name) = match key {
+            ValidKey::Number(number) => (number as usize, None),
+            // From the top, because people count from 0.
+            ValidKey::Name(name) => {
+                let free = (0..MAX_CHANNELS).rev().find(|&id| !self.map.is_active(id));
+                (free.ok_or(DmxpError::TableFull("channels"))?, Some(name))
+            }
+        };
+        self.map.create_channel(guard, channel, capacity.unwrap_or(DEFAULT_CAPACITY), name)?;
+        Ok(channel as u32)
+    }
+
+    pub(crate) fn channel_not_found(&self, channel: impl Into<ChannelKey>) -> io::Error {
         let region = self.name.as_str().to_owned();
-        DmxpError::ChannelNotFound { channel, region }.into()
+        DmxpError::ChannelNotFound { channel: channel.into(), region }.into()
     }
 
     /// Where the slots of a channel are now, which only changes when it grows.
@@ -297,34 +376,12 @@ impl RegionCore {
         Ok(geometry.ok_or_else(|| self.channel_not_found(channel))?.view)
     }
 
-    /// Every channel, in order of ID, without opening any. Leaves out channels whose
-    /// metadata is corrupt.
-    pub fn list_channels(&self) -> io::Result<Vec<ChannelInfo>> {
-        let guard = self.lock_admin()?;
-        let channels = (0..MAX_CHANNELS).filter_map(|channel| {
-            let Geometry { entry, view, .. } = self.map.geometry(&guard, channel).ok()??;
-            // SAFETY: geometry checked the entry, and the table stays mapped.
-            let entry = unsafe { &*entry };
-            // Head first: it never passes the tail, so head <= tail in what we return.
-            let head = entry.head.load(Ordering::Acquire);
-            let tail = tail_position(entry.tail.load(Ordering::Acquire));
-            // `geometry` checked that the current ring starts at or before `tail`.
-            let in_old_ring = view.start.saturating_sub(head);
-            let capacity = view.current.capacity;
-            Some(ChannelInfo { id: channel as u32, capacity, head, tail, in_old_ring })
-        });
-        Ok(channels.collect())
-    }
-
-    /// Remove a channel and whatever messages it still holds.
-    ///
-    /// Returns `DmxpError::Busy` if any handle in this process, or any other process that
-    /// may be alive, has it open.
-    pub fn remove_channel(&self, guard: &mut AdminGuard, channel: u32) -> io::Result<()> {
+    /// See [`Region::remove_channel`].
+    pub fn remove_channel_locked(&self, guard: &mut AdminGuard, channel: u32) -> io::Result<()> {
         self.check_guard(guard)?;
         let index = channel as usize;
         let Some(Geometry { entry, view, .. }) = self.map.geometry(guard, index)? else {
-            return Err(invalid(format!("channel {channel} doesn't exist")));
+            return Err(self.channel_not_found(channel));
         };
         for process in 0..MAX_PROCESSES {
             let Some(owner) = self.map.owner_of(process) else {
@@ -351,7 +408,10 @@ impl RegionCore {
 
         // Retire before acknowledging anything. A retry after an interrupted
         // removal must never acknowledge the same chunk entries twice.
+        // This also frees the name.
+        failpoint!("channel.removing");
         entry.ext.state.store(channel_state::FREE, Ordering::Release);
+        failpoint!("channel.removed");
         for position in head..tail {
             // SAFETY: the slot lies in one of the still exclusively held rings.
             let slot = unsafe { &*view.slot(position) };
@@ -375,7 +435,70 @@ impl RegionCore {
 }
 
 impl Region {
+    /// Every channel, in order of number, without opening any. Leaves out channels whose
+    /// metadata is corrupt.
+    pub fn list_channels(&self) -> io::Result<Vec<ChannelStatus>> {
+        let guard = self.lock_admin()?;
+        let channels = (0..MAX_CHANNELS).filter_map(|channel| {
+            let Geometry { entry, view, .. } = self.map.geometry(&guard, channel).ok()??;
+            // SAFETY: geometry checked the entry, and the table stays mapped.
+            let entry = unsafe { &*entry };
+            // Head first: it never passes the tail, so head <= tail in what we return.
+            let head = entry.head.load(Ordering::Acquire);
+            let tail = tail_position(entry.tail.load(Ordering::Acquire));
+            // `geometry` checked that the current ring starts at or before `tail`.
+            let in_old_ring = view.start.saturating_sub(head);
+            let capacity = view.current.capacity;
+            let name = self.map.channel_name(&guard, channel);
+            Some(ChannelStatus { id: channel as u32, name, capacity, head, tail, in_old_ring })
+        });
+        Ok(channels.collect())
+    }
+
+    /// Make sure that a channel has at least `capacity` slots (a power of two), while programs use
+    /// it. Returns the capacity that it has now. No message is lost, moved or reordered.
+    ///
+    /// The memory of the smaller ring stays taken until the channel is removed or the region is
+    /// reset. Fails with [`DmxpError::GrowthPending`] while messages from before the previous growth
+    /// are unread or being received.
+    ///
+    /// Senders wait while the new slots are numbered: well under a millisecond for a few thousand.
+    /// If this process is stopped meanwhile, they fail with `TimedOut` after 10 seconds.
+    pub fn grow_channel(&self, channel: impl Into<ChannelKey>, capacity: usize) -> io::Result<usize> {
+        let mut guard = self.lock_admin()?;
+        let channel = self.existing_channel(&guard, channel.into())?;
+        self.grow_channel_locked(&mut guard, channel, capacity)
+    }
+
+    /// Remove a channel, its name and whatever messages it still holds.
+    ///
+    /// Fails with [`DmxpError::Busy`] if any handle in this process, or any other process that
+    /// may be alive, has it open.
+    pub fn remove_channel(&self, channel: impl Into<ChannelKey>) -> io::Result<()> {
+        let mut guard = self.lock_admin()?;
+        let channel = self.existing_channel(&guard, channel.into())?;
+        self.remove_channel_locked(&mut guard, channel)
+    }
+
+    /// Open a channel for sending or receiving, creating it if it's missing. Returns its number too.
+    ///
+    /// With `capacity`, the channel has at least that many slots afterwards: a smaller one grows.
+    /// Fails with [`DmxpError::ChannelHasName`] if `key` is the number of a channel with a name.
+    pub(crate) fn use_channel(
+        self: &Arc<Self>,
+        key: &ChannelKey,
+        capacity: Option<usize>,
+        role: Role,
+    ) -> io::Result<(u32, RingBuffer)> {
+        // One lock for all steps, so nobody can remove the channel in between.
+        let mut guard = self.lock_admin()?;
+        let channel = self.ensure_channel(&mut guard, key, capacity)?;
+        let ring = self.ring(&mut guard, channel, role)?;
+        Ok((channel, ring.ok_or_else(|| self.channel_not_found(channel))?))
+    }
+
     /// Open a ring, keeping its channel registered as a consumer until the last clone drops.
+    #[doc(hidden)]
     pub fn view_channel(self: &Arc<Self>, channel: u32) -> io::Result<Option<RingBuffer>> {
         let mut guard = self.lock_admin()?;
         self.ring(&mut guard, channel, Role::Consumer)
@@ -402,6 +525,7 @@ impl Region {
     }
 
     /// Mark an existing channel as open by this process.
+    #[doc(hidden)]
     pub fn open_channel(
         self: &Arc<Self>,
         guard: &mut AdminGuard,

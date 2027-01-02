@@ -2,7 +2,7 @@
 //!
 //! Refuses while a live process has it open, unless given `force`. `tests_py/feature.py` uses it.
 
-use dmxp_mpmc::Core::region::{Region, RegionName};
+use dmxp::Core::region::{Region, RegionName};
 
 fn main() {
     let force = std::env::args().nth(1).as_deref() == Some("force");

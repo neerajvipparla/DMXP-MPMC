@@ -8,8 +8,8 @@
 mod common;
 
 use common::isolated_default_region;
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use std::thread;
 use std::time::Duration;
 
@@ -54,10 +54,9 @@ fn run_producer_process() {
         .expect("Failed to create channel");
 
     // Build producer
-    let producer: Producer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID)
-        .with_capacity(TEST_CAPACITY)
-        .build_producer()
+    let producer: Producer = ChannelBuilder::new(TEST_CHANNEL_ID)
+        .capacity(TEST_CAPACITY)
+        .producer()
         .expect("Failed to build producer");
 
     // Send large messages that will overflow
@@ -87,10 +86,9 @@ fn run_consumer_process() -> bool {
     thread::sleep(Duration::from_millis(100)); // Give producer time to create
 
     // Build consumer
-    let consumer: Consumer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID)
-        .with_capacity(TEST_CAPACITY)
-        .build_consumer()
+    let consumer: Consumer = ChannelBuilder::new(TEST_CHANNEL_ID)
+        .capacity(TEST_CAPACITY)
+        .consumer()
         .expect("Failed to build consumer");
 
     // Read the messages
@@ -99,7 +97,7 @@ fn run_consumer_process() -> bool {
     const MAX_ATTEMPTS: usize = 20;
 
     while received_count < NUM_MESSAGES && attempts < MAX_ATTEMPTS {
-        match consumer.receive() {
+        match consumer.try_receive() {
             Ok(Some(data)) => {
                 // Verify message structure
                 assert_eq!(data.len(), OVERFLOW_SIZE, "Incorrect message size");
@@ -142,23 +140,21 @@ fn test_same_process_overflow() {
         .create_channel(TEST_CAPACITY, Some(TEST_CHANNEL_ID + 1))
         .expect("Failed to create channel");
 
-    let producer: Producer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID + 1)
-        .with_capacity(TEST_CAPACITY)
-        .build_producer()
+    let producer: Producer = ChannelBuilder::new(TEST_CHANNEL_ID + 1)
+        .capacity(TEST_CAPACITY)
+        .producer()
         .expect("Failed to build producer");
 
-    let consumer: Consumer = ChannelBuilder::new()
-        .with_channel_id(TEST_CHANNEL_ID + 1)
-        .with_capacity(TEST_CAPACITY)
-        .build_consumer()
+    let consumer: Consumer = ChannelBuilder::new(TEST_CHANNEL_ID + 1)
+        .capacity(TEST_CAPACITY)
+        .consumer()
         .expect("Failed to build consumer");
 
     // Test with a large message
     let data = vec![0x42u8; OVERFLOW_SIZE];
     producer.send(&data).expect("Failed to send");
 
-    let received = consumer.receive()
+    let received = consumer.try_receive()
         .expect("Failed to receive")
         .expect("No message available");
     assert_eq!(received.len(), OVERFLOW_SIZE);

@@ -1,14 +1,14 @@
 //! Helpers shared by the `ring_*` tests.
 #![allow(dead_code)]
 
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::Region;
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::Region;
 
 #[path = "../common/mod.rs"]
 mod common;
-use dmxp_mpmc::MPMC::Buffer::layout::ChannelEntry;
-use dmxp_mpmc::MPMC::Buffer::{RingBuffer, Slot};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::MPMC::Buffer::layout::ChannelEntry;
+use dmxp::MPMC::Buffer::{RingBuffer, Slot};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use sfb::PinnedBlobStore;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
@@ -46,18 +46,17 @@ impl Channel {
     }
 
     fn builder(&self) -> ChannelBuilder {
-        ChannelBuilder::new()
-            .with_region(self.region.region().name())
-            .with_buffer_size(REGION_SIZE)
-            .with_channel_id(self.id)
+        ChannelBuilder::new(self.id)
+            .region(self.region.region().name())
+            .region_size(REGION_SIZE)
     }
 
     pub fn producer(&self) -> Producer {
-        self.builder().build_producer().expect("producer")
+        self.builder().producer().expect("producer")
     }
 
     pub fn consumer(&self) -> Consumer {
-        self.builder().build_consumer().expect("consumer")
+        self.builder().consumer().expect("consumer")
     }
 
     pub fn entry(&self) -> &ChannelEntry {

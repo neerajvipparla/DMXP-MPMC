@@ -1,4 +1,4 @@
-//! Layout version 3 of the shared-memory region.
+//! Layout version 4 of the shared-memory region.
 //!
 //! ```text
 //! [GlobalHeader]        98,432 B   header fields, then 256 ChannelEntry
@@ -6,6 +6,7 @@
 //! [ClaimCell × 1,024]   128 KB     what each thread is claiming right now
 //! [RecoveryLog]         128 B      the repair in progress after a crash
 //! [reserved]            896 B      zeroed, for later versions of this layout
+//! [ChannelInfo × 256]   32 KB      channel names
 //! [channel bands …]                arrays of Slot
 //! ```
 //!
@@ -20,7 +21,7 @@ use super::Buffer::Slot;
 pub const MAGIC_NUMBER: u64 = 0x444D58505F4D454D;
 
 /// Version of the layout in this file.
-pub const LAYOUT_VERSION: u32 = 3;
+pub const LAYOUT_VERSION: u32 = 4;
 
 /// The maximum number of channels that can be configured in the shared memory region.
 /// This must be a constant to allow for a fixed-size array in the GlobalHeader.
@@ -34,6 +35,9 @@ pub const MAX_CLAIM_CELLS: usize = 1024;
 
 /// Longest region name, in bytes.
 pub const MAX_REGION_NAME: usize = 40;
+
+/// Longest channel name, in bytes.
+pub const MAX_CHANNEL_NAME: usize = 64;
 
 /// Byte offset of the process table.
 pub const PROCESS_TABLE_OFFSET: usize = size_of::<GlobalHeader>();
@@ -49,8 +53,11 @@ pub const RECOVERY_LOG_OFFSET: usize =
 /// Byte offset of the zeroed area kept for later additions.
 pub const RESERVED_OFFSET: usize = RECOVERY_LOG_OFFSET + size_of::<RecoveryLog>();
 
+/// Byte offset of the `ChannelInfo` table.
+pub const CHANNEL_INFO_OFFSET: usize = RECOVERY_LOG_OFFSET + 1024;
+
 /// Byte offset of the first channel band, and so the smallest possible region.
-pub const DATA_OFFSET: usize = RECOVERY_LOG_OFFSET + 1024;
+pub const DATA_OFFSET: usize = CHANNEL_INFO_OFFSET + MAX_CHANNELS * size_of::<ChannelInfo>();
 
 /// Offsets of the two spare words in every `Slot`, used by at-least-once channels:
 /// the holder's `OwnerId`, then the delivery state. They are zero in a new channel.
@@ -355,6 +362,25 @@ pub struct RecoveryLog {
     pub _reserved: [u64; 7],
 }
 
+/// What a channel is called. Written only under `admin.lock`, before the channel becomes
+/// `ACTIVE`, and means nothing unless the channel is. So a name exists exactly as long as its
+/// channel, wherever a process dies.
+///
+/// Sending and receiving never read it.
+#[repr(C, align(128))]
+#[derive(Clone, Copy)]
+pub struct ChannelInfo {
+    /// Bytes of `name` in use. 0 = the channel has only a number.
+    pub name_len: u32,
+    pub _reserved: u32,
+    /// UTF-8, padded with zeros.
+    pub name: [u8; MAX_CHANNEL_NAME],
+    /// For message schemas. Zero, and not read.
+    pub schema: [u8; 32],
+    /// For at-least-once delivery. Zero, and not read.
+    pub delivery: [u64; 3],
+}
+
 // Every process must agree on these, whatever compiler built it.
 const _: () = {
     assert!(size_of::<Slot>() == 1088);
@@ -447,10 +473,18 @@ const _: () = {
     assert!(offset_of!(RecoveryLog, last_full_search_ns) == 56);
     assert!(offset_of!(RecoveryLog, freed_chunks) == 64);
 
+    assert!(size_of::<ChannelInfo>() == 128);
+    assert!(offset_of!(ChannelInfo, name_len) == 0);
+    assert!(offset_of!(ChannelInfo, _reserved) == 4);
+    assert!(offset_of!(ChannelInfo, name) == 8);
+    assert!(offset_of!(ChannelInfo, schema) == 72);
+    assert!(offset_of!(ChannelInfo, delivery) == 104);
+
     assert!(PROCESS_TABLE_OFFSET == 98_432);
     assert!(CLAIM_TABLE_OFFSET == 114_816);
     assert!(RECOVERY_LOG_OFFSET == 245_888);
     assert!(RESERVED_OFFSET == 246_016);
-    assert!(DATA_OFFSET == 246_912);
+    assert!(CHANNEL_INFO_OFFSET == 246_912);
+    assert!(DATA_OFFSET == 279_680);
     assert!(DATA_OFFSET % 128 == 0);
 };

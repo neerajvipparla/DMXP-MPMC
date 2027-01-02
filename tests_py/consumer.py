@@ -20,11 +20,11 @@ def drain(channel_id, limit):
     with consumer:
         count = 0
         while count < limit:
-            received = consumer.receive(timeout=0)
-            if received is None:
+            message = consumer.try_receive()
+            if message is None:
                 break
             if count < 5:
-                print(f"  [{count}] {received[0][:80].decode('utf-8', 'replace')}")
+                print(f"  [{count}] {message.data[:80].decode('utf-8', 'replace')}")
             count += 1
     return count
 

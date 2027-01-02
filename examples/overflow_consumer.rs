@@ -1,7 +1,7 @@
 /// Example consumer that receives large overflow messages
 /// Run overflow_producer first, then run this in another terminal
 
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use std::thread;
 use std::time::Duration;
 
@@ -15,11 +15,10 @@ fn main() {
     thread::sleep(Duration::from_secs(1));
 
     println!("Creating consumer...");
-    let consumer = ChannelBuilder::new()
-        .with_channel_id(99)
-        .with_capacity(16)
-        .with_buffer_size(2 * 1024 * 1024) // 2MB
-        .build_consumer()
+    let consumer = ChannelBuilder::new(99)
+        .capacity(16)
+        .region_size(2 * 1024 * 1024) // 2MB
+        .consumer()
         .expect("Failed to build consumer");
 
     println!("Consumer ready. Waiting for messages...");
@@ -32,7 +31,7 @@ fn main() {
     for i in 0..NUM_MESSAGES {
         println!("Waiting for message {}...", i);
 
-        match consumer.receive_blocking() {
+        match consumer.receive() {
             Ok(data) => {
                 // Verify the message
                 if data.len() != MESSAGE_SIZE {

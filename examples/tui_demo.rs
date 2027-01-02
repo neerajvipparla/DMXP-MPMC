@@ -9,7 +9,7 @@
 ///   1 — medium messages (5 MB), medium rate → triggers SFU overflow
 ///   2 — large messages (20 MB), slower rate → heavy SFU usage
 ///   3 — huge messages (30 MB), low rate → maximum SFU stress
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -69,54 +69,46 @@ fn main() -> std::io::Result<()> {
     let ch3_sent = Arc::new(AtomicU64::new(0));
 
     // Build producers
-    let p0 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(0)
-        .with_capacity(1024)
-        .build_producer()?;
+    let p0 = ChannelBuilder::new(0)
+        .region_size(SHM_SIZE)
+        .capacity(1024)
+        .producer()?;
 
-    let p1 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(1)
-        .with_capacity(128)
-        .build_producer()?;
+    let p1 = ChannelBuilder::new(1)
+        .region_size(SHM_SIZE)
+        .capacity(128)
+        .producer()?;
 
-    let p2 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(2)
-        .with_capacity(64)
-        .build_producer()?;
+    let p2 = ChannelBuilder::new(2)
+        .region_size(SHM_SIZE)
+        .capacity(64)
+        .producer()?;
 
-    let p3 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(3)
-        .with_capacity(32)
-        .build_producer()?;
+    let p3 = ChannelBuilder::new(3)
+        .region_size(SHM_SIZE)
+        .capacity(32)
+        .producer()?;
 
     // Build consumers
-    let c0 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(0)
-        .with_capacity(1024)
-        .build_consumer()?;
+    let c0 = ChannelBuilder::new(0)
+        .region_size(SHM_SIZE)
+        .capacity(1024)
+        .consumer()?;
 
-    let c1 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(1)
-        .with_capacity(128)
-        .build_consumer()?;
+    let c1 = ChannelBuilder::new(1)
+        .region_size(SHM_SIZE)
+        .capacity(128)
+        .consumer()?;
 
-    let c2 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(2)
-        .with_capacity(64)
-        .build_consumer()?;
+    let c2 = ChannelBuilder::new(2)
+        .region_size(SHM_SIZE)
+        .capacity(64)
+        .consumer()?;
 
-    let c3 = ChannelBuilder::new()
-        .with_buffer_size(SHM_SIZE)
-        .with_channel_id(3)
-        .with_capacity(32)
-        .build_consumer()?;
+    let c3 = ChannelBuilder::new(3)
+        .region_size(SHM_SIZE)
+        .capacity(32)
+        .consumer()?;
 
     println!("✓ All channels ready. Starting traffic generation...\n");
 
@@ -126,7 +118,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let msg = vec![0x01u8; SMALL_SIZE];
         while !s0.load(Ordering::Relaxed) {
-            if sent(0, p0.send(&msg)) {
+            if sent(0, p0.try_send(&msg)) {
                 counter0.fetch_add(1, Ordering::Relaxed);
             }
             thread::sleep(Duration::from_millis(10));
@@ -140,7 +132,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s1.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if sent(1, p1.send(&msg)) {
+            if sent(1, p1.try_send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter1.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch1] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -157,7 +149,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s2.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if sent(2, p2.send(&msg)) {
+            if sent(2, p2.try_send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter2.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch2] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -174,7 +166,7 @@ fn main() -> std::io::Result<()> {
         let start = Instant::now();
         while !s3.load(Ordering::Relaxed) {
             let send_start = Instant::now();
-            if sent(3, p3.send(&msg)) {
+            if sent(3, p3.try_send(&msg)) {
                 let elapsed = send_start.elapsed();
                 let count = counter3.fetch_add(1, Ordering::Relaxed) + 1;
                 println!("[Ch3] Sent message #{} ({}) in {:?} | Runtime: {:?}",
@@ -188,7 +180,7 @@ fn main() -> std::io::Result<()> {
     let s0 = stop.clone();
     thread::spawn(move || {
         while !s0.load(Ordering::Relaxed) {
-            let _ = c0.receive();
+            let _ = c0.try_receive();
             thread::sleep(Duration::from_micros(100));
         }
     });
@@ -197,7 +189,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let mut count = 0u64;
         while !s1.load(Ordering::Relaxed) {
-            if let Ok(Some(data)) = c1.receive() {
+            if let Ok(Some(data)) = c1.try_receive() {
                 count += 1;
                 println!("[Ch1] Consumed message #{} ({} bytes)", count, data.len());
             }
@@ -209,7 +201,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let mut count = 0u64;
         while !s2.load(Ordering::Relaxed) {
-            if let Ok(Some(data)) = c2.receive() {
+            if let Ok(Some(data)) = c2.try_receive() {
                 count += 1;
                 println!("[Ch2] Consumed message #{} ({} bytes)", count, data.len());
             }
@@ -221,7 +213,7 @@ fn main() -> std::io::Result<()> {
     thread::spawn(move || {
         let mut count = 0u64;
         while !s3.load(Ordering::Relaxed) {
-            if let Ok(Some(data)) = c3.receive() {
+            if let Ok(Some(data)) = c3.try_receive() {
                 count += 1;
                 println!("[Ch3] Consumed message #{} ({} bytes)", count, data.len());
             }

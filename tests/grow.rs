@@ -6,11 +6,11 @@ mod common;
 use common::{checked_id, read_log, until, TestChild, TestRegion, MB, PATIENCE};
 #[cfg(debug_assertions)]
 use common::NoSweeps;
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::Core::region::{ChannelCounters, ChannelInfo, Region};
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
-use dmxp_mpmc::MPMC::{ChannelBuilder, Consumer, Producer};
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::Core::region::{ChannelCounters, ChannelStatus, Region};
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::layout::{ChannelEntry, GlobalHeader};
+use dmxp::MPMC::{ChannelBuilder, Consumer, Producer};
 use serial_test::serial;
 use std::collections::HashMap;
 use std::io;
@@ -44,8 +44,8 @@ impl Setup {
 
     fn over(region: TestRegion, size: usize, capacity: usize) -> Self {
         let mine = Region::open(&region.0, size).unwrap();
-        let producer = builder(&region, 0).with_capacity(capacity).build_producer().unwrap();
-        let consumer = builder(&region, 0).build_consumer().unwrap();
+        let producer = builder(&region, 0).capacity(capacity).producer().unwrap();
+        let consumer = builder(&region, 0).consumer().unwrap();
         Self { producer, consumer, mine, capacity, region }
     }
 
@@ -81,7 +81,7 @@ impl Setup {
     }
 
     /// Takes `admin.lock`, so it waits for a growth and finishes that of a dead process.
-    fn info(&self) -> ChannelInfo {
+    fn info(&self) -> ChannelStatus {
         let info = self.mine.list_channels().unwrap().into_iter().find(|c| c.id == 0).unwrap();
         assert!(info.head <= info.tail && info.tail < 1 << 40, "implausible cursors: {info:?}");
         info
@@ -106,7 +106,7 @@ impl Setup {
 
     /// Send message `n` now. False if the channel is full.
     fn try_send(&self, n: u32, length: usize) -> bool {
-        match self.producer.send(message(n, length)) {
+        match self.producer.try_send(message(n, length)) {
             Ok(()) => true,
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => false,
             Err(err) => panic!("send {n}: {err}"),
@@ -133,13 +133,13 @@ impl Setup {
     /// The next messages, each at the first attempt: they were sent, so they are there.
     fn expect(&self, numbers: std::ops::Range<u32>, length: usize) {
         for n in numbers {
-            let got = self.consumer.receive().unwrap();
+            let got = self.consumer.try_receive().unwrap();
             assert!(got == Some(message(n, length)), "expected message {n}, got {}", describe(&got));
         }
     }
 
     fn expect_empty(&self) {
-        let got = self.consumer.receive().unwrap();
+        let got = self.consumer.try_receive().unwrap();
         assert!(got.is_none(), "an extra message: {}", describe(&got));
     }
 
@@ -163,14 +163,14 @@ impl Setup {
         let info = self.info();
         assert_eq!((info.capacity, info.tail - info.head), (capacity, 0), "{context}");
         self.mine.recover().unwrap();
-        let busy = |state: &_| !matches!(state, dmxp_mpmc::Core::region::claims::CellState::Idle { .. });
+        let busy = |state: &_| !matches!(state, dmxp::Core::region::claims::CellState::Idle { .. });
         assert_eq!(self.mine.claim_cells().filter(|(_, state)| busy(state)).count(), 0, "{context}");
         assert_eq!(self.waiters(), 0, "{context}");
     }
 }
 
 fn builder(region: &TestRegion, channel: u32) -> ChannelBuilder {
-    ChannelBuilder::new().with_region(&region.0).with_buffer_size(SIZE).with_channel_id(channel)
+    ChannelBuilder::new(channel).region(&region.0).region_size(SIZE)
 }
 
 /// Message `n`, the same bytes over and over, so that a torn or mixed one shows.
@@ -194,7 +194,7 @@ type Received = (io::Result<Vec<u8>>, Instant);
 fn receive_blocking(consumer: &Consumer) -> mpsc::Receiver<Received> {
     let (consumer, (tx, rx)) = (consumer.clone(), mpsc::channel());
     std::thread::spawn(move || {
-        let result = consumer.receive_blocking();
+        let result = consumer.receive();
         drop(consumer);
         let _ = tx.send((result, Instant::now()));
     });
@@ -320,7 +320,7 @@ fn each_error_of_the_contract_leaves_the_channel_alone() {
     for channel in [1, 99, 1 << 20, u32::MAX] {
         let err = allocator.grow_channel(channel, 16).expect_err("no such channel");
         assert!(
-            matches!(DmxpError::from_io(&err), Some(DmxpError::ChannelNotFound { channel: c, .. }) if *c == channel),
+            matches!(DmxpError::from_io(&err), Some(DmxpError::ChannelNotFound { channel: c, .. }) if *c == channel.into()),
             "{channel}: {err:?}"
         );
     }
@@ -335,9 +335,9 @@ fn each_error_of_the_contract_leaves_the_channel_alone() {
     // The same through the region, with the lock held.
     {
         let mut guard = setup.mine.lock_admin().unwrap();
-        let err = setup.mine.grow_channel(&mut guard, 0, 3).unwrap_err();
+        let err = setup.mine.grow_channel_locked(&mut guard, 0, 3).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(setup.mine.grow_channel(&mut guard, 0, 16).unwrap(), 16);
+        assert_eq!(setup.mine.grow_channel_locked(&mut guard, 0, 16).unwrap(), 16);
     }
     setup.refused(32);
     setup.expect(0..3, 12);
@@ -452,7 +452,7 @@ fn the_search_for_leftovers_looks_at_both_rings() {
     assert!(setup.mine.store().shared_stats().sealed_chunks >= 2);
     assert_eq!(setup.mine.free_leftovers().unwrap(), 0, "freed a chunk with an unread message");
     for byte in 1..=3 {
-        assert!(setup.consumer.receive().unwrap() == Some(big(byte)), "message {byte}");
+        assert!(setup.consumer.try_receive().unwrap() == Some(big(byte)), "message {byte}");
     }
     assert_eq!(setup.unacknowledged(), 0);
 }
@@ -464,7 +464,7 @@ fn batches_cross_a_growth() {
     let batch = |numbers: std::ops::Range<u32>| {
         let messages: Vec<_> = numbers.map(|n| message(n, if n % 3 == 0 { LARGE } else { 12 })).collect();
         let slices: Vec<&[u8]> = messages.iter().map(Vec::as_slice).collect();
-        setup.producer.send_batch(&slices)
+        setup.producer.try_send_batch(&slices)
     };
     let expect = |numbers: std::ops::Range<u32>| {
         for n in numbers {
@@ -519,8 +519,8 @@ fn peek_crosses_a_growth() {
 fn a_receiver_is_still_told_when_the_producers_are_gone() {
     let Setup { producer, consumer: _keep, mine, region, .. } = Setup::new("gone", 4);
     let consumer = builder(&region, 0)
-        .with_disconnect_after(Some(Duration::from_millis(200)))
-        .build_consumer()
+        .disconnect_after(Duration::from_millis(200))
+        .consumer()
         .unwrap();
     producer.send([1]).unwrap();
     SharedMemoryAllocator::from_region(Arc::clone(&mine)).grow_channel(0, 8).unwrap();
@@ -540,21 +540,21 @@ fn a_receiver_is_still_told_when_the_producers_are_gone() {
 fn other_channels_are_unaffected() {
     let setup = Setup::new("others", 4);
     let open = |id| {
-        let producer = builder(&setup.region, id).with_capacity(4).build_producer().unwrap();
-        (producer, builder(&setup.region, id).build_consumer().unwrap())
+        let producer = builder(&setup.region, id).capacity(4).producer().unwrap();
+        (producer, builder(&setup.region, id).consumer().unwrap())
     };
     let fill = |(producer, _): &(Producer, Consumer), tag: u32, count: u32| {
         for n in 0..count {
             producer.send(message(tag + n, 900)).unwrap();
         }
-        let full = producer.send(message(0, 900)).unwrap_err();
+        let full = producer.try_send(message(0, 900)).unwrap_err();
         assert_eq!(full.kind(), io::ErrorKind::WouldBlock);
     };
     let drain = |(_, consumer): &(Producer, Consumer), tag: u32, count: u32| {
         for n in 0..count {
-            assert!(consumer.receive().unwrap() == Some(message(tag + n, 900)), "message {}", tag + n);
+            assert!(consumer.try_receive().unwrap() == Some(message(tag + n, 900)), "message {}", tag + n);
         }
-        assert_eq!(consumer.receive().unwrap(), None);
+        assert_eq!(consumer.try_receive().unwrap(), None);
     };
     let one = open(1);
     fill(&one, 100, 4);
@@ -623,7 +623,7 @@ fn handles_of_another_process_follow_without_being_reopened() {
     for byte in 5..=12 {
         assert_eq!(child.ok(&format!("send {byte} 10")), "ok", "message {byte}");
     }
-    assert!(child.ask("send 13 10").starts_with("error WouldBlock"));
+    assert_eq!(child.ask("send 13 10"), "error ChannelFull");
     for byte in 1..=12 {
         assert_eq!(child.ask("receive"), format!("{byte} 10"));
     }
@@ -687,7 +687,7 @@ fn cloned_handles_on_many_threads_lose_nothing() {
             std::thread::spawn(move || {
                 for n in 0..EACH {
                     let data = message((sender << 24) | n, if n % 97 == 0 { LARGE } else { 12 });
-                    while let Err(err) = producer.send(&data) {
+                    while let Err(err) = producer.try_send(&data) {
                         assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
                         assert!(Instant::now() < deadline, "the channel stays full");
                         std::thread::yield_now();
@@ -834,7 +834,7 @@ fn a_sender_blocked_on_a_full_channel_gets_on_when_the_dead_growers_work_is_fini
         let sender = std::thread::spawn(move || {
             let start = Instant::now();
             loop {
-                match producer.send(message(4, 12)) {
+                match producer.try_send(message(4, 12)) {
                     Ok(()) => return tx.send(()).unwrap(),
                     Err(err) => assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}"),
                 }
@@ -975,7 +975,7 @@ fn while_a_grower_is_paused_old_messages_arrive_and_senders_wait() {
         if there == "ok" {
             expected.push(vec![7; 10]);
         }
-        let mut got: Vec<_> = std::iter::from_fn(|| setup.consumer.receive().unwrap()).collect();
+        let mut got: Vec<_> = std::iter::from_fn(|| setup.consumer.try_receive().unwrap()).collect();
         got.sort();
         expected.sort();
         assert_eq!(got, expected, "{step}: {here:?}, {there}");
@@ -1179,7 +1179,7 @@ fn a_sender_paused_before_its_claim_sends_into_the_new_ring() {
             assert_eq!(child.answer(), "ok", "{context}");
             setup.expect(0..others, 12);
             for _ in 0..copies {
-                let got = setup.consumer.receive().unwrap().expect(&context);
+                let got = setup.consumer.try_receive().unwrap().expect(&context);
                 assert_eq!(got[0], 7, "{context}");
             }
             drop(child);
@@ -1423,11 +1423,11 @@ fn growing_under_load_with_random_kills_loses_only_what_is_counted() {
         // Nobody is left. What is queued must come out, and then the channel must work.
         let mut rest = Vec::new();
         until("room for the last message", || {
-            match setup.producer.send(marker.to_le_bytes()) {
+            match setup.producer.try_send(marker.to_le_bytes()) {
                 Ok(()) => return Some(()),
                 Err(err) => assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}"),
             }
-            if let Some(message) = setup.consumer.receive().unwrap() {
+            if let Some(message) = setup.consumer.try_receive().unwrap() {
                 rest.push(checked_id(&message));
             }
             None

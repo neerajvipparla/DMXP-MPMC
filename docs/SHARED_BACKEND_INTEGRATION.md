@@ -80,7 +80,7 @@ Some leftovers have to wait:
 | Setting | Value |
 |---|---|
 | Chunk size | 32 MB |
-| Chunks at once | 32, or `ChannelBuilder::with_max_store_chunks` when the region is created (Rust only) |
+| Chunks at once | 32, or `ChannelBuilder::max_store_chunks` when the region is created (Rust only) |
 | Expiry | never |
 | Largest message | 32 MB minus 384 bytes |
 

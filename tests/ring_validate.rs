@@ -5,8 +5,8 @@ use std::io;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
-use dmxp_mpmc::DmxpError;
-use dmxp_mpmc::MPMC::Buffer::Slot;
+use dmxp::DmxpError;
+use dmxp::MPMC::Buffer::Slot;
 use ring_support::{within, Channel};
 use serial_test::serial;
 use sfb::OverflowHandle;
@@ -30,10 +30,10 @@ fn damaged(size: usize, damage: impl Fn(&mut Slot) + Send + 'static) -> DmxpErro
                 DmxpError::from_io(&e).expect("a specific error").clone()
             };
             let peeked = specific(c.peek().unwrap_err());
-            let received = specific(c.receive().unwrap_err());
+            let received = specific(c.try_receive().unwrap_err());
             assert_eq!(peeked, received);
-            assert_eq!(c.receive().unwrap().unwrap(), b"next", "round {round}");
-            assert!(c.receive().unwrap().is_none());
+            assert_eq!(c.try_receive().unwrap().unwrap(), b"next", "round {round}");
+            assert!(c.try_receive().unwrap().is_none());
             error = Some(received);
         }
         error.unwrap()
@@ -91,9 +91,9 @@ fn blocking_and_timed_receives_report_it_too() {
             unsafe { (*ch.slot(i)).meta.payload_len = 5000 };
         }
         p.send(b"good").unwrap();
-        assert!(c.receive_blocking().is_err());
+        assert!(c.receive().is_err());
         assert!(c.receive_timeout(std::time::Duration::from_secs(1)).is_err());
-        assert_eq!(c.receive_blocking().unwrap(), b"good");
+        assert_eq!(c.receive().unwrap(), b"good");
     });
 }
 
@@ -106,11 +106,11 @@ fn empty_messages_round_trip() {
         p.send(b"").unwrap();
         p.send_batch(&[b"", b"x", b""]).unwrap();
         for expected in [&b""[..], b"", b"x", b""] {
-            let (meta, data) = c.receive_with_meta().unwrap().unwrap();
+            let (meta, data) = c.try_receive_with_meta().unwrap().unwrap();
             assert_eq!(data, expected);
             assert_eq!(meta.payload_len as usize, expected.len());
         }
-        assert!(c.receive().unwrap().is_none());
+        assert!(c.try_receive().unwrap().is_none());
     });
 }
 
@@ -130,17 +130,17 @@ fn a_slot_number_from_the_future_is_an_error_and_not_an_endless_wait() {
             let (p, c) = (ch.producer(), ch.consumer());
             for _ in 0..2 {
                 p.send(b"x").unwrap();
-                c.receive().unwrap().unwrap();
+                c.try_receive().unwrap().unwrap();
             }
             unsafe { (*ch.slot(2)).sequence.store(sequence, SeqCst) };
             // More than once: nothing is skipped, and no slot is claimed.
             for _ in 0..2 {
                 assert_damaged(c.peek());
                 assert_damaged(c.peek_timeout(Duration::from_secs(1)));
-                assert_damaged(c.peek_blocking());
-                assert_damaged(c.receive());
+                assert_damaged(c.peek_timeout(Duration::MAX));
+                assert_damaged(c.try_receive());
                 assert_damaged(c.receive_timeout(Duration::from_secs(1)));
-                assert_damaged(c.receive_blocking());
+                assert_damaged(c.receive());
                 assert_damaged(p.send(b"y"));
                 assert_damaged(p.send(&[0; 5000]));
                 assert_damaged(p.send_batch(&[b"y", b"z"]));
@@ -161,8 +161,8 @@ fn a_batch_notices_a_damaged_slot_further_on() {
         assert_damaged(p.send_batch(&[b"y", b"z"]));
         // The slot before it is fine.
         p.send(b"y").unwrap();
-        assert_eq!(ch.consumer().receive().unwrap().unwrap(), b"y");
-        assert_damaged(ch.consumer().receive());
+        assert_eq!(ch.consumer().try_receive().unwrap().unwrap(), b"y");
+        assert_damaged(ch.consumer().try_receive());
     });
 }
 
@@ -174,11 +174,11 @@ fn a_damaged_channel_can_be_removed() {
         let ch = Channel::new(CAPACITY);
         let (p, c) = (ch.producer(), ch.consumer());
         unsafe { (*ch.slot(0)).sequence.store(9, SeqCst) };
-        assert_damaged(c.receive());
+        assert_damaged(c.try_receive());
         drop((p, c));
         ch.region.remove_channel(0).unwrap();
         ch.region.create_channel(CAPACITY, Some(0)).unwrap();
         ch.producer().send(b"new").unwrap();
-        assert_eq!(ch.consumer().receive().unwrap().unwrap(), b"new");
+        assert_eq!(ch.consumer().try_receive().unwrap().unwrap(), b"new");
     });
 }

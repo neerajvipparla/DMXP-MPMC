@@ -1,9 +1,9 @@
 mod common;
 
 use common::isolated_default_region;
-use dmxp_mpmc::Core::alloc::SharedMemoryAllocator;
-use dmxp_mpmc::MPMC::Buffer::layout::DATA_OFFSET;
-use dmxp_mpmc::MPMC::Buffer::RingBuffer;
+use dmxp::Core::alloc::SharedMemoryAllocator;
+use dmxp::MPMC::Buffer::layout::DATA_OFFSET;
+use dmxp::MPMC::Buffer::RingBuffer;
 use serial_test::serial;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};

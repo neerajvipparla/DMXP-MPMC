@@ -3,7 +3,8 @@
 //! [`SharedMemoryAllocator`] is a thin layer over [`Region`], which does the hard parts:
 //! safe startup, locking and tracking who uses what.
 
-use crate::Core::region::{AdminGuard, ChannelInfo, Region, RegionName, Role};
+use crate::ChannelKey;
+use crate::Core::region::{AdminGuard, ChannelStatus, Region, RegionName, Role};
 use crate::MPMC::Buffer::layout::MAX_CHANNELS;
 use crate::MPMC::Buffer::RingBuffer;
 use std::io;
@@ -72,20 +73,17 @@ impl SharedMemoryAllocator {
             .ok_or_else(|| self.region.channel_not_found(channel_id))
     }
 
-    /// Open a channel for sending or receiving. With `create_capacity`, creates it if missing.
+    /// Open a channel for sending or receiving, creating it if it's missing. With `capacity`, a
+    /// smaller channel grows. Fails with `DmxpError::ChannelHasName` if `channel` is the number of
+    /// a channel with a name.
     pub fn open_channel(
         &self,
-        channel_id: u32,
-        create_capacity: Option<usize>,
+        channel: impl Into<ChannelKey>,
+        capacity: Option<usize>,
         role: Role,
     ) -> io::Result<ChannelPartition> {
-        // One lock for both steps, so nobody can remove the channel in between.
-        let mut guard = self.region.lock_admin()?;
-        if let Some(capacity) = create_capacity {
-            self.region.create_channel(&mut guard, capacity, Some(channel_id))?;
-        }
-        self.partition(&mut guard, channel_id, role)?
-            .ok_or_else(|| self.region.channel_not_found(channel_id))
+        let (channel_id, buffer) = self.region.use_channel(&channel.into(), capacity, role)?;
+        Ok(self.wrap(channel_id, buffer))
     }
 
     fn partition(
@@ -95,12 +93,12 @@ impl SharedMemoryAllocator {
         role: Role,
     ) -> io::Result<Option<ChannelPartition>> {
         let view = self.region.ring(guard, channel_id, role)?;
-        Ok(view.map(|buffer| ChannelPartition {
-            capacity: buffer.capacity(),
-            buffer,
-            channel_id,
-            region: Arc::clone(&self.region),
-        }))
+        Ok(view.map(|buffer| self.wrap(channel_id, buffer)))
+    }
+
+    fn wrap(&self, channel_id: u32, buffer: RingBuffer) -> ChannelPartition {
+        let (capacity, region) = (buffer.capacity(), Arc::clone(&self.region));
+        ChannelPartition { buffer, channel_id, capacity, region }
     }
 
     /// Get a channel by ID. `None` if it doesn't exist or its metadata is corrupt.
@@ -110,7 +108,7 @@ impl SharedMemoryAllocator {
     }
 
     /// Every channel, in order of ID, without opening any.
-    pub fn list_channels(&self) -> io::Result<Vec<ChannelInfo>> {
+    pub fn list_channels(&self) -> io::Result<Vec<ChannelStatus>> {
         self.region.list_channels()
     }
 
@@ -126,19 +124,14 @@ impl SharedMemoryAllocator {
             .collect()
     }
 
-    /// Remove a channel and the messages in it. Returns `DmxpError::Busy` if a producer or
-    /// consumer in any process that may be alive has it open.
-    pub fn remove_channel(&self, channel_id: u32) -> io::Result<()> {
-        let mut guard = self.region.lock_admin()?;
-        self.region.remove_channel(&mut guard, channel_id)
+    /// See [`Region::remove_channel`].
+    pub fn remove_channel(&self, channel: impl Into<ChannelKey>) -> io::Result<()> {
+        self.region.remove_channel(channel)
     }
 
-    /// Make sure that a channel has at least `capacity` slots, while programs use it. No message
-    /// is lost or reordered. Returns the capacity that the channel has now. See
-    /// [`RegionCore::grow_channel`](crate::Core::region::RegionCore::grow_channel).
-    pub fn grow_channel(&self, channel_id: u32, capacity: usize) -> io::Result<usize> {
-        let mut guard = self.region.lock_admin()?;
-        self.region.grow_channel(&mut guard, channel_id, capacity)
+    /// See [`Region::grow_channel`].
+    pub fn grow_channel(&self, channel: impl Into<ChannelKey>, capacity: usize) -> io::Result<usize> {
+        self.region.grow_channel(channel, capacity)
     }
 
     /// Bytes in use, including the tables and any gaps left by removed channels. If a

@@ -6,9 +6,9 @@
 mod common;
 
 use common::{checked_id, read_log, TestChild, TestRegion};
-use dmxp_mpmc::Core::region::Region;
-use dmxp_mpmc::MPMC::Buffer::layout::GlobalHeader;
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::Core::region::Region;
+use dmxp::MPMC::Buffer::layout::GlobalHeader;
+use dmxp::MPMC::ChannelBuilder;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::SeqCst;
@@ -44,9 +44,9 @@ fn random_kills_lose_only_what_is_counted() {
     let logs = std::env::temp_dir().join(format!("dmxp_stress_{}", std::process::id()));
     std::fs::create_dir_all(&logs).unwrap();
     let mine = Region::open(&region.0, SIZE).unwrap();
-    let channel = || ChannelBuilder::new().with_region(&region.0).with_capacity(CAPACITY);
-    let producer = channel().build_producer().unwrap();
-    let consumer = channel().build_consumer().unwrap();
+    let channel = || ChannelBuilder::new(0).region(&region.0).capacity(CAPACITY);
+    let producer = channel().producer().unwrap();
+    let consumer = channel().consumer().unwrap();
 
     let mut number = 0;
     let mut start = |sends: bool| {
@@ -92,12 +92,12 @@ fn random_kills_lose_only_what_is_counted() {
         let sending = Instant::now();
         loop {
             // The queue may be full of messages, or of dead consumers' slots.
-            match producer.send(marker.to_le_bytes()) {
+            match producer.try_send(marker.to_le_bytes()) {
                 Ok(()) => break,
                 Err(err) => assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}"),
             }
             assert!(sending.elapsed() < PATIENCE, "the channel is blocked for senders");
-            if let Some(message) = consumer.receive().unwrap() {
+            if let Some(message) = consumer.try_receive().unwrap() {
                 rest.push(checked_id(&message));
             }
         }
@@ -109,7 +109,7 @@ fn random_kills_lose_only_what_is_counted() {
             }
             rest.push(checked_id(&message));
         }
-        assert_eq!(consumer.receive().unwrap(), None);
+        assert_eq!(consumer.try_receive().unwrap(), None);
         received.push(rest);
 
         // Nothing twice, nothing damaged, and in order from each producer to each consumer.
@@ -145,7 +145,7 @@ fn random_kills_lose_only_what_is_counted() {
         assert_eq!(mine.processes().len(), 1);
         // SAFETY: the mapping starts with the header and lives as long as `mine`.
         let waiters = unsafe {
-            let allocator = dmxp_mpmc::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&mine));
+            let allocator = dmxp::Core::alloc::SharedMemoryAllocator::from_region(Arc::clone(&mine));
             (*(allocator.header_ptr() as *const GlobalHeader)).channels[0].waiters.load(SeqCst)
         };
         assert_eq!(waiters, 0);

@@ -1,4 +1,4 @@
-use dmxp_mpmc::MPMC::ChannelBuilder;
+use dmxp::ChannelBuilder;
 use std::env;
 
 fn main() -> std::io::Result<()> {
@@ -11,14 +11,13 @@ fn main() -> std::io::Result<()> {
 
     println!("Blocking Consumer: Connecting to channel {}", channel_id);
 
-    let consumer = ChannelBuilder::new()
-        .with_channel_id(channel_id)
-        .build_consumer()?;
+    let consumer = ChannelBuilder::new(channel_id)
+        .consumer()?;
 
     println!("Blocking Consumer: Waiting for messages...");
 
     loop {
-        match consumer.receive_blocking() {
+        match consumer.receive() {
             Ok(data) => {
                 let msg = String::from_utf8_lossy(&data);
                 println!("Received: {}", msg);

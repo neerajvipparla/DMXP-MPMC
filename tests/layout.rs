@@ -2,8 +2,8 @@
 // These tests assert sizes, alignments, and field offsets for
 // MessageMeta and SlotHeader. They also print the observed values
 // to aid debugging when a mismatch occurs on a given platform.
-// use dmxp_mpmc::MPMC::Buffer::SlotHeader; // Removed
-use dmxp_mpmc::MPMC::Structs::MessageMeta;
+// use dmxp::MPMC::Buffer::SlotHeader; // Removed
+use dmxp::MPMC::Structs::MessageMeta;
 use memoffset::offset_of;
 use std::mem::{align_of, size_of};
 
@@ -49,7 +49,7 @@ fn test_message_meta_layout() {
 
 #[test]
 fn shared_cursors_have_fixed_width_and_offsets() {
-    use dmxp_mpmc::MPMC::Buffer::layout::{ChannelEntry, Cursor};
+    use dmxp::MPMC::Buffer::layout::{ChannelEntry, Cursor};
 
     assert_eq!(size_of::<Cursor>(), 128);
     assert_eq!(align_of::<Cursor>(), 128);

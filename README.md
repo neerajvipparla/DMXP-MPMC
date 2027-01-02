@@ -5,9 +5,9 @@ DMXP is a message queue in shared memory: programs on one machine pass messages 
 [![CI](https://github.com/neerajvipparla/DMXP-MPMC/actions/workflows/ci.yml/badge.svg)](https://github.com/neerajvipparla/DMXP-MPMC/actions/workflows/ci.yml)
 [![Licence](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-blue)](#licence)
 
-It is a Rust library (`dmxp-mpmc`) with a C interface and a Python package (`dmxp`). Any number of processes can send and receive on the same channel, and each message goes to one receiver. It is a beta: read the [limits](#limits) before you use it.
+It is a Rust library (`dmxp`) with a C interface, a Python package and a Go package. Any number of processes can send and receive on the same channel, and each message goes to one receiver. It is a beta: read the [limits](#limits) before you use it.
 
-<img src="docs/diagrams/overview.svg" width="100%" alt="Programs in Rust, C or Go, and Python each load the DMXP library and map the same region of shared memory; there is no server. The region holds, in this order, the header and channel table, the process table, the claim cells, the recovery log, a reserved area and the channel rings. Messages over 921 bytes are kept in a separate shared-memory store made of a control file and 32 MB chunks, and the ring slot holds a handle to them. Lock files outside the region show which processes are alive.">
+<img src="docs/diagrams/overview.svg" width="100%" alt="Programs in Rust, C or Go, and Python each load the DMXP library and map the same region of shared memory; there is no server. The region holds, in this order, the header and channel table, the process table, the claim cells, the recovery log, a reserved area, the channel names and the channel rings. Messages over 921 bytes are kept in a separate shared-memory store made of a control file and 32 MB chunks, and the ring slot holds a handle to them. Lock files outside the region show which processes are alive.">
 
 ## Try it
 
@@ -25,30 +25,28 @@ From the folder that holds both:
 ```sh
 cargo new hello-dmxp
 cd hello-dmxp
-cargo add dmxp-mpmc --path ../DMXP-MPMC
+cargo add dmxp --path ../DMXP-MPMC
 ```
 
 Put this in `src/main.rs` and run `cargo run --release`:
 
 ```rust
-use dmxp_mpmc::MPMC::ChannelBuilder;
-use std::time::Duration;
+use dmxp::{Consumer, Producer};
 
 fn main() -> std::io::Result<()> {
-    // Creates the region and the channel if they don't exist.
-    let producer = ChannelBuilder::new().with_channel_id(7).build_producer()?;
-    producer.send(b"hello")?;
+    // Opening creates the region and the channel if they don't exist.
+    let producer = Producer::open("jobs")?;
+    producer.send("hello")?;
 
-    // Usually another process.
-    let consumer = ChannelBuilder::new().with_channel_id(7).build_consumer()?;
-    if let Some(message) = consumer.receive_timeout(Duration::from_secs(1))? {
-        println!("{}", String::from_utf8_lossy(&message));
-    }
+    // Usually in another program.
+    let consumer = Consumer::open("jobs")?;
+    let message = consumer.receive()?;
+    println!("{}", String::from_utf8_lossy(&message));
     Ok(())
 }
 ```
 
-It prints `hello`. `send` does not wait for room: if the channel is full it fails with `WouldBlock`.
+It prints `hello`.
 
 ### Python
 
@@ -61,20 +59,77 @@ pip install --upgrade pip   # pip 21.3 or later
 pip install ./DMXP-MPMC/python
 ```
 
+Put this in `hello.py` and run `python hello.py`:
+
 ```python
 from dmxp import Consumer, Producer
 
-with Producer(7) as producer, Consumer(7) as consumer:
-    producer.send(b"hello")
-    payload, meta = consumer.receive()
-    print(payload.decode())
+with Producer("jobs") as producer, Consumer("jobs") as consumer:
+    producer.send("hello")
+    print(consumer.receive().text())
 ```
 
-More in [python/README.md](python/README.md).
+It prints `hello`. The package also installs the `dmxp` command, which shows what is in shared memory (`dmxp status`) and what may be wrong (`dmxp doctor`). More in [python/README.md](python/README.md).
+
+### Go
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	"github.com/neerajvipparla/DMXP-MPMC/go"
+)
+
+func main() {
+	jobs, err := dmxp.NewProducer("jobs")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer jobs.Close()
+	if err := jobs.Send([]byte("hello")); err != nil {
+		log.Fatal(err)
+	}
+
+	inbox, err := dmxp.NewConsumer("jobs") // usually in another program
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer inbox.Close()
+	message, err := inbox.Receive()
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(string(message.Data))
+}
+```
+
+It prints `hello`. You need a C compiler and Rust, and a few more steps: see [Getting started](docs/GETTING_STARTED.md#go).
 
 ### C and other languages
 
-Run `cargo build --release` in `DMXP-MPMC`. The library is `target/release/libdmxp_mpmc.so` (`.dylib` on macOS), and the header is [include/dmxp.h](include/dmxp.h). See [Using DMXP from C and other languages](docs/BUILDING_CONSUMERS.md).
+Run `cargo build --release` in `DMXP-MPMC`. The library is `target/release/libdmxp.so` (`.dylib` on macOS), and the header is [include/dmxp.h](include/dmxp.h). Link with `-ldmxp`. See [Using DMXP from C and other languages](docs/BUILDING_CONSUMERS.md).
+
+## The same in every language
+
+| Call | Meaning |
+|---|---|
+| `send` | If the channel is full, waits for room, 5 seconds at most by default, then fails with "channel full" |
+| `try_send` | Never waits |
+| `receive` | Waits for a message, for ever unless you give a timeout |
+| `try_receive` | Never waits |
+
+Go spells them `Send`, `TrySend`, `Receive` and `TryReceive`. In C, a timeout of 0 never waits.
+
+- A channel has a name, such as `jobs`, or a number from 0 to 255.
+- Programs can start in any order. Whoever is first creates the region and the channel.
+- So a typo in a name is not an error: it makes a second channel, and the receiver waits on it without a word. `dmxp status` and `dmxp doctor` show it.
+
+See [Channel names and numbers](docs/GUIDE.md#channel-names-and-numbers).
+
+**Updating from an earlier build:** stop every program that uses a region, then reset the region. The memory layout changed from version 3 to 4. See [Upgrading](docs/OPERATIONS.md#upgrading).
 
 ## When to use it
 
@@ -94,7 +149,7 @@ Do not use it when:
 ## How it works
 
 - **Region**: one block of shared memory with up to 256 channels, 128 MB by default (less in a container with little shared memory). `DMXP_REGION` and `DMXP_REGION_SIZE` choose another name and size.
-- **Channel**: a ring of slots, 1024 by default, with an ID from 0 to 255. Messages are taken in the order in which they were sent. A channel can be [grown](docs/GUIDE.md#grow-a-channel) while in use.
+- **Channel**: a ring of slots, 1024 by default, with a number from 0 to 255 and, optionally, a name. Messages are taken in the order in which they were sent. A channel can be [grown](docs/GUIDE.md#grow-a-channel) while in use.
 - **Large messages**: a message over 921 bytes is copied into a separate shared-memory store, and its slot holds a handle.
 
 A sender says in its claim cell which slot it is about to take, takes it by moving `tail`, writes it and publishes it. A receiver does the same with `head`, copies the message out and releases the slot. No lock is taken on this path.
@@ -112,17 +167,17 @@ The other processes carry on. DMXP notices dead processes by itself and repairs 
 - A sender dies while sending: that message does not arrive, unless it was already published. Part of a batch may arrive.
 - A receiver dies while receiving: that message is lost and counted.
 - Messages that nobody had taken yet stay in the channel.
-- A blocking receive on an empty channel with no live producer fails with `Disconnected` after 5 seconds.
+- A waiting receiver keeps waiting for a new sender. It can [ask to be told](docs/GUIDE.md#notice-that-all-senders-are-gone) when all senders are gone.
 - A paused process (debugger, `SIGSTOP`) counts as alive, so a channel can wait for it.
 
 ## Limits
 
 - One machine only. Linux and macOS.
-- Delivery is at most once: a message is lost if its receiver crashes while receiving it.
+- Delivery is at most once: a message is lost if its receiver crashes while receiving it. Each message goes to one receiver.
 - Messages live in memory: they survive programs restarting, but not a reboot.
 - Every process that shares a region must be trusted, and they must run as the same user.
 - Large messages are limited to 1 GB per region by default, and only Rust can change that. One message is at most 32 MB minus 384 bytes.
-- After `fork()`, the child must open its own handles.
+- After `fork()`, a Rust or C child must open its own handles. Python handles reopen by themselves.
 - It is a beta: the memory layout can change between versions, and all processes sharing a region must run the same version.
 - At most 128 processes and 1024 threads per region.
 
@@ -146,6 +201,7 @@ To measure your machine: `cargo bench --bench queue`. It deletes the region it u
 - [API reference](docs/API.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Operations](docs/OPERATIONS.md): settings, files, upgrading, errors, containers
+- [Containers](docs/CONTAINERS.md) that pass messages to each other
 - [Using DMXP from C and other languages](docs/BUILDING_CONSUMERS.md)
 - [Architecture](docs/ARCHITECTURE.md) and [memory layout](docs/MEMORY_LAYOUT.md)
 - [Terminal monitor](docs/TUI_DEMO_GUIDE.md), and [DMXP-WebUI](https://github.com/neerajvipparla/DMXP-WebUI), a web page that shows a region

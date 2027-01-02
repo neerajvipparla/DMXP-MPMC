@@ -1,0 +1,89 @@
+name: C package
+
+# Builds the C archives and keeps them as workflow artifacts. Publishes nothing.
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: c-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  archive:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-26-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      # Built in the manylinux image, so the libraries run on older distributions
+      # (glibc 2.28).
+      - name: Build the archive (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "$GITHUB_WORKSPACE:/dmxp-build" -w /dmxp-build/DMXP-MPMC \
+            -e CARGO_TARGET_DIR=/tmp/target \
+            "quay.io/pypa/manylinux_2_28_$(uname -m)" bash -euo pipefail -c '
+              curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              . "$HOME/.cargo/env"
+              PATH="$PATH:/opt/python/cp312-cp312/bin" scripts/package-c.sh /dmxp-build/dist
+            '
+
+      - name: Build the archive (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          scripts/package-c.sh "$GITHUB_WORKSPACE/dist"
+
+      # Unpacks the archive in a temporary folder, then compiles and runs the C example of
+      # docs/BUILDING_CONSUMERS.md against the shared and the static library.
+      - name: Test the archive
+        run: |
+          command -v pkg-config || brew install pkgconf
+          scripts/test-c-package.sh "$GITHUB_WORKSPACE"/dist/*.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: c-package-${{ matrix.os }}
+          path: dist/*.tar.gz
+          if-no-files-found: error

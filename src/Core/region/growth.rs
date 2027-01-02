@@ -24,44 +24,32 @@ use std::io;
 use std::ptr::addr_of_mut;
 use std::sync::atomic::Ordering;
 
-use super::channels::number_slots;
+use super::channels::{check_capacity, number_slots};
 use super::failpoint::failpoint;
 use super::locks::AdminGuard;
-use super::mapping::{capacity_is_valid, Mapping};
+use super::mapping::Mapping;
 use super::{recovery, RegionCore};
 use crate::DmxpError;
 use crate::MPMC::Buffer::layout::*;
 
 impl RegionCore {
-    /// Make sure that a channel has at least `capacity` slots, while programs use it. Returns the
-    /// capacity that it has now. No message is lost, moved or reordered.
-    ///
-    /// The memory of the smaller ring stays taken until the channel is removed or the region is
-    /// reset. Fails with [`DmxpError::GrowthPending`] while messages from before the previous growth
-    /// are unread or being received.
-    ///
-    /// Senders wait while the new slots are numbered: well under a millisecond for a few thousand.
-    /// If this process is stopped meanwhile, they fail with `TimedOut` after 10 seconds.
-    pub fn grow_channel(
+    /// See [`Region::grow_channel`](super::Region::grow_channel).
+    pub fn grow_channel_locked(
         &self,
         guard: &mut AdminGuard,
         channel: u32,
         capacity: usize,
     ) -> io::Result<usize> {
         self.check_guard(guard)?;
-        if !capacity_is_valid(capacity) {
-            let what = format!("channel capacity must be a power of two and at least 2, not {capacity}");
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, what));
-        }
-        // What a dead process has claimed would look like it is still in use.
-        self.map.recover_dead(&self.dir, guard);
-        recovery::repair_channel(&self.map, &self.dir, guard, channel);
-
+        check_capacity(capacity)?;
         let geometry = self.map.geometry(guard, channel as usize)?;
         let view = geometry.ok_or_else(|| self.channel_not_found(channel))?.view;
         if capacity <= view.current.capacity {
             return Ok(view.current.capacity);
         }
+        // What a dead process has claimed would look like it is still in use.
+        self.map.recover_dead(&self.dir, guard);
+        recovery::repair_channel(&self.map, &self.dir, guard, channel);
         let is_released = |position| {
             // Acquire: whoever released the slot is finished with it.
             view.old.sequence(position).load(Ordering::Acquire) == view.old.released(position)

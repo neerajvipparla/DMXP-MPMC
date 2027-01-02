@@ -18,11 +18,8 @@ def main():
     with Consumer(channel_id) as consumer:
         print("Waiting for messages...", flush=True)
         try:
-            while True:
-                # a timed wait, so that Ctrl-C is noticed
-                received = consumer.receive(timeout=0.2)
-                if received is not None:
-                    print(f"Received: {received[0].decode('utf-8', 'replace')}", flush=True)
+            for message in consumer:
+                print(f"Received: {message.data.decode('utf-8', 'replace')}", flush=True)
         except KeyboardInterrupt:
             print("\nStopping...")
 
