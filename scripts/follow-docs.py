@@ -35,6 +35,7 @@ trap 'rm -rf "$top"' EXIT
 export GIT_CONFIG_GLOBAL=$top/gitconfig GIT_ALLOW_PROTOCOL=file
 git config --global url."file://${DMXP_SOURCE:?}/".insteadOf @GITHUB@/
 git config --global --add safe.directory '*'
+git config --global advice.detachedHead false
 # The output goes to a file, and Python would keep it back.
 export PYTHONUNBUFFERED=1
 
