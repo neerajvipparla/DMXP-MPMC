@@ -8,6 +8,8 @@ Build the library first with `cargo build --release`.
 
 ## C
 
+`main.c`:
+
 ```c
 #include <stdio.h>
 #include "dmxp.h"
@@ -41,7 +43,7 @@ cc main.c -Iinclude -Ltarget/release -ldmxp -Wl,-rpath,"$PWD/target/release" -o 
 ./main
 ```
 
-Run these from the repository root.
+Run these from the repository root. It prints `hello`.
 
 Rules that matter:
 

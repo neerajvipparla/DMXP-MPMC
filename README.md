@@ -59,6 +59,8 @@ pip install --upgrade pip   # pip 21.3 or later
 pip install ./DMXP-MPMC/python
 ```
 
+Put this in `hello.py` and run `python hello.py`:
+
 ```python
 from dmxp import Consumer, Producer
 
@@ -67,7 +69,7 @@ with Producer("jobs") as producer, Consumer("jobs") as consumer:
     print(consumer.receive().text())
 ```
 
-The package also installs the `dmxp` command, which shows what is in shared memory (`dmxp status`) and what may be wrong (`dmxp doctor`). More in [python/README.md](python/README.md).
+It prints `hello`. The package also installs the `dmxp` command, which shows what is in shared memory (`dmxp status`) and what may be wrong (`dmxp doctor`). More in [python/README.md](python/README.md).
 
 ### Go
 
@@ -104,7 +106,7 @@ func main() {
 }
 ```
 
-You need a C compiler and Rust, and a few more steps: see [Getting started](docs/GETTING_STARTED.md#go).
+It prints `hello`. You need a C compiler and Rust, and a few more steps: see [Getting started](docs/GETTING_STARTED.md#go).
 
 ### C and other languages
 
