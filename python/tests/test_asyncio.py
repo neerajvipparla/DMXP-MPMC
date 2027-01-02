@@ -406,6 +406,24 @@ class Cancelling(Case):
         self.consumer._lib = real
         self.assertEqual(asyncio.run(self.consumer.receive_async()).data, b"held")
 
+    def test_an_interrupt_just_before_the_message_is_returned(self):
+        async def main():
+            task = asyncio.ensure_future(self.consumer.receive_async())
+            while not self.consumer._lines:
+                await asyncio.sleep(0)
+            line, = self.consumer._lines.values()
+
+            def interrupt():
+                raise KeyboardInterrupt
+
+            line._more = interrupt
+            self.producer.send("held")
+            await task
+
+        with self.assertRaises(KeyboardInterrupt):
+            asyncio.run(main())
+        self.assertEqual(self.payload(0), b"held")
+
 
 class SendingAsync(Limited):
     def setUp(self):
@@ -669,7 +687,10 @@ class Loops(Case):
         stopped = asyncio.new_event_loop()
         try:
             task = stopped.run_until_complete(wait())  # its task still waits
-            time.sleep(0.2)
+            deadline = time.monotonic() + 5
+            while lookers() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(lookers(), [], "a thread looks for a loop that doesn't run")
             self.producer.send("for another loop")
             time.sleep(0.2)
             self.assertEqual(asyncio.run(self.consumer.receive_async(5)).data,
