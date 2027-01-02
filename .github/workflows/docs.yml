@@ -1,0 +1,119 @@
+name: Documentation
+
+# Does what README.md and the guides tell a new user to do, and checks the output.
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  language:
+    name: ${{ matrix.guide }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Images with git, a C compiler and the language. Python and Go are the oldest version
+        # that the guide names. Rust is the latest; ci.yml checks the oldest.
+        include:
+          - { guide: rust, image: "rust:1" }
+          - { guide: python, image: "python:3.9" }
+          - { guide: go, image: "golang:1.24" }
+          - { guide: c, image: "rust:1" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      # The `git clone` lines of the documentation get these checkouts, not what is on GitHub.
+      # Shared memory has Docker's default size, which the documentation says is enough.
+      - name: Follow the documentation
+        env:
+          GUIDE: ${{ matrix.guide }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          scripts/follow-docs.py --print "$GUIDE" >"$RUNNER_TEMP/steps.sh"
+          docker run --rm -v "$GITHUB_WORKSPACE:/source:ro" -v "$RUNNER_TEMP/steps.sh:/steps.sh:ro" \
+            -e DMXP_SOURCE=/source "$IMAGE" bash -euo pipefail -c '
+              if ! command -v cargo; then
+                curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+                . "$HOME/.cargo/env"
+              fi
+              bash /steps.sh
+            '
+
+  # Two containers share a region: a message arrives, and the receiver's container notices that
+  # the sender was killed. Also the mistakes that the guide describes.
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      - name: Follow the guide for containers
+        run: scripts/follow-docs.py containers

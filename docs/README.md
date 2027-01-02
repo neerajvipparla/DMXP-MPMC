@@ -9,6 +9,7 @@ Start with the [project README](../README.md).
 | [API.md](API.md) | The Rust, Python, Go and C calls |
 | [TROUBLESHOOTING.md](TROUBLESHOOTING.md) | Symptoms, causes and fixes |
 | [OPERATIONS.md](OPERATIONS.md) | Settings, files, upgrading, resetting, errors, containers |
+| [CONTAINERS.md](CONTAINERS.md) | Containers that pass messages to each other, with Docker Compose |
 | [BUILDING_CONSUMERS.md](BUILDING_CONSUMERS.md) | Using DMXP from C, Go, Python and Rust |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | How it works, including crash recovery |
 | [walkthrough.md](walkthrough.md) | Code tour: where things are, and what happens in a send or receive |

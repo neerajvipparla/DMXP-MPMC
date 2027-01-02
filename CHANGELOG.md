@@ -36,6 +36,8 @@ versions can't use the same region.
   class for each common error. Handles work in a forked child. Ctrl-C no longer loses a message that
   arrives at the same time. `channel_count` and `list_channels` are gone.
 - New command `dmxp`, in the Python package: `status`, `doctor`, `send`, `peek` and `reset`.
+- The C archives and the wheels contain the licences of the software that is compiled into the
+  library, in `THIRD-PARTY-LICENSES`.
 
 ## 0.1.0 (2026-12-30)
 

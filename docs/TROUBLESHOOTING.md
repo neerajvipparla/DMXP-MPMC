@@ -36,7 +36,7 @@ you see. Two commands help first: `dmxp status` shows the channels and who uses 
 | Symptom | Cause | Fix |
 |---|---|---|
 | The receiver waits, the sender says it sent | A typo in the channel name: each spelling is a channel of its own, and no error says so. | Run `dmxp status` or `dmxp doctor`, and correct the name. |
-| The same | They use different regions or users. | Set the same `DMXP_REGION` or region name for both, run both as one user. In containers, see [Containers](OPERATIONS.md#containers). |
+| The same | They use different regions or users. | Set the same `DMXP_REGION` or region name for both, run both as one user. In containers, see [Containers](CONTAINERS.md#when-no-messages-arrive). |
 | A receiver gets only some of the messages | Another receiver takes the rest. Each message goes to one. | Use one channel for each receiver. |
 | Old messages arrive after a restart | Messages stay in the region until they are taken. | Drain the channel at start, or [reset](OPERATIONS.md#resetting-a-region) the region. |
 | A message is missing after a crash | Delivery is at most once. | See [Survive crashes](GUIDE.md#survive-crashes). |

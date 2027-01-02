@@ -1,0 +1,81 @@
+name: Go
+
+on:
+  push:
+    branches: [main, "feat/**", "fix/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: go-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    # The crate builds against ../stable-fragmented-buffer, so both repos are
+    # checked out side by side inside the workspace.
+    defaults:
+      run:
+        shell: bash
+        working-directory: DMXP-MPMC
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: DMXP-MPMC
+          persist-credentials: false
+
+      - name: Pick the matching sfb branch
+        id: sfb
+        working-directory: .
+        env:
+          # Passed through the environment: a branch name is untrusted input.
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          repo="https://github.com/${{ github.repository_owner }}/stable-fragmented-buffer.git"
+          found=$(git ls-remote "$repo" "refs/heads/$BRANCH")
+          if [ -n "$found" ]; then ref=$BRANCH; else ref=main; fi
+          echo "Using sfb branch $ref"
+          echo "ref=$ref" >>"$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/stable-fragmented-buffer
+          ref: ${{ steps.sfb.outputs.ref }}
+          path: stable-fragmented-buffer
+          persist-credentials: false
+
+      # The oldest Go that go.mod allows.
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: DMXP-MPMC/go/go.mod
+          cache: false
+
+      # As go/README.md describes it.
+      - name: Build the library
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          cargo rustc --release --locked --lib --crate-type staticlib
+
+      # Cheap, and a clearer message than the compile errors that an old copy may give.
+      # A Go test checks the same.
+      - name: Compare the copy of the C header
+        run: diff include/dmxp.h go/internal/capi/dmxp.h
+
+      - name: Vet
+        working-directory: DMXP-MPMC/go
+        run: go vet ./...
+
+      - name: Test
+        working-directory: DMXP-MPMC/go
+        run: go test -race ./...

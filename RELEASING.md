@@ -1,6 +1,6 @@
 # Releasing
 
-Two crates, a Python package and C archives. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp`, which depends on it.
+Two crates, a Python package, C archives and a Go package. The crates go in this order: `stable-fragmented-buffer` first, then `dmxp`, which depends on it.
 A published version can be yanked but never replaced or removed, so do the checks first.
 
 Run these from the folder that holds both repositories side by side.
@@ -14,9 +14,17 @@ Set the release date in both `CHANGELOG.md` files (replace `unreleased`) and com
 
 Put the registry install commands into both repositories' `README.md`: `cargo add dmxp` and
 `pip install dmxp` here, `cargo add stable-fragmented-buffer` there. Do the same in
-`python/README.md` (the PyPI page), `docs/GETTING_STARTED.md` and `docs/TROUBLESHOOTING.md`, and
-remove the sentences that say nothing is published yet. Commit this before tagging, because the
-crates and wheels carry their README with them.
+`python/README.md` (the PyPI page), `go/README.md`, `docs/GETTING_STARTED.md`, `docs/CONTAINERS.md` and
+`docs/TROUBLESHOOTING.md`, and remove the sentences that say nothing is published yet. Commit this
+before tagging, because the crates and wheels carry their README with them.
+
+The Documentation workflow does what these files say, so change `scripts/follow-docs.py` with them.
+For the commit with the new install commands it can pass only after everything is published: run it
+again then. Before that commit it must be green.
+
+The C archives, the wheels and the Go libraries each contain `THIRD-PARTY-LICENSES`, with the
+licences of the crates and the Rust standard library in them. `scripts/third-party-licenses.py`
+makes it during the build, which fails if a text is missing. There is nothing to do by hand.
 
 ## 2. Check that the names are free
 
@@ -104,7 +112,53 @@ scripts/package-c.sh dist
 scripts/test-c-package.sh dist/*.tar.gz   # uses shared memory, in the region c-package-test
 ```
 
-## 8. Check the result
+## 8. Publish the Go package
+
+It needs two Go modules: the compiled libraries, in a repository of their own
+(`github.com/neerajvipparla/DMXP-go-libraries`; the name is in `scripts/go-platforms.sh`), and the package
+in `go/`. The Go libraries workflow builds the first for all six platforms, and tests each together
+with the package. It publishes nothing itself. Take its run ID for the tagged commit.
+
+Go's module proxy keeps a version for ever, so a tag can't be moved.
+
+```sh
+git clone https://github.com/neerajvipparla/DMXP-go-libraries   # create it empty the first time
+rm -rf DMXP-go-libraries/*
+gh run download RUN_ID -R neerajvipparla/DMXP-MPMC -n go-libraries -D DMXP-go-libraries
+ls DMXP-go-libraries/*/libdmxp.a   # six
+cd DMXP-go-libraries
+git add -A
+git commit -m v0.1.0
+git tag v0.1.0
+git push origin HEAD v0.1.0
+cd ..
+```
+
+Then the package. Its release commit is not on `main`, where the package keeps using the library of
+the checkout.
+
+```sh
+cd DMXP-MPMC
+git switch --detach v0.1.0
+scripts/use-go-libraries.sh go v0.1.0
+(cd go && go mod tidy && go vet ./... && go test ./...)
+git add go
+git commit -m 'Go package v0.1.0'
+git tag go/v0.1.0
+git push origin go/v0.1.0
+git switch main
+cd ..
+```
+
+To build and test the library for the machine you are on:
+
+```sh
+cd DMXP-MPMC
+scripts/package-go.sh dist/go-libraries
+scripts/test-go-package.sh dist/go-libraries   # uses shared memory, in the region go-package-test
+```
+
+## 9. Check the result
 
 In an empty folder outside both repositories:
 
@@ -114,6 +168,9 @@ cd release-check
 cargo add dmxp@0.1.0
 cargo build
 ```
+
+In another empty folder, `go mod init check`, `go get github.com/neerajvipparla/DMXP-MPMC/go@v0.1.0`, and run
+the program of `go/README.md`.
 
 Then check that https://docs.rs/dmxp and https://docs.rs/stable-fragmented-buffer built.
 

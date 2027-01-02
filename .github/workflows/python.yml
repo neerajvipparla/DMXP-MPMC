@@ -70,7 +70,7 @@ jobs:
           IMAGE: ${{ matrix.image }}
         run: |
           docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work/DMXP-MPMC \
-            -e CARGO_TARGET_DIR=/tmp/target \
+            -e CARGO_TARGET_DIR=/tmp/target -e DMXP_REQUIRE_LICENSES=1 \
             "quay.io/pypa/${IMAGE}_$(uname -m)" bash -euo pipefail -c '
               curl --proto =https --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               . "$HOME/.cargo/env"
@@ -80,6 +80,8 @@ jobs:
 
       - name: Build the wheel (macOS)
         if: runner.os == 'macOS'
+        env:
+          DMXP_REQUIRE_LICENSES: 1
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable

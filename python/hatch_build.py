@@ -89,5 +89,21 @@ class CustomBuildHook(BuildHookInterface):
         build_data["force_include"][built[-1]] = f"dmxp/{Path(built[-1]).name}"
         # The licence files sit above this project, where `license-files` can't reach.
         for licence in repo.glob("LICENSE*"):
-            info = f"dmxp-{self.metadata.version}.dist-info"
-            build_data["force_include"][str(licence)] = f"{info}/licenses/{licence.name}"
+            self.include_licence(build_data, licence)
+
+        # The licences of what is compiled into the library. A wheel for others must have them
+        # (CI sets DMXP_REQUIRE_LICENSES). Without them one can still build for oneself, such as
+        # with a Rust that was not installed with rustup.
+        licences = Path(built[-1]).parent / "THIRD-PARTY-LICENSES"
+        command = [sys.executable, str(repo / "scripts" / "third-party-licenses.py"),
+                   "--target", target, str(licences)]
+        if subprocess.run(command, env=env).returncode == 0:
+            self.include_licence(build_data, licences)
+        elif env.get("DMXP_REQUIRE_LICENSES"):
+            raise RuntimeError("can't collect the licences of the software in the library")
+        else:
+            self.app.display_warning("This wheel lacks third-party licences. Don't distribute it.")
+
+    def include_licence(self, build_data, path):
+        folder = f"dmxp-{self.metadata.version}.dist-info/licenses"
+        build_data["force_include"][str(path)] = f"{folder}/{path.name}"

@@ -59,6 +59,8 @@ pip install --upgrade pip   # pip 21.3 or later
 pip install ./DMXP-MPMC/python
 ```
 
+Put this in `hello.py` and run `python hello.py`:
+
 ```python
 from dmxp import Consumer, Producer
 
@@ -67,7 +69,7 @@ with Producer("jobs") as producer, Consumer("jobs") as consumer:
     print(consumer.receive().text())
 ```
 
-The package also installs the `dmxp` command, which shows what is in shared memory (`dmxp status`) and what may be wrong (`dmxp doctor`). More in [python/README.md](python/README.md).
+It prints `hello`. The package also installs the `dmxp` command, which shows what is in shared memory (`dmxp status`) and what may be wrong (`dmxp doctor`). More in [python/README.md](python/README.md).
 
 ### Go
 
@@ -104,7 +106,7 @@ func main() {
 }
 ```
 
-You need a C compiler and Rust, and a few more steps: see [Getting started](docs/GETTING_STARTED.md#go).
+It prints `hello`. You need a C compiler and Rust, and a few more steps: see [Getting started](docs/GETTING_STARTED.md#go).
 
 ### C and other languages
 
@@ -199,6 +201,7 @@ To measure your machine: `cargo bench --bench queue`. It deletes the region it u
 - [API reference](docs/API.md)
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Operations](docs/OPERATIONS.md): settings, files, upgrading, errors, containers
+- [Containers](docs/CONTAINERS.md) that pass messages to each other
 - [Using DMXP from C and other languages](docs/BUILDING_CONSUMERS.md)
 - [Architecture](docs/ARCHITECTURE.md) and [memory layout](docs/MEMORY_LAYOUT.md)
 - [Terminal monitor](docs/TUI_DEMO_GUIDE.md), and [DMXP-WebUI](https://github.com/neerajvipparla/DMXP-WebUI), a web page that shows a region
