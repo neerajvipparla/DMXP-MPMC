@@ -17,6 +17,7 @@ Short answers to common tasks. Read [Getting started](GETTING_STARTED.md) first.
 - [Choose the channel capacity](#choose-the-channel-capacity)
 - [Survive crashes](#survive-crashes)
 - [A Python API with a worker](#a-python-api-with-a-worker)
+- [Use asyncio in Python](#use-asyncio-in-python)
 - [A Go program with a Python model](#a-go-program-with-a-python-model)
 
 Each Rust example is a whole program, and each Python example is a whole script. Go is in the
@@ -887,6 +888,76 @@ for message in Consumer("images"):
   raises `dmxp.ChannelFull`. Catch it and answer "busy".
 - A job that a worker was doing when it was killed is lost. See [Survive crashes](#survive-crashes).
 - Web servers that fork their workers are fine: Python handles reopen in the child.
+
+## Use asyncio in Python
+
+In a web application that runs on asyncio, such as one made with FastAPI, a normal `send` or `receive`
+that waits would hold up every other request. Use `send_async`, `receive_async` and `async for`.
+
+Here each request sends a job to a worker, and one background task hands the results to the
+requests that wait for them.
+
+`api.py`:
+
+```python
+import asyncio
+import itertools
+
+from dmxp import Consumer, Producer
+
+jobs = Producer("squares")
+results = Consumer("squares-done")
+numbers = itertools.count()
+waiting = {}  # for each job, where its request waits
+
+
+async def collect():  # start this once, when the application starts
+    async for message in results:
+        result = message.json()
+        request = waiting.pop(result["job"], None)
+        if request is not None and not request.done():
+            request.set_result(result["square"])
+
+
+async def square(n):  # a request handler
+    job = next(numbers)
+    waiting[job] = asyncio.get_running_loop().create_future()
+    try:
+        await jobs.send_json_async({"job": job, "n": n})
+        return await asyncio.wait_for(waiting[job], timeout=10)
+    finally:
+        waiting.pop(job, None)
+
+
+async def main():  # your web framework does this part
+    collector = asyncio.create_task(collect())
+    print(await asyncio.gather(*[square(n) for n in range(5)]))
+    collector.cancel()
+
+
+asyncio.run(main())
+```
+
+`worker.py`, a normal program:
+
+```python
+from dmxp import Consumer, Producer
+
+with Consumer("squares") as jobs, Producer("squares-done") as results:
+    for message in jobs:
+        job = message.json()
+        results.send_json({"job": job["job"], "square": job["n"] ** 2})
+```
+
+`api.py` prints `[0, 1, 4, 9, 16]`.
+
+- Each process of the web server needs a channel of its own for the results, because a message goes
+  to only one consumer. Put the process id into the channel's name and into the job.
+- Cancelling a task that waits in `receive_async` or `send_async` loses nothing, so
+  `asyncio.wait_for` and shutting down are safe. But a message that was returned is yours: receive
+  and handle it in the same task, like `collect` does.
+- If the workers fall behind, `send_json_async` waits up to 5 seconds and raises
+  `dmxp.ChannelFull`, while other requests go on.
 
 ## A Go program with a Python model
 
