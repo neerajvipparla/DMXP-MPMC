@@ -35,17 +35,16 @@ case $target in
         [ "$arch" = aarch64 ] && arch=arm64
         prefix=_
         sed 's/^/_/' "$work/functions" >"$work/symbols"
+        # Rust's own libraries contain bitcode. Xcode may be too old to read it, and some versions
+        # of its linker would keep it.
+        "$tools/rust-objcopy" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
+            "$work/large.a"
         # shellcheck disable=SC2046
         xcrun ld -r -arch "$arch" \
             -platform_version macos "$MACOSX_DEPLOYMENT_TARGET" "$MACOSX_DEPLOYMENT_TARGET" \
             $(sed 's/^/-u /' "$work/symbols") -exported_symbols_list "$work/symbols" \
             "$work/large.a" -o "$object"
         xcrun strip -S -x "$object"
-        # Some versions of Rust leave bitcode, which Xcode's tools may be too old to read.
-        if otool -l "$object" | grep "sectname __bitcode" >/dev/null; then
-            "$tools/rust-objcopy" --remove-section=__LLVM,__bitcode \
-                --remove-section=__LLVM,__cmdline "$object"
-        fi
         # Everything needed is in libSystem, which every program is linked with.
         ldflags= ;;
     *)
@@ -71,6 +70,13 @@ esac
 nm -g --defined-only "$object" | awk 'NF {print $NF}' | sed "s/^$prefix//" | sort >"$work/exported"
 if ! diff "$work/functions" "$work/exported" >&2; then
     echo "the library should export the functions on the left, but has those on the right" >&2
+    exit 1
+fi
+
+# What is missing would show up only when a program is linked.
+if nm -u "$object" | grep -iE "rust|dmxp"; then
+    echo "the library lacks the functions above" >&2
+    nm "$object" | grep -i personality >&2 || true
     exit 1
 fi
 
