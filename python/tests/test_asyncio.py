@@ -165,7 +165,7 @@ class Receiving(Case):
             await self.producer.send_async(str(n))
         got = [int((await asyncio.wait_for(t, 5)).data) for t in tasks]
         self.assertEqual(sorted(got), list(range(500)))
-        self.assertLessEqual(len(lookers()), 1)
+        self.assertLessEqual(len(lookers()), 2)  # as in test_cancelling_leaves_few_threads
         await eventually(lambda: not lookers())
 
     @in_loop
@@ -353,7 +353,8 @@ class Cancelling(Case):
             except asyncio.TimeoutError:
                 pass
             most = max(most, len(lookers()))
-        self.assertEqual(most, 1)
+        # A second one starts if the first has just reported, and isn't idle yet.
+        self.assertLessEqual(most, 2)
 
     @unittest.skipUnless(hasattr(asyncio, "TaskGroup"), "needs Python 3.11")
     @in_loop
