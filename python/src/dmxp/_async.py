@@ -14,6 +14,7 @@ import os
 import threading
 import time
 from collections import OrderedDict
+from functools import partial
 from queue import Empty, SimpleQueue
 from typing import TYPE_CHECKING, Any, Callable, Dict, Generic, Hashable, List, Optional, TypeVar
 
@@ -118,9 +119,9 @@ class Line(Generic[T]):
             except RuntimeError as e:  # no thread to be had
                 self._wake(e)
 
-    def _looked(self) -> None:
+    def _looked(self, why: object = _TURN) -> None:
         self._looking = False
-        self._wake()
+        self._wake(why)
         self._leave_if_unused()
 
     def _wake(self, why: object = _TURN) -> None:
@@ -187,8 +188,7 @@ class MessageLine(Line["Message"]):
                     then = self._alone if alone else self._not_alone
                     break
         except DMXPError as e:  # It is closed, for example.
-            failure = e
-            then = lambda: self._failed(failure)
+            then = partial(self._looked, e)
         try:
             self.loop.call_soon_threadsafe(then)
         except RuntimeError:  # The loop is closed.
@@ -211,11 +211,6 @@ class MessageLine(Line["Message"]):
             return bool(alone)
         finally:
             self._consumer._release()
-
-    def _failed(self, why: DMXPError) -> None:
-        self._looking = False
-        self._wake(why)
-        self._leave_if_unused()
 
     def _not_alone(self) -> None:
         self._alone_since = None
