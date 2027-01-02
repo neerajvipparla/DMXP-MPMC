@@ -226,33 +226,35 @@ class Cancelling(Case):
 
     channel = "aio-cancelling"
 
-    def flood(self, count, pause):
-        """Send numbers in a thread, in bursts with pauses, so that receivers often wait."""
+    def flood(self, enough):
+        """Send numbers in a thread until there are enough, and return how many. They come in
+        bursts with pauses, which grow until even a slow receiver often has to wait."""
         def send():
-            n = 0
-            while n < count:
-                for _ in range(min(random.choice((1, 1, 1, 2, 30)), count - n)):
+            n, pause = 0, 0.0005
+            while not enough(n):
+                for _ in range(random.choice((1, 1, 1, 2, 30))):
                     self.producer.send(str(n).ljust(5000 if n % 50 == 0 else 8), None)
                     n += 1
                 time.sleep(random.random() * pause)
+                pause *= 1.0005
+            return n
         return self.start(send)
 
-    async def count(self, receive, count, pause=0.0006, tasks=8):
-        """Run `receive(got)` in several tasks until all messages are here, once each."""
+    async def count(self, receive, enough, tasks=8):
+        """Run `receive(got)` in several tasks until enough was sent. Every message must be
+        there once."""
         got = []
-        sender = self.flood(count, pause)
+        sender = self.flood(enough)
         workers = [asyncio.ensure_future(receive(got)) for _ in range(tasks)]
-        deadline = time.monotonic() + 20
-        while len(got) < count and time.monotonic() < deadline:
-            await asyncio.sleep(0.01)
+        await eventually(lambda: not sender.is_alive(), 25)
+        sent = sender.result()
         await stop(*workers)
-        sender.result()
         while True:
             left = await self.consumer.receive_async(0.2)
             if left is None:
                 break
             got.append(int(left.data))
-        self.assertEqual(sorted(got), list(range(count)))
+        self.assertEqual(sorted(got), list(range(sent)))
 
     @in_loop
     async def test_wait_for(self):
@@ -268,9 +270,7 @@ class Cancelling(Case):
                 except asyncio.TimeoutError:
                     ended["cancelled"] += 1
 
-        await self.count(receive, 8000)
-        self.assertGreater(ended["cancelled"], 2000)
-        self.assertGreater(ended["received"], 2000)
+        await self.count(receive, lambda _: min(ended["cancelled"], ended["received"]) > 4000)
 
     @in_loop
     async def test_cancel_at_any_moment(self):
@@ -292,9 +292,7 @@ class Cancelling(Case):
                     await asyncio.wait([task])
                     ended["cancelled" if task.cancelled() else "received"] += 1
 
-        await self.count(receive, 8000)
-        self.assertGreater(ended["cancelled"], 2000)
-        self.assertGreater(ended["received"], 500)
+        await self.count(receive, lambda _: min(ended["cancelled"], ended["received"]) > 4000)
 
     @in_loop
     async def test_cancel_when_the_message_comes(self):
@@ -339,7 +337,7 @@ class Cancelling(Case):
 
         threads = [self.start(normal) for _ in range(2)]
         try:
-            await self.count(receive, 4000)
+            await self.count(receive, lambda n: n > 4000)
         finally:
             over.set()
             for thread in threads:
