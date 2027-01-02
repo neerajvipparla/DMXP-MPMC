@@ -35,6 +35,8 @@ case $target in
         [ "$arch" = aarch64 ] && arch=arm64
         prefix=_
         sed 's/^/_/' "$work/functions" >"$work/symbols"
+        # Only the unwinding tables refer to rust_eh_personality, for which not every version of
+        # the linker loads it.
         # Rust's own libraries contain bitcode. Xcode may be too old to read it, and some versions
         # of its linker would keep it.
         "$tools/rust-objcopy" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline \
@@ -42,8 +44,8 @@ case $target in
         # shellcheck disable=SC2046
         xcrun ld -r -arch "$arch" \
             -platform_version macos "$MACOSX_DEPLOYMENT_TARGET" "$MACOSX_DEPLOYMENT_TARGET" \
-            $(sed 's/^/-u /' "$work/symbols") -exported_symbols_list "$work/symbols" \
-            "$work/large.a" -o "$object"
+            $(sed 's/^/-u /' "$work/symbols") -u _rust_eh_personality \
+            -exported_symbols_list "$work/symbols" "$work/large.a" -o "$object"
         xcrun strip -S -x "$object"
         # Everything needed is in libSystem, which every program is linked with.
         ldflags= ;;
@@ -76,7 +78,8 @@ fi
 # What is missing would show up only when a program is linked.
 if nm -u "$object" | grep -iE "rust|dmxp"; then
     echo "the library lacks the functions above" >&2
-    nm "$object" | grep -i personality >&2 || true
+    echo "cargo's library has:" >&2
+    nm -A "$work/large.a" 2>/dev/null | grep "[^U] _*rust_eh_personality" >&2 || true
     exit 1
 fi
 
