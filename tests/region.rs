@@ -1078,6 +1078,33 @@ fn maintenance_runs_until_the_region_is_closed() {
     assert_eq!(Arc::strong_count(&runs), 1);
 }
 
+/// Whether the calling thread leaves these signals to other threads.
+fn blocks(signals: &[libc::c_int]) -> Vec<bool> {
+    // SAFETY: a zeroed `sigset_t` is valid, and with no new mask the call only fills it in.
+    unsafe {
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask), 0);
+        signals.iter().map(|&signal| libc::sigismember(&mask, signal) == 1).collect()
+    }
+}
+
+/// Ctrl-C is for the program's threads: if ours takes it, the main thread doesn't wake.
+#[test]
+#[serial]
+fn the_maintenance_thread_takes_no_signals() {
+    const SIGNALS: [libc::c_int; 4] = [libc::SIGINT, libc::SIGTERM, libc::SIGUSR1, libc::SIGSEGV];
+    let before = blocks(&SIGNALS);
+    let region = TestRegion::new("signals");
+    let mine = Region::open(&region.0, MB).unwrap();
+    assert_eq!(blocks(&SIGNALS), before, "opening changed the caller's signals");
+
+    let (send, receive) = std::sync::mpsc::channel();
+    mine.add_maintenance_task(move |_| drop(send.send(blocks(&SIGNALS))));
+    // A crash in our thread still has to reach the program's handler.
+    let expected = [true, true, true, false];
+    assert_eq!(receive.recv_timeout(Duration::from_secs(10)).unwrap(), expected);
+}
+
 #[test]
 #[serial]
 fn the_environment_sets_the_size_of_new_regions() {

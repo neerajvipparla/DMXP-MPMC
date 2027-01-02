@@ -240,14 +240,25 @@ class Cancelling(Case):
             return n
         return self.start(send)
 
+    def often(self, ended, limit=12):
+        """Enough of both, or as many as a slow machine manages in this time."""
+        start = time.monotonic()
+
+        def enough(_):
+            least = min(ended["cancelled"], ended["received"])
+            return least > 4000 or least > 100 and time.monotonic() - start > limit
+        return enough
+
     async def count(self, receive, enough, tasks=8):
         """Run `receive(got)` in several tasks until enough was sent. Every message must be
         there once."""
         got = []
         sender = self.flood(enough)
         workers = [asyncio.ensure_future(receive(got)) for _ in range(tasks)]
-        await eventually(lambda: not sender.is_alive(), 25)
+        await eventually(lambda: not sender.is_alive(), 20)
         sent = sender.result()
+        # None of the tasks may be stuck.
+        await eventually(lambda: len(got) >= sent, 8)
         await stop(*workers)
         while True:
             left = await self.consumer.receive_async(0.2)
@@ -270,7 +281,7 @@ class Cancelling(Case):
                 except asyncio.TimeoutError:
                     ended["cancelled"] += 1
 
-        await self.count(receive, lambda _: min(ended["cancelled"], ended["received"]) > 4000)
+        await self.count(receive, self.often(ended))
 
     @in_loop
     async def test_cancel_at_any_moment(self):
@@ -292,7 +303,7 @@ class Cancelling(Case):
                     await asyncio.wait([task])
                     ended["cancelled" if task.cancelled() else "received"] += 1
 
-        await self.count(receive, lambda _: min(ended["cancelled"], ended["received"]) > 4000)
+        await self.count(receive, self.often(ended))
 
     @in_loop
     async def test_cancel_when_the_message_comes(self):

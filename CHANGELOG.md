@@ -38,6 +38,8 @@ versions can't use the same region.
 - Python: asyncio. `await consumer.receive_async()`, `async for message in consumer`,
   `await producer.send_async()`, `send_json_async` and `send_batch_async`. They never block the event
   loop. A cancelled receive has taken no message, and a cancelled send has sent nothing.
+- DMXP's background thread no longer takes signals meant for the program. On Linux, a Ctrl-C that came
+  together with a message could lose the message.
 - New command `dmxp`, in the Python package: `status`, `doctor`, `send`, `peek` and `reset`.
 - The C archives and the wheels contain the licences of the software that is compiled into the
   library, in `THIRD-PARTY-LICENSES`.
