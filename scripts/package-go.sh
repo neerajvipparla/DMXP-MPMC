@@ -27,6 +27,7 @@ sed -nE 's/^[A-Za-z].*[^a-z_](dmxp_[a-z_]+)\(.*/\1/p' "$repo/include/dmxp.h" | s
 [ -s "$work/functions" ] || { echo "no functions found in include/dmxp.h" >&2; exit 1; }
 
 object=$work/dmxp.o
+tools=$sysroot/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin
 licence_options=
 case $target in
     *-apple-darwin)
@@ -40,11 +41,15 @@ case $target in
             $(sed 's/^/-u /' "$work/symbols") -exported_symbols_list "$work/symbols" \
             "$work/large.a" -o "$object"
         xcrun strip -S -x "$object"
+        # Some versions of Rust leave bitcode, which Xcode's tools may be too old to read.
+        if otool -l "$object" | grep "sectname __bitcode" >/dev/null; then
+            "$tools/rust-objcopy" --remove-section=__LLVM,__bitcode \
+                --remove-section=__LLVM,__cmdline "$object"
+        fi
         # Everything needed is in libSystem, which every program is linked with.
         ldflags= ;;
     *)
         prefix=
-        tools=$sysroot/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin
         inputs=("$work/large.a")
         ldflags=$static_libs
         if [[ $target = *-musl ]]; then

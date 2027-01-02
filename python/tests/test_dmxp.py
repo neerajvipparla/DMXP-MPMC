@@ -675,6 +675,21 @@ with getattr(dmxp, kind)(channel) as handle:
 """
 
 
+# Uses the store for large messages in both directions, as that has threads too.
+THREADS = """
+import os, signal, sys, dmxp
+with dmxp.Consumer(sys.argv[1]) as consumer, dmxp.Producer(sys.argv[1]) as producer:
+    producer.send(b"x" * 100_000)
+    consumer.receive()
+    print("ready", flush=True)
+    for thread in os.listdir("/proc/self/task"):
+        with open(f"/proc/self/task/{thread}/status") as file:
+            status = dict(line.split(":", 1) for line in file)
+        if not int(status["SigBlk"], 16) >> signal.SIGINT - 1 & 1:
+            print(status["Name"].strip(), int(thread) == os.getpid())
+"""
+
+
 class Processes(Case):
     channel = "processes"
 
@@ -718,6 +733,13 @@ class Processes(Case):
                 child.send_signal(signal.SIGCONT)
                 self.assert_stopped(child)
                 self.assertEqual(self.payload(1), b"k" * size)
+
+    @unittest.skipUnless(sys.platform == "linux", "needs /proc")
+    def test_only_the_main_thread_takes_ctrl_c(self):
+        """Linux gives it to any thread that doesn't block it. If one of ours took it, a message
+        that comes at the same time would be lost."""
+        takers = self.spawn(THREADS, "processes-threads").communicate(timeout=5)[0].splitlines()
+        self.assertEqual([taker.split()[-1] for taker in takers], ["True"], takers)
 
     def test_an_interrupted_receive_keeps_what_it_has_taken(self):
         real = self.consumer._lib
