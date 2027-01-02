@@ -27,6 +27,7 @@ sed -nE 's/^[A-Za-z].*[^a-z_](dmxp_[a-z_]+)\(.*/\1/p' "$repo/include/dmxp.h" | s
 [ -s "$work/functions" ] || { echo "no functions found in include/dmxp.h" >&2; exit 1; }
 
 object=$work/dmxp.o
+licence_options=
 case $target in
     *-apple-darwin)
         arch=${target%%-*}
@@ -48,6 +49,7 @@ case $target in
         ldflags=$static_libs
         if [[ $target = *-musl ]]; then
             # Alpine has no unwinder unless GCC's libgcc is installed, so Rust's goes in.
+            licence_options=--libunwind
             inputs+=("$sysroot/lib/rustlib/$target/lib/self-contained/libunwind.a")
             ldflags=
         fi
@@ -87,6 +89,7 @@ fi
     echo 'import "C"'
 } >"$folder/library.go"
 
+"$repo/scripts/third-party-licenses.py" --target "$target" $licence_options "$folder/THIRD-PARTY-LICENSES"
 cp "$repo/LICENSE-APACHE" "$repo/LICENSE-MIT" "$out/"
 printf 'module %s\n\ngo %s\n' "$go_libraries" \
     "$(sed -n 's/^go //p' "$repo/go/go.mod")" >"$out/go.mod"
@@ -97,8 +100,8 @@ Compiled libraries for the Go package [$go_package](https://$go_package).
 Use that package; it fetches this module by itself.
 
 Built by the \`Go libraries\` workflow of DMXP $version with \`scripts/package-go.sh\`.
-Licensed under MIT or Apache-2.0, at your choice. Each folder has a file with the
-licences of the other software in its library.
+Licensed under MIT or Apache-2.0, at your choice. Each library contains other software, whose
+licences are in the file THIRD-PARTY-LICENSES next to it: ship that file with your program.
 README
 
 refuse_local_paths "$out"

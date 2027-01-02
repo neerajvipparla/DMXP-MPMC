@@ -30,6 +30,7 @@ mkdir -p "$stage/include" "$stage/lib/pkgconfig"
 for file in "$shared" "lib$name.a"; do built_file "$file" "$stage/lib"; done
 cp include/dmxp.h "$stage/include/"
 cp LICENSE-APACHE LICENSE-MIT "$stage/"
+scripts/third-party-licenses.py --target "$target" "$stage/THIRD-PARTY-LICENSES"
 
 # ${pcfiledir} is where this file is, so the folder can be unpacked anywhere.
 cat >"$stage/lib/pkgconfig/dmxp.pc" <<PC
@@ -70,7 +71,8 @@ Without pkg-config:
 
     cc main.c -Iinclude -Llib -l$name -Wl,-rpath,"\$PWD/lib" -o main
 
-Licensed under MIT or Apache-2.0, at your choice.
+Licensed under MIT or Apache-2.0, at your choice. The library contains other software, whose
+licences are in THIRD-PARTY-LICENSES: ship that file with a program that contains the library.
 README
 
 refuse_local_paths "$stage"
