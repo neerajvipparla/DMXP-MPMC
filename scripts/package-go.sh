@@ -44,11 +44,12 @@ case $target in
             -platform_version macos "$MACOSX_DEPLOYMENT_TARGET" "$MACOSX_DEPLOYMENT_TARGET" \
             $(sed 's/^/-u /' "$work/symbols") "$work/large.a" -o "$object"
         cp "$object" "$work/linked.o"
-        # Hide the rest. If the linker of Xcode 26.6 does it (-exported_symbols_list), the unwinding
-        # tables can't find rust_eh_personality any more.
+        # Hide the rest.
         xcrun nmedit -s "$work/symbols" "$object"
         cp "$object" "$work/hidden.o"
-        xcrun strip -S -x "$object"
+        # Only debug information: with -x, the strip of Xcode 26.6 also removes
+        # rust_eh_personality, although the unwinding tables refer to it.
+        xcrun strip -S "$object"
         # Everything needed is in libSystem, which every program is linked with.
         ldflags= ;;
     *)
